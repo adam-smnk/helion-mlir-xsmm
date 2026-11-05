@@ -18,6 +18,7 @@ from .lowering.tensor_state import TensorState
 from .sizes import Sizes
 from .support import DynamicShapeError
 from .support import block_id_from_key
+from .support.debug import target_override
 from .support.errors import UnsupportedOperationError
 
 if TYPE_CHECKING:
@@ -98,6 +99,11 @@ class BuildContext:
 
     def __post_init__(self) -> None:
         self.sizes = Sizes(self)
+
+    @property
+    def on_xpu(self) -> bool:
+        """Whether the kernel is lowered for the XPU target."""
+        return self.env.device.type == "xpu" or target_override() == "xpu"
 
     def get_value(self, node_or_value: object) -> ir.Value | None:
         """The MLIR value of an FX node, or an ``index`` constant for an int."""

@@ -269,6 +269,17 @@ def _trip_count(bound: LoopBounds) -> int | ir.Value:
     ).result
 
 
+def _keep_one_tile_grid(forall: scf_d.ForallOp, trips: list[int | ir.Value]) -> None:
+    """A grid of one tile keeps its loop: canonicalization folds single-iteration
+    dims of a loop without a ``mapping``, and the XPU target's GPU kernels are the
+    grid loops, so the whole kernel would become host code touching device
+    memory. The mapping is a placeholder until the XPU target outlines the kernel
+    (``strip_grid_mappings``). A grid with several tiles folds its unit dims."""
+    if all(trip == 1 for trip in trips):
+        threads = ", ".join(f"#gpu.thread<linear_dim_{i}>" for i in range(len(trips)))
+        forall.operation.attributes["mapping"] = ir.Attribute.parse(f"[{threads}]")
+
+
 def _emit_forall(
     ctx: BuildContext,
     graph: torch.fx.Graph,
@@ -286,6 +297,8 @@ def _emit_forall(
         [1] * rank,
         shared_outs=[ctx.tensors.value(name) for name in names],
     )
+    if ctx.on_xpu:
+        _keep_one_tile_grid(forall, trips)
     ctx.programs_shared = set(_mark_shared(grid_ids, names, owned))
     for name in ctx.programs_shared:
         ctx.programs_shared_all.setdefault(name, set()).update(
@@ -560,7 +573,9 @@ def lower_nested_for_loop(ctx: BuildContext, node: torch.fx.Node) -> emit.Result
         end: int | ir.Value,
         carried: list[ir.Value],
     ) -> list[ir.Value]:
-        # A lower bound that is a value counts from 0, with the offset in the body.
+        # A lower bound that is a value counts from 0, with the offset in the body:
+        # XeGPU's prefetch insertion unrolls a loop of a constant trip count from
+        # the loop's own lower bound, which a value there does not give.
         moved = isinstance(begin, ir.Value)
         for_op = scf_d.ForOp(
             ctx.index_const(0) if moved else ctx.as_index(begin),
@@ -604,10 +619,15 @@ def lower_nested_for_loop(ctx: BuildContext, node: torch.fx.Node) -> emit.Result
         # Whole tiles first, as if no tile were partial: only the partial one is padded
         # and stored in part. A running value is updated in place then, too. The body is
         # there twice, so others are split only if nothing else in them is partial.
+        # Not on the XPU: running values are in registers there, and a loop of one
+        # tile gets a constant mask, on which ocloc crashes (IGC 2.41).
         whole_end = (
             _whole_tiles_end(begin, end, step)
-            if any(tile_dims(ctx, old, block_ids[level]) for old in running)
-            or (cheap_copy and not ctx.block_id_to_valid)
+            if not ctx.on_xpu
+            and (
+                any(tile_dims(ctx, old, block_ids[level]) for old in running)
+                or (cheap_copy and not ctx.block_id_to_valid)
+            )
             else end
         )
         if whole_end is not end:

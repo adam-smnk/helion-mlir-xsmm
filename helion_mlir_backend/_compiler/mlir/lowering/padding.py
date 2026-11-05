@@ -204,7 +204,8 @@ def keep_elements(
         for block_id in complete
         for dim in tile_dims(ctx, old, block_id)
     }
-    return emit.keep_past(value, ctx.get_value(old), bounds) if bounds else value
+    keep = emit.keep_past_by_element if ctx.on_xpu else emit.keep_past
+    return keep(value, ctx.get_value(old), bounds) if bounds else value
 
 
 def _steps(ctx: BuildContext, node: object, block_id: int) -> list[sympy.Expr]:
@@ -367,6 +368,15 @@ def without_padding(
                 f"a reduction of '{node.name}' over a partial tile that a view merged",
                 reason="it has no neutral element to put in the tile's padding",
                 alternatives=["the reduction before the view"],
+            )
+        if ends and ctx.on_xpu:
+            raise UnsupportedOperationError(
+                f"a reduction of '{node.name}' over a partial tile on the XPU",
+                reason=(
+                    "it has no neutral element to put in the tile's padding, and the "
+                    "XPU target takes no tile of a runtime size"
+                ),
+                alternatives=["a block size that divides the size it tiles"],
             )
         sizes = [
             ends.get(dim, size) if dim in dims else size
