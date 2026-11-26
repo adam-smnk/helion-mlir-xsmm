@@ -16,6 +16,7 @@ device (lowering, runtime, search space) is the kernel's target (``targets/``).
 
 from __future__ import annotations
 
+import os
 import random
 from typing import TYPE_CHECKING
 
@@ -89,8 +90,16 @@ class MLIRBackend(Backend):
         """Helion's autotuning; its default local cache becomes the MLIR one,
         keyed by the target's hardware. A search runs in the space the kernel's
         target narrows (on the CPU under the optimizing pipeline: tiles of at
-        least 32 except for the leading dim of each root loop)."""
+        least 32 except for the leading dim of each root loop). Where Helion's
+        default search would run and the space has no more configs than the
+        effort's random search tries, every config is tried instead
+        (:func:`~.autotune.whole_space`)."""
+        from helion.autotuner.effort_profile import get_effort_profile
+        from helion.runtime.settings import default_autotuner_fn
+
         from .autotune import AUTOTUNE_CACHE
+        from .autotune import whole_space
+        from .autotune import whole_space_autotuner
 
         settings = bound_kernel.settings
         if settings.autotune_cache == "LocalAutotuneCache":
@@ -100,7 +109,25 @@ class MLIRBackend(Backend):
             target.adjust_config_spec(
                 bound_kernel.config_spec, bound_kernel.host_function.device_ir
             )
-        return super().autotune(bound_kernel, args, force=force, **kwargs)
+        random_search = get_effort_profile(settings.autotune_effort).random_search
+        configs = None
+        if (
+            settings.autotune_effort != "none"
+            and (force or not bound_kernel.kernel.configs)
+            and settings.autotuner_fn is default_autotuner_fn
+            and not os.environ.get("HELION_AUTOTUNER")
+            and not settings.autotune_config_overrides
+            and not settings.autotune_search_acf
+            and random_search is not None
+        ):
+            configs = whole_space(bound_kernel.config_spec, random_search.count)
+        if configs is None:
+            return super().autotune(bound_kernel, args, force=force, **kwargs)
+        settings.autotuner_fn = whole_space_autotuner(configs)
+        try:
+            return super().autotune(bound_kernel, args, force=force, **kwargs)
+        finally:
+            settings.autotuner_fn = default_autotuner_fn
 
     def get_do_bench(self) -> Callable[..., float | tuple[float, ...]]:
         from helion.autotuner.benchmarking import do_bench_generic

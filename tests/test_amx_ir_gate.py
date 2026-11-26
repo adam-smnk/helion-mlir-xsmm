@@ -117,7 +117,7 @@ def test_prepacked_ragged_k_contracts_only_with_amx(monkeypatch) -> None:
         mm._matmul_prepacked_vnni.body,
         static_shapes=True,
         backend="mlir",
-        config=helion.Config(block_sizes=[32, 1, pairs_even, 32]),
+        config=helion.Config(block_sizes=[32, pairs_even, 32]),
     )
     args = [
         torch.randn(m, k, dtype=torch.bfloat16).view(m, pairs, 2),

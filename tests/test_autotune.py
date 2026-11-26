@@ -3,9 +3,14 @@
 from __future__ import annotations
 
 import random
+from types import SimpleNamespace
 from unittest import mock
 
 import helion
+from helion.autotuner.config_fragment import BooleanFragment
+from helion.autotuner.config_fragment import EnumFragment
+from helion.autotuner.config_fragment import IntegerFragment
+from helion.autotuner.config_fragment import PowerOfTwoFragment
 import helion.language as hl
 from lighthouse.pipeline.driver import BackendDriver
 import pytest
@@ -16,6 +21,7 @@ from tests.harness import check_kernel
 from helion_mlir_backend import compile_mlir
 from helion_mlir_backend import generate_mlir
 from helion_mlir_backend._compiler import execution
+from helion_mlir_backend._compiler.mlir.autotune import whole_space
 from helion_mlir_backend._compiler.mlir.backend import MLIRBackend
 from helion_mlir_backend._compiler.mlir.support import CompileTimeoutError
 from helion_mlir_backend._compiler.targets.cpu import cpu_name
@@ -94,6 +100,49 @@ def test_full_search_and_cpu_autotune_cache(tuning: None, tmp_path: object) -> N
     search.assert_not_called()
     (bound_again,) = cached._bound_kernels.values()
     assert bound_again._config == bound._config
+
+
+def test_a_small_space_is_searched_whole(tuning: None) -> None:
+    """Seven row tiles (1-64): Helion's default search would stop after the
+    default config; every config is benchmarked instead."""
+    kernel = helion.kernel(backend="mlir", autotune_effort="quick")(add_1d)
+    with mock.patch("helion.autotuner.LFBOTreeSearch.autotune") as search:
+        check_kernel(kernel, torch.add, [torch.randn(64), torch.randn(64)])
+    search.assert_not_called()
+    (bound,) = kernel._bound_kernels.values()
+    configs = whole_space(bound.config_spec, 100)
+    assert [c.config["block_sizes"] for c in configs] == [[1 << i] for i in range(7)]
+    assert set(configs) <= set(bound._compile_cache)
+
+
+def test_a_chosen_search_runs_on_a_small_space(
+    tuning: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("HELION_AUTOTUNER", "LFBOTreeSearch")
+    config = helion.Config(block_sizes=[32])
+    kernel = helion.kernel(backend="mlir", autotune_effort="quick")(add_1d)
+    with mock.patch(
+        "helion.autotuner.LFBOTreeSearch.autotune", return_value=config
+    ) as search:
+        check_kernel(kernel, torch.add, [torch.randn(64), torch.randn(64)])
+    search.assert_called_once()
+    (bound,) = kernel._bound_kernels.values()
+    assert bound._config == config
+
+
+def test_whole_space_lists_small_enumerable_spaces_only() -> None:
+    def spec(*fragments: object) -> object:
+        generation = SimpleNamespace(flat_spec=list(fragments), unflatten=tuple)
+        return SimpleNamespace(create_config_generation=lambda: generation)
+
+    three = (PowerOfTwoFragment(2, 8, 2), EnumFragment(("a", "b")), BooleanFragment())
+    space = whole_space(spec(*three), 12)
+    assert space is not None
+    assert len(set(space)) == 12
+    assert (8, "b", True) in space
+    assert whole_space(spec(*three), 11) is None
+    assert whole_space(spec(*three, IntegerFragment(1, 3, 1)), 100) is None
+    assert whole_space(spec(PowerOfTwoFragment(8, 8, 8)), 100) is None
 
 
 def test_autotuning_is_disallowed_in_tests() -> None:

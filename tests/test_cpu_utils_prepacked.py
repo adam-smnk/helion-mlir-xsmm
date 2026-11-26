@@ -586,7 +586,7 @@ def test_one_k_chunk_matches_chunked_bits(k: int) -> None:
     kernel = helion.kernel(
         mm._matmul_prepacked_vnni.body,
         backend="mlir",
-        config=helion.Config(block_sizes=[m, 1, 512, 32]),
+        config=helion.Config(block_sizes=[m, 512, 32]),
         ignore_warnings=mm._OUT_CHECK_WARNINGS,
     )
     chunked = kernel(
@@ -603,6 +603,42 @@ def test_one_k_chunk_matches_chunked_bits(k: int) -> None:
     expected = torch.relu(a.float() @ w.float().T + bias.float())
     error = (one.float() - expected).abs().max() / expected.abs().max()
     assert error.item() < 1e-2
+
+
+def test_prepacked_kernels_tune_rows_and_k_chunks_only() -> None:
+    """The panel tile of the prepacked GEMM and the column tile of its weight
+    pack are fixed at one panel: the GEMM tunes the row tile and the K chunks,
+    the pack its K pairs. Helion's default configs, the autotuner's accuracy
+    baseline, give the product and the packed bits."""
+    import helion
+    import helion.language as hl
+
+    m, k, n, panel = 64, 512, 128, 64
+    torch.manual_seed(5)
+    a = torch.randn(m, k, dtype=torch.bfloat16)
+    w = torch.randn(n, k, dtype=torch.bfloat16)
+    b4 = mm.pack_b_vnni_t(w, panel)
+    pairs_even = int(b4.shape[1]) // mm.BLOCK_K * mm.BLOCK_K
+    gemm = helion.kernel(
+        mm._matmul_prepacked_vnni.body,
+        backend="mlir",
+        ignore_warnings=mm._OUT_CHECK_WARNINGS,
+    )
+    args = (a.view(m, k // 2, 2), b4, None, None, None, identity_epilogue)
+    bound = gemm.bind((*args, hl.constexpr(pairs_even), hl.constexpr(pairs_even)))
+    assert [s.size_hint for s in bound.config_spec.block_sizes] == [m, pairs_even]
+    bound.set_config(bound.config_spec.default_config())
+    out = bound(*args, hl.constexpr(pairs_even), hl.constexpr(pairs_even))
+    expected = a.float() @ w.float().T
+    error = (out.view(m, n).float() - expected).abs().max() / expected.abs().max()
+    assert error.item() < 1e-2
+
+    pack = helion.kernel(mm._pack_b_vnni_panels_kernel_t.body, backend="mlir")
+    pack_args = (w.view(n, k // 2, 2), hl.constexpr(panel))
+    bound = pack.bind(pack_args)
+    assert [s.size_hint for s in bound.config_spec.block_sizes] == [k // 2]
+    bound.set_config(bound.config_spec.default_config())
+    assert torch.equal(bound(*pack_args), b4)
 
 
 def test_whole_row_tiles(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -706,7 +742,7 @@ def test_two_k_chunks_and_tail_match_forced_chunks(
         mm._matmul_prepacked_vnni.body,
         backend="mlir",
         config=helion.Config(
-            block_sizes=[m, 1, forced, max(pairs_even - chunked, mm.BLOCK_K)]
+            block_sizes=[m, forced, max(pairs_even - chunked, mm.BLOCK_K)]
         ),
         ignore_warnings=mm._OUT_CHECK_WARNINGS,
     )
