@@ -391,11 +391,13 @@ def test_prepacked_k_chunk(
 
 def test_vnni_panel_prefers_one_k_chunk(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("OMP_NUM_THREADS", "64")
+    # 12288 rows: private row tiles (_private_row_tile) don't split evenly
+    # over the threads.
     # K = 4096: 128-column panels run K as one chunk; 256 would need chunks.
-    assert mm.vnni_panel(16384, 4096, 4096) == 128
-    assert mm.vnni_panel(16384, 1024, 4096) == 128
+    assert mm.vnni_panel(12288, 4096, 4096) == 128
+    assert mm.vnni_panel(12288, 1024, 4096) == 128
     # K = 2048: 256 columns already run as one chunk.
-    assert mm.vnni_panel(16384, 4096, 2048) == 256
+    assert mm.vnni_panel(12288, 4096, 2048) == 256
     # No panel runs K = 8192 as one chunk, and without K: the widest that fits.
     assert mm.vnni_panel(1024, 8192, 8192) == 256
     assert mm.vnni_panel(16384, 4096) == 256
@@ -586,7 +588,7 @@ def test_one_k_chunk_matches_chunked_bits(k: int) -> None:
     kernel = helion.kernel(
         mm._matmul_prepacked_vnni.body,
         backend="mlir",
-        config=helion.Config(block_sizes=[m, 512, 32]),
+        config=helion.Config(block_sizes=[m, 1, 512, 32]),
         ignore_warnings=mm._OUT_CHECK_WARNINGS,
     )
     chunked = kernel(
@@ -605,10 +607,10 @@ def test_one_k_chunk_matches_chunked_bits(k: int) -> None:
     assert error.item() < 1e-2
 
 
-def test_prepacked_kernels_tune_rows_and_k_chunks_only() -> None:
-    """The panel tile of the prepacked GEMM and the column tile of its weight
-    pack are fixed at one panel: the GEMM tunes the row tile and the K chunks,
-    the pack its K pairs. Helion's default configs, the autotuner's accuracy
+def test_prepacked_kernels_tune_rows_span_and_k_chunks_only() -> None:
+    """The panel step of the prepacked GEMM and the column tile of its weight
+    pack are fixed at one panel: the GEMM tunes the row tile, the panels per
+    tile and the K chunks, the pack its K pairs. Helion's default configs, the autotuner's accuracy
     baseline, give the product and the packed bits."""
     import helion
     import helion.language as hl
@@ -626,7 +628,8 @@ def test_prepacked_kernels_tune_rows_and_k_chunks_only() -> None:
     )
     args = (a.view(m, k // 2, 2), b4, None, None, None, identity_epilogue)
     bound = gemm.bind((*args, hl.constexpr(pairs_even), hl.constexpr(pairs_even)))
-    assert [s.size_hint for s in bound.config_spec.block_sizes] == [m, pairs_even]
+    hints = [s.size_hint for s in bound.config_spec.block_sizes]
+    assert hints == [m, n // panel, pairs_even]
     bound.set_config(bound.config_spec.default_config())
     out = bound(*args, hl.constexpr(pairs_even), hl.constexpr(pairs_even))
     expected = a.float() @ w.float().T
@@ -639,6 +642,96 @@ def test_prepacked_kernels_tune_rows_and_k_chunks_only() -> None:
     assert [s.size_hint for s in bound.config_spec.block_sizes] == [k // 2]
     bound.set_config(bound.config_spec.default_config())
     assert torch.equal(bound(*pack_args), b4)
+
+
+@pytest.mark.parametrize(
+    ("threads", "m", "k", "rows"),
+    [
+        # 128 rows of all K = 4096 (1 MiB), two tiles per thread.
+        (64, 16384, 4096, 128),
+        (64, 8192, 4096, 128),  # one tile per thread
+        (64, 16384, 2048, 256),
+        (32, 16384, 4096, 128),
+        (64, 12288, 4096, None),  # 96 tiles don't split over 64 threads
+        (64, 16384, 4100, None),  # K pads to 4128: 96-row tiles don't divide M
+        (64, 16384, 65536, None),  # fewer rows than a register tile
+    ],
+)
+def test_private_row_tile(
+    monkeypatch: pytest.MonkeyPatch, threads: int, m: int, k: int, rows: int | None
+) -> None:
+    """Whole-row tiles where a thread's rows of A, all of K, fit the private
+    block and the tiles split M evenly over the threads: 32-column panels, all
+    of them per tile. Other panels and other row tiles keep one panel per
+    tile."""
+    monkeypatch.setenv("OMP_NUM_THREADS", str(threads))
+    n = 4096
+    assert mm._private_row_tile(m, k) == rows
+    if rows is None:
+        assert mm.vnni_panel(m, n, k) != mm.BLOCK_N
+        return
+    assert mm.vnni_panel(m, n, k) == mm.vnni_panel(m, 1024, k) == mm.BLOCK_N
+    panels = n // mm.BLOCK_N
+    assert mm._prepacked_tile_m(m, panels, mm.BLOCK_N, k) == rows
+    assert mm._prepacked_span(m, k, panels, mm.BLOCK_N, rows) == panels
+    assert mm._prepacked_span(m, k, n // 128, 128, rows) == 1
+    assert mm._prepacked_span(m, k, panels, mm.BLOCK_N, 2 * rows) == 1
+
+
+@pytest.mark.parametrize("k", [512, 520])
+def test_whole_row_tiles_match_one_panel_tiles(
+    monkeypatch: pytest.MonkeyPatch, k: int
+) -> None:
+    """Where :func:`_private_row_tile` gives rows (here for a smaller private
+    block, so that a small GEMM qualifies), the call runs tiles of all panels.
+    Every span gives the same bits: one panel per tile, two (a short last
+    tile of five panels) and all; each panel's sums and epilogue are those of
+    a one-panel tile. K = 520 adds the padded K tail."""
+    import helion
+    import helion.language as hl
+
+    monkeypatch.setenv("OMP_NUM_THREADS", "4")
+    monkeypatch.setattr(mm, "_PRIVATE_A_BYTES", 64 << 10)
+    m, n = 256, 160
+    rows = mm._private_row_tile(m, k)
+    assert rows is not None
+    panel = mm.vnni_panel(m, n, k)
+    assert panel == mm.BLOCK_N
+    panels = n // panel
+    assert mm._prepacked_tile_m(m, panels, panel, k) == rows
+    assert mm._prepacked_span(m, k, panels, panel, rows) == panels
+    torch.manual_seed(11)
+    a = torch.randn(m, k, dtype=torch.bfloat16)
+    w = torch.randn(n, k, dtype=torch.bfloat16)
+    bias = torch.randn(n, dtype=torch.bfloat16)
+    b4 = mm.pack_b_vnni_t(w, panel)
+    out = mm.prepacked_b_call(a, b4, n, bias, torch.relu)(a)
+    pairs = k // 2
+    pairs_even = pairs // mm.BLOCK_K * mm.BLOCK_K
+    chunk = mm._prepacked_k_chunk(pairs_even, panel, rows)
+    chunked = pairs_even // chunk * chunk
+    rest = max(pairs_even - chunked, mm.BLOCK_K)
+    for span in (1, 2, panels):
+        kernel = helion.kernel(
+            mm._matmul_prepacked_vnni.body,
+            backend="mlir",
+            config=helion.Config(block_sizes=[rows, span, chunk, rest]),
+            ignore_warnings=mm._OUT_CHECK_WARNINGS,
+        )
+        other = kernel(
+            a.view(m, pairs, 2),
+            b4,
+            bias.view(panels, panel),
+            None,
+            None,
+            torch.relu,
+            hl.constexpr(chunked),
+            hl.constexpr(pairs_even),
+        )
+        assert torch.equal(other.view(m, n), out), span
+    expected = torch.relu(a.float() @ w.float().T + bias.float())
+    error = (out.float() - expected).abs().max() / expected.abs().max()
+    assert error.item() < 1e-2
 
 
 def test_whole_row_tiles(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -742,7 +835,7 @@ def test_two_k_chunks_and_tail_match_forced_chunks(
         mm._matmul_prepacked_vnni.body,
         backend="mlir",
         config=helion.Config(
-            block_sizes=[m, forced, max(pairs_even - chunked, mm.BLOCK_K)]
+            block_sizes=[m, 1, forced, max(pairs_even - chunked, mm.BLOCK_K)]
         ),
         ignore_warnings=mm._OUT_CHECK_WARNINGS,
     )
@@ -833,8 +926,9 @@ def test_linear_panel_and_whole_rows_together(
         # Panels that fit, and the few-rows rules.
         (64, 1024, 8192, 1024, 256),
         (64, 1024, 8192, 8192, 256),
-        (64, 16384, 4096, 2048, 256),
-        (64, 16384, 1024, 4096, 128),
+        # (12288 rows: private row tiles don't split over the threads.)
+        (64, 12288, 4096, 2048, 256),
+        (64, 12288, 1024, 4096, 128),
         (64, 128, 4096, 4096, 128),
         (64, 128, 8192, 4096, 64),
         (64, 128, 32768, 32768, 512),

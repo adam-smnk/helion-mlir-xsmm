@@ -355,6 +355,10 @@ _PANEL_PAIRS = 16
 # EMR: a panel past 1 MiB loses, and so does K = 8192 even at a 1 MiB panel.
 _SINGLE_CHUNK_PANEL_BYTES = 1 << 20
 _SINGLE_CHUNK_K = 4096
+# A thread-private block of A rows of a prepacked VNNI GEMM, at most half of EMR's
+# 2 MiB L2: the other half streams the weight's panels past it (one 32-column
+# panel and its output tile at a time). See :func:`_private_row_tile`.
+_PRIVATE_A_BYTES = 1 << 20
 
 
 def _single_k_chunk(panel: int, k: int) -> bool:
@@ -547,9 +551,14 @@ def _matmul_prepacked_vnni(
     ``[M, K]`` viewed as K pairs ``[M, K/2, 2]``, and ``b4``, B in contiguous
     column panels of AMX's VNNI layout ``[N/P, K/2, P, 2]``
     (:func:`pack_b_vnni_t`); ``bias2``, ``scale2`` and ``shift2`` are
-    ``[N/P, P]`` or ``None``. Tiles are one panel wide (fixed: several panels
-    per tile keep the GEMM off AMX); written into ``out`` (``[M, N/P, P]``) if
-    given.
+    ``[N/P, P]`` or ``None``. Written into ``out`` (``[M, N/P, P]``) if given.
+
+    Tiles span a block size of panels (:func:`_prepacked_span`) and run them in
+    order, one panel at a time (fixed: several panels in one accumulator keep
+    the GEMM off AMX). With one panel per tile, the threads split the columns;
+    with all panels, each tile computes whole output rows: a thread reads its
+    rows of A once and keeps them in L2 while all threads stream the same
+    weight panels (:func:`_private_row_tile`).
 
     AMX loads both operands' tiles in place: nothing is packed per call. K
     pairs run in chunks up to ``pairs_chunked``, one chunk of the rest up to
@@ -570,24 +579,25 @@ def _matmul_prepacked_vnni(
         result = output_pool.empty((m, panels, panel), dtype=a3.dtype, device=a3.device)
     else:
         result = out
-    for tile_m, tile_p in hl.tile([m, panels], block_size=[None, 1]):
-        acc = hl.zeros([tile_m, tile_p, panel], dtype=torch.float32)
-        if pairs_chunked > 0:
-            for tile_kp in hl.tile(pairs_chunked):
-                acc = acc + _panel_dot(a3, b4, tile_m, tile_p, tile_kp)
-        if pairs_even > pairs_chunked:
-            for tile_rest in hl.tile(pairs_chunked, pairs_even):
-                acc = acc + _panel_dot(a3, b4, tile_m, tile_p, tile_rest)
-        if pairs > pairs_even:
-            for tile_tail in hl.tile(pairs_even, pairs_even + 32, block_size=32):
-                acc = acc + _panel_dot(a3, b4, tile_m, tile_p, tile_tail)
-        if bias2 is not None:
-            acc = acc + bias2[tile_p, :]
-        if scale2 is not None:
-            acc = acc * scale2[tile_p, :]
-        if shift2 is not None:
-            acc = acc + shift2[tile_p, :]
-        result[tile_m, tile_p, :] = epilogue(acc).to(a3.dtype)
+    for tile_m, tile_s in hl.tile([m, panels]):
+        for tile_p in hl.tile(tile_s.begin, tile_s.end, block_size=1):
+            acc = hl.zeros([tile_m, tile_p, panel], dtype=torch.float32)
+            if pairs_chunked > 0:
+                for tile_kp in hl.tile(pairs_chunked):
+                    acc = acc + _panel_dot(a3, b4, tile_m, tile_p, tile_kp)
+            if pairs_even > pairs_chunked:
+                for tile_rest in hl.tile(pairs_chunked, pairs_even):
+                    acc = acc + _panel_dot(a3, b4, tile_m, tile_p, tile_rest)
+            if pairs > pairs_even:
+                for tile_tail in hl.tile(pairs_even, pairs_even + 32, block_size=32):
+                    acc = acc + _panel_dot(a3, b4, tile_m, tile_p, tile_tail)
+            if bias2 is not None:
+                acc = acc + bias2[tile_p, :]
+            if scale2 is not None:
+                acc = acc * scale2[tile_p, :]
+            if shift2 is not None:
+                acc = acc + shift2[tile_p, :]
+            result[tile_m, tile_p, :] = epilogue(acc).to(a3.dtype)
     return result
 
 
@@ -763,7 +773,7 @@ def _matmul_prepacked_vnni_call(
 
     bias2, scale2, shift2 = panels2(bias), panels2(scale), panels2(shift)
     operands = (b4, bias2, scale2, shift2, epilogue)
-    tile_m = _prepacked_tile_m(m, panels, panel)
+    tile_m = _prepacked_tile_m(m, panels, panel, k)
     bulk = m // tile_m * tile_m
     if bulk == m:
         bound, consts = _prepacked_bound(a3, *operands, tile_m)
@@ -787,10 +797,38 @@ def _matmul_prepacked_vnni_call(
     return out if n == n_pad else out[:, :n]
 
 
-def _prepacked_tile_m(m: int, panels: int, panel: int) -> int:
+def _private_row_tile(m: int, k: int) -> int | None:
+    """Rows of a tile whose bf16 A block, all of its (padded) K, fits
+    ``_PRIVATE_A_BYTES``, when such tiles split ``m`` evenly over the threads,
+    each thread one or more: then every thread computes whole output rows of
+    32-column panels (:func:`_prepacked_span`), so no two threads read the same
+    rows of A. ``None`` otherwise."""
+    threads = int(os.environ.get("OMP_NUM_THREADS", os.cpu_count() or 1))
+    k_pad = _round_up(k, 2 * _PANEL_PAIRS)
+    rows = _PRIVATE_A_BYTES // (2 * k_pad) // BLOCK_M * BLOCK_M
+    if threads < 1 or rows < BLOCK_M or m % rows or (m // rows) % threads:
+        return None
+    return rows
+
+
+def _prepacked_span(m: int, k: int, panels: int, panel: int, tile_m: int) -> int:
+    """Panels per tile of :func:`_matmul_prepacked_vnni`, a tunable block size:
+    all of them, whole output rows per tile, for :func:`_private_row_tile`
+    tiles of 32-column panels; one otherwise. Fewer panels per tile let the
+    threads start in different column groups, which pays when a call also
+    finds the weight out of cache."""
+    if panel == BLOCK_N and tile_m == _private_row_tile(m, k):
+        return panels
+    return 1
+
+
+def _prepacked_tile_m(m: int, panels: int, panel: int, k: int | None = None) -> int:
     """Rows of a :func:`_matmul_prepacked_vnni` tile: every thread a tile, the
     f32 accumulator within 1 MiB, whole register tiles (a ragged row tile loses
-    AMX: 768-column panels gave 341 rows)."""
+    AMX: 768-column panels gave 341 rows). Given ``k``, with 32-column panels:
+    :func:`_private_row_tile`'s rows where it gives some."""
+    if k is not None and panel == BLOCK_N and (rows := _private_row_tile(m, k)):
+        return rows
     threads = int(os.environ.get("OMP_NUM_THREADS", os.cpu_count() or 1))
     tiles_m = max(1, threads // panels)
     return min(
@@ -829,6 +867,7 @@ def _prepacked_bound(
     the fused kernel."""
     m, pairs, _ = map(int, a3.shape)
     panels, _, panel, _ = map(int, b4.shape)
+    span = _prepacked_span(m, 2 * pairs, panels, panel, tile_m)
     key = (
         "prepacked",
         m,
@@ -842,12 +881,13 @@ def _prepacked_bound(
         shift2 is None,
         os.environ.get("OMP_NUM_THREADS"),
         epilogue,
+        span,
     )
     if (cached := _FUSED_PACK_BOUND.get(key)) is None:
         pairs_even = pairs // BLOCK_K * BLOCK_K
         chunk = _prepacked_k_chunk(pairs_even, panel, tile_m)
         pairs_chunked = pairs_even // chunk * chunk
-        tiles = (tile_m, chunk, max(pairs_even - pairs_chunked, BLOCK_K))
+        tiles = (tile_m, span, chunk, max(pairs_even - pairs_chunked, BLOCK_K))
         consts = (hl.constexpr(pairs_chunked), hl.constexpr(pairs_even))
         bound = _matmul_prepacked_vnni(tiles).bind(
             (a3, b4, bias2, scale2, shift2, epilogue, *consts, out)
@@ -1066,8 +1106,13 @@ def vnni_panel(m: int, n: int, k: int | None = None) -> int:
     (:func:`_one_tile_per_thread_panel`). Where no panel gives every thread
     tiles of ``_MIN_SHARED_ROWS`` rows: 64 columns, unless a wider panel that
     adds no rest rows and no padding saves a quarter of the operand bytes per
-    tile, or removes 64 columns' rest rows."""
+    tile, or removes 64 columns' rest rows.
+    Where :func:`_private_row_tile` gives rows (and ``n`` is whole 32-column
+    panels): 32 columns, one register block per panel step of whole-row tiles."""
     threads = int(os.environ.get("OMP_NUM_THREADS", os.cpu_count() or 1))
+    if k is not None and not n % BLOCK_N and _private_row_tile(m, k) is not None:
+        # The A block stays in L2 while every panel streams past it once per tile.
+        return BLOCK_N
 
     # Each tile reads all K of its rows of A and of its panel, so its operand
     # bytes grow with rows + columns; rows count twice, as A is read by every
@@ -1718,7 +1763,7 @@ def prepacked_b_call(
         panels, pairs_b, panel, _ = map(int, b4.shape)
         n_pad = panels * panel
         if tile_m is None:
-            tile_m = _prepacked_tile_m(m, panels, panel)
+            tile_m = _prepacked_tile_m(m, panels, panel, k)
         elif tile_m <= 0 or tile_m % BLOCK_M:
             raise ValueError(f"tile_m must be a positive multiple of {BLOCK_M}")
         if (
