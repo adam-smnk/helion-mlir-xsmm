@@ -359,6 +359,8 @@ _SINGLE_CHUNK_K = 4096
 # 2 MiB L2: the other half streams the weight's panels past it (one 32-column
 # panel and its output tile at a time). See :func:`_private_row_tile`.
 _PRIVATE_A_BYTES = 1 << 20
+# f32 accumulator elements of a prepacked VNNI tile: 1 MiB.
+_PREPACKED_ACC_ELEMENTS = 1 << 18
 
 
 def _single_k_chunk(panel: int, k: int) -> bool:
@@ -814,27 +816,48 @@ def _private_row_tile(m: int, k: int) -> int | None:
 def _prepacked_span(m: int, k: int, panels: int, panel: int, tile_m: int) -> int:
     """Panels per tile of :func:`_matmul_prepacked_vnni`, a tunable block size:
     all of them, whole output rows per tile, for :func:`_private_row_tile`
-    tiles of 32-column panels; one otherwise. Fewer panels per tile let the
+    tiles of 32-column panels; two for :func:`_paired_rows` tiles; one
+    otherwise. Fewer panels per tile let the
     threads start in different column groups, which pays when a call also
     finds the weight out of cache."""
     if panel == BLOCK_N and tile_m == _private_row_tile(m, k):
         return panels
+    if tile_m == _paired_rows(m, panels, panel):
+        return 2
     return 1
+
+
+def _paired_rows(m: int, panels: int, panel: int) -> int | None:
+    """Half the rows of the default tile (:func:`_prepacked_tile_m` without
+    ``k``) where its f32 accumulator is at the ``_PREPACKED_ACC_ELEMENTS`` cap;
+    tiles of two panels (:func:`_prepacked_span`) then keep the tile count,
+    with half as many threads reading each row block of A. ``None`` where the
+    accumulator is below the cap, or the halves or the panel pairs aren't
+    whole."""
+    rows = _prepacked_tile_m(m, panels, panel)
+    if rows * panel < _PREPACKED_ACC_ELEMENTS or rows % (2 * BLOCK_M) or panels % 2:
+        return None
+    if m % (rows // 2):
+        return None
+    return rows // 2
 
 
 def _prepacked_tile_m(m: int, panels: int, panel: int, k: int | None = None) -> int:
     """Rows of a :func:`_matmul_prepacked_vnni` tile: every thread a tile, the
     f32 accumulator within 1 MiB, whole register tiles (a ragged row tile loses
     AMX: 768-column panels gave 341 rows). Given ``k``, with 32-column panels:
-    :func:`_private_row_tile`'s rows where it gives some."""
+    :func:`_private_row_tile`'s rows where it gives some; otherwise
+    :func:`_paired_rows` where it gives some."""
     if k is not None and panel == BLOCK_N and (rows := _private_row_tile(m, k)):
+        return rows
+    if k is not None and (rows := _paired_rows(m, panels, panel)):
         return rows
     threads = int(os.environ.get("OMP_NUM_THREADS", os.cpu_count() or 1))
     tiles_m = max(1, threads // panels)
     return min(
         _round_up(-(-m // tiles_m), BLOCK_M),
         max(m // BLOCK_M * BLOCK_M, BLOCK_M),
-        max((1 << 18) // panel // BLOCK_M * BLOCK_M, BLOCK_M),
+        max(_PREPACKED_ACC_ELEMENTS // panel // BLOCK_M * BLOCK_M, BLOCK_M),
     )
 
 

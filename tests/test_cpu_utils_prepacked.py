@@ -734,6 +734,83 @@ def test_whole_row_tiles_match_one_panel_tiles(
     assert error.item() < 1e-2
 
 
+@pytest.mark.parametrize(
+    ("m", "n", "k", "panel", "rows", "span"),
+    [
+        # The default tile, 1024 x 256, has its accumulator at the cap: halved.
+        (2048, 8192, 8192, 256, 512, 2),
+        # 512 x 256: below the cap, unchanged.
+        (1024, 8192, 8192, 256, 512, 1),
+        (128, 32768, 32768, 512, 128, 1),
+        # Private row tiles come first.
+        (16384, 4096, 4096, 32, 128, 128),
+    ],
+)
+def test_paired_rows(
+    monkeypatch: pytest.MonkeyPatch, m: int, n: int, k: int, panel: int, rows: int, span: int
+) -> None:
+    """Where the default tile's accumulator is at the cap, half its rows and
+    two panels per tile, the same number of tiles; elsewhere unchanged."""
+    monkeypatch.setenv("OMP_NUM_THREADS", "64")
+    assert mm.vnni_panel(m, n, k) == panel
+    panels = n // panel
+    assert mm._prepacked_tile_m(m, panels, panel, k) == rows
+    assert mm._prepacked_span(m, k, panels, panel, rows) == span
+    if span == 2:
+        default = mm._prepacked_tile_m(m, panels, panel)
+        assert default == 2 * rows
+        assert (m // rows) * (panels // 2) == (m // default) * panels
+
+
+def test_paired_rows_match_default_tiles(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Paired tiles (here for a smaller accumulator cap, so that a small GEMM
+    qualifies) give the bits of the default tiles."""
+    import helion
+    import helion.language as hl
+
+    monkeypatch.setenv("OMP_NUM_THREADS", "2")
+    monkeypatch.setattr(mm, "_PREPACKED_ACC_ELEMENTS", 1 << 14)
+    m, k, n, panel = 512, 256, 256, 64
+    panels = n // panel
+    default = mm._prepacked_tile_m(m, panels, panel)
+    rows = mm._prepacked_tile_m(m, panels, panel, k)
+    assert (default, rows) == (256, 128)
+    assert mm._prepacked_span(m, k, panels, panel, rows) == 2
+    torch.manual_seed(13)
+    a = torch.randn(m, k, dtype=torch.bfloat16)
+    w = torch.randn(n, k, dtype=torch.bfloat16)
+    bias = torch.randn(n, dtype=torch.bfloat16)
+    b4 = mm.pack_b_vnni_t(w, panel)
+    out = mm.prepacked_b_call(a, b4, n, bias, torch.relu)(a)
+    pairs = k // 2
+    pairs_even = pairs // mm.BLOCK_K * mm.BLOCK_K
+    chunk = mm._prepacked_k_chunk(pairs_even, panel, default)
+    assert chunk == mm._prepacked_k_chunk(pairs_even, panel, rows)
+    chunked = pairs_even // chunk * chunk
+    kernel = helion.kernel(
+        mm._matmul_prepacked_vnni.body,
+        backend="mlir",
+        config=helion.Config(
+            block_sizes=[default, 1, chunk, max(pairs_even - chunked, mm.BLOCK_K)]
+        ),
+        ignore_warnings=mm._OUT_CHECK_WARNINGS,
+    )
+    other = kernel(
+        a.view(m, pairs, 2),
+        b4,
+        bias.view(panels, panel),
+        None,
+        None,
+        torch.relu,
+        hl.constexpr(chunked),
+        hl.constexpr(pairs_even),
+    )
+    assert torch.equal(other.view(m, n), out)
+    expected = torch.relu(a.float() @ w.float().T + bias.float())
+    error = (out.float() - expected).abs().max() / expected.abs().max()
+    assert error.item() < 1e-2
+
+
 def test_whole_row_tiles(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("OMP_NUM_THREADS", "64")
     # L2/45's second layer: 256 rows per thread, all four 256-column panels.
