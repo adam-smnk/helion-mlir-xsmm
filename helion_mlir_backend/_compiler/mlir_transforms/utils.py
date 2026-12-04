@@ -32,6 +32,9 @@ _VECTOR_BYTES = 64
 # Bytes of a cache line: rows of operand tiles read in place start at multiples.
 _LINE_BYTES = 64
 
+# Rows and columns of the f32 (i32) block an AMX tile accumulates.
+_AMX_BLOCK = [16, 16]
+
 # An operand read through reshapes: (op, operand index of the value read) from
 # the first reshape to the consumer.
 Chain = list[tuple[ir.OpView, int]]
@@ -173,6 +176,21 @@ def int_constant(value: ir.Value) -> int | None:
         if isinstance(attr, ir.IntegerAttr):
             return attr.value
     return None
+
+
+def is_amx_contraction(op: ir.Operation) -> bool:
+    """Whether ``op`` is a ``vector.contract`` of one AMX tile product: bf16 (i8)
+    inputs into a 16x16 f32 (i32) block, unit dims aside."""
+    if op.name != "vector.contract":
+        return False
+    lhs, rhs, acc = (operand.type for operand in list(op.operands)[:3])
+    if not isinstance(acc, ir.VectorType):
+        return False
+    return [
+        size for size in ir.VectorType(acc).shape if size != 1
+    ] == _AMX_BLOCK and tuple(
+        str(ir.VectorType(t).element_type) for t in (lhs, rhs, acc)
+    ) in (("bf16", "bf16", "f32"), ("i8", "i8", "i32"))
 
 
 def is_accumulator(value: ir.Value) -> bool:

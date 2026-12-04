@@ -1211,6 +1211,29 @@ def _split_k_kernel(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
     return out
 
 
+# VNNI operands in blocks of K pairs, the block dim outside A's rows or inside.
+@helion.kernel(backend="mlir", static_shapes=True, config=_config(32, 32))
+def _vnni_blocks_outer_kernel(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+    m, n = a.size(1), b.size(2)
+    out = torch.empty([m, n], dtype=torch.float32, device=a.device)
+    for tm, tn in hl.tile([m, n]):
+        out[tm, tn] = torch.einsum("tmcv,tcnv->mn", a[:, tm, :, :], b[:, :, tn, :]).to(
+            torch.float32
+        )
+    return out
+
+
+@helion.kernel(backend="mlir", static_shapes=True, config=_config(32, 32))
+def _vnni_blocks_inner_kernel(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+    m, n = a.size(0), b.size(2)
+    out = torch.empty([m, n], dtype=torch.float32, device=a.device)
+    for tm, tn in hl.tile([m, n]):
+        out[tm, tn] = torch.einsum("mtcv,tcnv->mn", a[tm, :, :, :], b[:, :, tn, :]).to(
+            torch.float32
+        )
+    return out
+
+
 def _decode(q: torch.Tensor, kc: torch.Tensor) -> torch.Tensor:
     """Decode-style attention scores: a batched dot with no M dim."""
     batch, n, _ = kc.size()
@@ -1271,6 +1294,20 @@ def _case(name: str) -> tuple[helion.Kernel, list[torch.Tensor], torch.Tensor]:
             [a, b],
             torch.einsum("mkj,kjn->mn", a.float(), b.float()),
         )
+    if name == "vnni_blocks_outer":
+        a, b = randn(3, 64, 16, 2), randn(3, 16, 64, 2)
+        return (
+            _vnni_blocks_outer_kernel,
+            [a, b],
+            torch.einsum("tmcv,tcnv->mn", a.float(), b.float()),
+        )
+    if name == "vnni_blocks_inner":
+        a, b = randn(64, 3, 16, 2), randn(3, 16, 64, 2)
+        return (
+            _vnni_blocks_inner_kernel,
+            [a, b],
+            torch.einsum("mtcv,tcnv->mn", a.float(), b.float()),
+        )
     blocks = [int(size) for size in name.split("_")[1].split("x")]
     kernel = helion.kernel(
         _decode,
@@ -1322,6 +1359,9 @@ def test_transposed_layouts_on_amx(name: str) -> None:
         ("acc_b_inner", 1e-4),
         # bf16 einsum result: one bf16 rounding of the output.
         ("split_k", 1e-2),
+        ("vnni_blocks_inner", 1e-2),
+        # On AMX: right before and after.
+        ("vnni_blocks_outer", 1e-2),
     ],
 )
 def test_layouts_kept_off_amx(name: str, tolerance: float) -> None:

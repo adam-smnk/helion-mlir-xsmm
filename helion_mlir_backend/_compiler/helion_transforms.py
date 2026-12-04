@@ -93,6 +93,25 @@ def vectorize_linalg() -> ir.Module:
     return schedule
 
 
+def hoist_loops() -> ir.Module:
+    """Schedule: lighthouse's ``hoisting.py[gen=hoist_loops]{target_op=scf.for}``,
+    but accumulators stay where upstream's AMX rewrite takes them: in K chunk
+    loops around a K loop (``subset_hoist_loops``) and, without a K loop, next to
+    the contraction (``sink_accumulator_reads``)."""
+    ht.HelionTransformDialect.load()
+    with schedule_boilerplate() as (schedule, named_seq):
+        transform.apply_licm(lh_transform.match_op(named_seq.bodyTarget, "scf.for"))
+        funcs = lh_transform.match_op(named_seq.bodyTarget, "func.func")
+        for loops in ht.subset_hoist_loops(funcs):
+            transform_loop.loop_hoist_loop_invariant_subsets(loops)
+        lh_transform.cleanup(named_seq.bodyTarget)
+        ht.sink_accumulator_reads(
+            lh_transform.match_op(named_seq.bodyTarget, "func.func")
+        )
+        transform.yield_()
+    return schedule
+
+
 def vectorize_pads() -> ir.Module:
     """Schedule: vectorize the pads of every function."""
     ht.HelionTransformDialect.load()

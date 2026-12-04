@@ -160,7 +160,8 @@ def put(
     sizes = emit.sizes(dest)
     sizes[dim] = 1
     shape[dim] = 1
-    # Not rank-reducing: that trips an MLIR assertion (areEquivalentSlices) in the opt pipeline.
+    # Not rank-reducing: hoist_loops would abort on a loop that carries item, as upstream
+    # compares this slice with those of item, of another rank (areEquivalentSlices).
     return emit.insert_slice(reshape(item, shape), dest, offsets, sizes)
 
 

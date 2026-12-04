@@ -41,11 +41,13 @@ from .prefetch_large_gemm import prefetch_large_gemm
 from .reduce_periodic_arguments import reduce_periodic_arguments
 from .schedule_amx_loads import schedule_amx_loads
 from .shield_effects import shield_effects
+from .sink_accumulator_reads import sink_accumulator_reads
 from .sink_copies_into_branches import sink_copies_into_branches
 from .split_contraction_operands import split_contraction_operands
 from .split_copies import split_copies
 from .split_large_moves import split_large_moves
 from .split_transfers import split_transfers
+from .subset_hoist_loops import subset_hoist_loops
 from .tile_sizes import tile_sizes
 from .unmask_contractions import unmask_contractions
 from .update_in_place import update_in_place
@@ -93,11 +95,13 @@ __all__ = [
     "reduce_periodic_arguments",
     "schedule_amx_loads",
     "shield_effects",
+    "sink_accumulator_reads",
     "sink_copies_into_branches",
     "split_contraction_operands",
     "split_copies",
     "split_large_moves",
     "split_transfers",
+    "subset_hoist_loops",
     "tile_sizes",
     "unmask_contractions",
     "update_in_place",
