@@ -18,6 +18,7 @@ from ..support import UnsupportedOperationError
 from ..support import ValueNotFoundError
 from . import emit
 from .load_slice_ops import load_tile
+from .padding import refuse_masked_running
 from .registry import lowers
 from .slice_plan import SlicePlan
 from .slice_plan import plan_slice
@@ -55,6 +56,7 @@ def lower_mask_to(ctx: BuildContext, node: torch.fx.Node) -> ir.Value | None:
         block_id = ctx.env.resolve_block_id(size)
         valid = ctx.block_id_to_valid.get(block_id)
         if valid is not None:
+            refuse_masked_running(ctx, source, block_id)
             bounds[dim] = ctx.as_index(valid)
     return emit.mask(value, bounds, other) if bounds else value
 

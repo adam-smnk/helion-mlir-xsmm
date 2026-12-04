@@ -51,9 +51,10 @@ def resolve_index_descriptor(ctx: BuildContext, index_node: object) -> IndexDesc
     3. Symbol origin (``HostFunction.expr_to_origin`` via
        ``BuildContext.symbol_info``) -> block id, plus whether it denotes a
        scalar grid/tile position or a tile extent.
-    4. ``_get_symnode('block_size_N')`` key -> block id directly; a constant
-       key names the active tile loop whose block size Helion specialized to
-       it (``hl.register_block_size`` of a size-1 dim).
+    4. ``_get_symnode('block_size_N')`` key -> block id directly.
+    5. A tile's size that Helion specialized to a constant
+       (``hl.register_block_size`` of a size-1 dim) -> the active tile loop with
+       that block size, if it's the only one.
     """
     import torch
     import torch.fx
@@ -86,30 +87,38 @@ def resolve_index_descriptor(ctx: BuildContext, index_node: object) -> IndexDesc
             kind=kind,
         )
 
-    target = index_node.target
-    if target is tracing_ops._get_symnode and index_node.args:
-        key = index_node.args[0]
-        block_id = block_id_from_key(key)
-        if block_id is None and key.isdigit():
-            block_id = _specialized_block(ctx, key)
+    if index_node.target is tracing_ops._get_symnode and index_node.args:
+        block_id = block_id_from_key(index_node.args[0])
         if block_id is not None:
             return IndexDescriptor(block_id=block_id, bias=0, is_scalar=False)
-
+    blocks = specialized_blocks(ctx, index_node)
+    if len(blocks) == 1:
+        return IndexDescriptor(block_id=blocks[0], bias=0, is_scalar=False)
     return _UNRESOLVED
 
 
-def _specialized_block(ctx: BuildContext, key: str) -> int | None:
-    """The one active tile loop whose block size symbol is the constant ``key``."""
+def specialized_blocks(ctx: BuildContext, index_node: object) -> list[int]:
+    """The active tile loops whose block size Helion made the constant that
+    ``index_node`` is, which is then the tile of one of them. A scalar position is a
+    number, not a node, so the size of a value's dim is a tile as well."""
     import torch
 
-    matches = [
+    if not isinstance(index_node, torch.fx.Node):
+        return []
+    if index_node.target is tracing_ops._get_symnode:
+        size = index_node.args[0]
+    elif index_node.target is torch.ops.aten.sym_size.int:
+        size = str(index_node.meta.get("val"))
+    else:
+        return []
+    return [
         info.block_id
         for info in ctx.env.block_sizes
         if isinstance(info.var, torch.SymInt)
-        and str(info.var.node.expr) == key
+        and not info.var.node.expr.free_symbols
+        and str(info.var.node.expr) == size
         and info.block_id in ctx.block_id_to_bounds
     ]
-    return matches[0] if len(matches) == 1 else None
 
 
 def index_lower_bound(ctx: BuildContext, index_node: object) -> int | None:

@@ -144,16 +144,18 @@ def _dispatch(ctx: BuildContext, node: torch.fx.Node) -> ir.Value | None:
     from ..aten_bridge import is_aten_op
     from ..aten_bridge import lower_via_aten_helper
     from ..support import UnsupportedOperationError
+    from .padding import neutral_padding
 
     if node.op != "call_function":
         raise UnsupportedOperationError(node.op, reason=f"FX node kind of {node.name}")
     refuse_counting_partial_tiles(ctx, node)
-    for handler in handlers_for(node.target):
-        result = handler(ctx, node)
-        if result is not NOT_APPLICABLE:
-            return result
-    if is_aten_op(node):
-        return lower_via_aten_helper(ctx, node)
+    with neutral_padding(ctx, node):
+        for handler in handlers_for(node.target):
+            result = handler(ctx, node)
+            if result is not NOT_APPLICABLE:
+                return result
+        if is_aten_op(node):
+            return lower_via_aten_helper(ctx, node)
     raise UnsupportedOperationError(
         str(getattr(node.target, "__name__", node.target)),
         reason="no MLIR lowering is registered for this operation",

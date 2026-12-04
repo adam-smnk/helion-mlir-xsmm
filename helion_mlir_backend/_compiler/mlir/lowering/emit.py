@@ -319,6 +319,34 @@ def keep_past(value: ir.Value, old: ir.Value, bounds: dict[int, ir.Value]) -> ir
     return insert_slice(extract_slice(value, offsets, extents), old, offsets, extents)
 
 
+def select_nonzero(lanes: ir.Value, value: ir.Value, other: float) -> ir.Value:
+    """``value`` where ``lanes``, a tile of its shape, isn't 0, else ``other``."""
+    value_type = ir.RankedTensorType(value.type)
+    lane_type = ir.RankedTensorType(lanes.type).element_type
+    rank, element_type = value_type.rank, value_type.element_type
+    identity = ir.AffineMapAttr.get(ir.AffineMap.get_identity(rank))
+    parallel = ir.Attribute.parse("#linalg.iterator_type<parallel>")
+    generic = linalg_d.GenericOp(
+        [value_type],
+        [lanes, value],
+        [empty(sizes(value), element_type)],
+        ir.ArrayAttr.get([identity] * 3),
+        ir.ArrayAttr.get([parallel] * rank),
+    )
+    body = generic.regions[0].blocks.append(lane_type, element_type, element_type)
+    with ir.InsertionPoint(body):
+        lane, item, _ = body.arguments
+        zero = constant(lane_type, 0)
+        if isinstance(lane_type, ir.FloatType):
+            active = arith_d.CmpFOp(arith_d.CmpFPredicate.ONE, lane, zero).result
+        else:
+            active = arith_d.CmpIOp(arith_d.CmpIPredicate.ne, lane, zero).result
+        linalg_d.YieldOp(
+            [arith_d.SelectOp(active, item, constant(element_type, other))]
+        )
+    return generic.result
+
+
 def mask(value: ir.Value, bounds: dict[int, ir.Value], other: float) -> ir.Value:
     """``value`` where every ``index(dim) < bounds[dim]``, else ``other``."""
     value_type = ir.RankedTensorType(value.type)

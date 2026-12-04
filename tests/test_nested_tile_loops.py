@@ -195,3 +195,118 @@ def test_the_refusals_alternative_for_sub_tiles_is_right(blocks: list[int]) -> N
     )
     kernel(stored_sub_tiles_bounded_by_the_size)(x, o)
     assert torch.equal(o, x * 2.0)
+
+
+def last_element(x: torch.Tensor) -> torch.Tensor:
+    """The loop's body takes the tile's size from the value it assigns."""
+    out = torch.empty([1], device=x.device)
+    b = hl.register_block_size(x.size(0))
+    for g in hl.grid(1):
+        value = hl.zeros([b])
+        for t in hl.tile(x.size(0), block_size=b):
+            value = x[t]
+        out[g] = torch.amax(value)
+    return out
+
+
+def largest_of_two_loops(x: torch.Tensor) -> torch.Tensor:
+    """Both tiles may have the size 1: which loop's one is an index?"""
+    out = torch.empty([1], device=x.device)
+    bm = hl.register_block_size(x.size(0))
+    bn = hl.register_block_size(x.size(1))
+    for g in hl.grid(1):
+        value = hl.zeros([bm, bn])
+        for m in hl.tile(x.size(0), block_size=bm):
+            for n in hl.tile(x.size(1), block_size=bn):
+                value = torch.maximum(value, x[m, n])
+        out[g] = value.amax(1).amax(0)
+    return out
+
+
+@pytest.mark.parametrize(
+    ("fn", "sizes", "blocks", "static"),
+    [
+        (last_element, (1,), (1,), True),
+        (last_element, (1,), (1,), False),
+        (last_element, (1,), (2,), False),
+        (last_element, (2,), (1,), False),
+        (largest_of_two_loops, (1, 1), (1, 1), True),
+        (largest_of_two_loops, (1, 1), (1, 1), False),
+        (largest_of_two_loops, (1, 4), (1, 2), True),
+        (largest_of_two_loops, (4, 1), (2, 1), False),
+    ],
+)
+def test_tiles_of_one_element_stay_in_the_tensor(
+    fn: object, sizes: tuple, blocks: tuple, static: bool
+) -> None:
+    """Helion makes the block size of a dim of size 1 a constant, which is no position:
+    the element behind the tensor was read."""
+    numel = torch.Size(sizes).numel()
+    buffer = torch.full((numel + 2,), 99.0)
+    x = (
+        buffer[1 : numel + 1]
+        .view(sizes)
+        .copy_(torch.arange(1.0, numel + 1).view(sizes))
+    )
+    kernel = helion.kernel(
+        fn,
+        backend="mlir",
+        static_shapes=static,
+        config=helion.Config(block_sizes=list(blocks)),
+    )
+    assert kernel(x).item() == numel
+
+
+def gemm(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+    out = torch.empty([a.size(0), b.size(1)], device=a.device)
+    bm, bk = hl.register_block_size(a.size(0)), hl.register_block_size(a.size(1))
+    bn = hl.register_block_size(b.size(1))
+    for m in hl.tile(a.size(0), block_size=bm):
+        for n in hl.tile(b.size(1), block_size=bn):
+            acc = hl.zeros([m, n])
+            for k in hl.tile(a.size(1), block_size=bk):
+                acc = acc + a[m, k] @ b[k, n]
+            out[m, n] = acc
+    return out
+
+
+@pytest.mark.parametrize("sizes", [(5, 1, 5), (1, 5, 1)], ids=str)
+def test_constant_block_size_wins_over_the_config(sizes: tuple[int, ...]) -> None:
+    """Helion makes the block size of a dim of size 1 the constant 1. With the config's
+    one, the tiles of K=1 were padded and multiplied element by element."""
+    m, k, n = sizes
+    a, b = (
+        torch.arange(1.0, m * k + 1).view(m, k),
+        torch.arange(1.0, k * n + 1).view(k, n),
+    )
+    kernel = helion.kernel(
+        gemm,
+        backend="mlir",
+        static_shapes=False,
+        config=helion.Config(block_sizes=[4, 4, 4]),
+    )
+    assert torch.equal(kernel(a, b), a @ b)
+
+
+def picked(x: torch.Tensor) -> torch.Tensor:
+    out = torch.empty([1], device=x.device)
+    for g in hl.grid(1):
+        acc = hl.zeros([])
+        for t in hl.tile(x.size(0)):
+            index = (x[t, :] > 3).to(torch.int64)
+            acc = acc + torch.take_along_dim(x[t, :], index, 1).sum(1).sum(0)
+        out[g] = acc
+    return out
+
+
+def test_other_constant_block_sizes_are_refused() -> None:
+    """``take_along_dim`` fixes the block size to the one the kernel is traced with, 64,
+    and the runtime number of columns to 8: no tile of 8 rows, and not 6 columns."""
+    kernel = helion.kernel(
+        picked,
+        backend="mlir",
+        static_shapes=False,
+        config=helion.Config(block_sizes=[8]),
+    )
+    with pytest.raises(UnsupportedOperationError):
+        kernel(torch.rand(13, 6))

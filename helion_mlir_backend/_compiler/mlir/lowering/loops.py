@@ -31,6 +31,10 @@ from . import emit
 from .control_flow import carried_positions
 from .control_flow import lower_subgraph
 from .control_flow import with_carried
+from .padding import PRODUCTS
+from .padding import enclosing_loop
+from .padding import stays_zero_in_product
+from .padding import zero_in_padding
 from .registry import COUNTING_REDUCTIONS
 from .registry import lowers
 from .slice_plan import tile_window
@@ -66,20 +70,9 @@ _KEEP_ZERO_AFTER = (
     tracing_ops._phi,
     operator.getitem,
     tracing_ops._mask_to,
-    torch.ops.aten.mul.Tensor,
-    torch.ops.aten.mul.Scalar,
     torch.ops.aten.neg.default,
 )
-"""Ops after a loop that leave a padded 0 at 0."""
-_SAME_ELEMENTS = (
-    torch.ops.aten.permute.default,
-    torch.ops.aten.transpose.int,
-    torch.ops.aten.unsqueeze.default,
-    torch.ops.aten.squeeze.dim,
-    torch.ops.aten.clone.default,
-    torch.ops.prims.convert_element_type.default,
-)
-"""Ops that move or cast elements: a 0 stays a 0."""
+"""Ops after a loop that leave a padded 0 at 0, as some products do."""
 
 
 def _lower_root(ctx: BuildContext, graph_id: int, grid_ids: list[int]) -> None:
@@ -437,7 +430,7 @@ def lower_nested_for_loop(ctx: BuildContext, node: torch.fx.Node) -> emit.Result
                 _enclosing_span(ctx, block_ids[level]),
             ),
         ):
-            _refuse_unmaskable_running(ctx, block_ids[level], running, body, positions)
+            _refuse_unmaskable_running(ctx, block_ids[level], running, body)
             _refuse_reduced_after_loop(ctx, block_ids[level], node, running, body)
             for name, arg in zip(names, block_args[count:], strict=True):
                 ctx.tensors.rebind(name, arg)
@@ -545,14 +538,12 @@ def _refuse_unmaskable_running(
     block_id: int,
     running: list[torch.fx.Node | None],
     body: torch.fx.Graph,
-    positions: list[int],
 ) -> None:
     """Refuse a running value a partial tile leaves wrong, silently."""
     if block_id not in ctx.block_id_to_valid:
         return
-    placeholders = list(body.find_nodes(op="placeholder"))
     tile = ctx.geometry.tile_extent(block_id)
-    for position, node in zip(positions, running, strict=True):
+    for node in running:
         if node is None or not isinstance(node.meta["val"], torch.Tensor):
             continue
         shape = node.meta["val"].shape
@@ -567,20 +558,6 @@ def _refuse_unmaskable_running(
                 ),
                 alternatives=[
                     "the size from hl.register_block_size, for both",
-                    "block sizes that divide the sizes they tile, with static_shapes=True",
-                ],
-            )
-        if not any(ctx.env.resolve_block_id(size) == block_id for size in shape):
-            continue
-        if _masked_inside(ctx, placeholders[position], body):
-            raise UnsupportedOperationError(
-                "a running value reduced inside a loop with a partial tile",
-                reason=(
-                    "the tile's mask would hide its elements past the partial "
-                    "tile, which hold earlier tiles' values"
-                ),
-                alternatives=[
-                    "the reduction after the loop",
                     "block sizes that divide the sizes they tile, with static_shapes=True",
                 ],
             )
@@ -603,7 +580,7 @@ def _refuse_reduced_after_loop(
     outputs = outputs if isinstance(outputs, (list, tuple)) else [outputs]
     for index, (node, output) in enumerate(zip(running, outputs, strict=True)):
         if node is None and not all(
-            kept and keeps_zero(ctx, output)
+            kept and zero_in_padding(ctx, output, block_id)
             for kept in _uses_after_loop(ctx, block_id, loop, index)
         ):
             raise UnsupportedOperationError(
@@ -637,7 +614,7 @@ def _uses_after_loop(
             if user.op == "output":
                 (outputs,) = user.args
                 outputs = outputs if isinstance(outputs, (list, tuple)) else [outputs]
-                enclosing = _enclosing_loop(ctx, user.graph)
+                enclosing = enclosing_loop(ctx, user.graph)
                 if enclosing is not None and current in outputs:
                     stack.extend(
                         (next_user, clean)
@@ -672,7 +649,10 @@ def _uses_after_loop(
             elif user.target is tracing_ops._mask_to or (
                 _has_tile_dim(ctx, block_id, user)
             ):
-                kept = user.target in (*_KEEP_ZERO_AFTER, *_SUMS)
+                kept = user.target in (*_KEEP_ZERO_AFTER, *_SUMS) or (
+                    user.target in PRODUCTS
+                    and stays_zero_in_product(ctx, user, block_id, zero=current)
+                )
                 stack.append((user, clean and kept))
             else:
                 uses.append(clean and user.target in _SUMS)
@@ -687,60 +667,11 @@ def _result_users(loop: torch.fx.Node, index: int) -> list[torch.fx.Node]:
     ]
 
 
-def _enclosing_loop(ctx: BuildContext, body: torch.fx.Graph) -> torch.fx.Node | None:
-    """The loop whose body is ``body``."""
-    graphs = ctx.host_function.device_ir.graphs
-    for info in graphs.values() if isinstance(graphs, dict) else graphs:
-        for node in info.graph.nodes:
-            if _is_loop(node) and graphs[node.args[0]].graph is body:
-                return node
-    return None
-
-
 def _has_tile_dim(ctx: BuildContext, block_id: int, node: torch.fx.Node) -> bool:
     value = node.meta.get("val")
     return isinstance(value, torch.Tensor) and any(
         ctx.env.resolve_block_id(size) == block_id for size in value.shape
     )
-
-
-def keeps_zero(ctx: BuildContext, node: object) -> bool:
-    """``node``, in a loop's body, is 0 where the tiles it loads are padded."""
-    if not isinstance(node, torch.fx.Node):
-        return False
-    if node.target is hl_memory.load:
-        return True
-    if node.op == "placeholder":
-        enclosing = _enclosing_loop(ctx, node.graph)
-        if enclosing is None:
-            return False
-        position = list(node.graph.find_nodes(op="placeholder")).index(node)
-        return keeps_zero(ctx, enclosing.args[3][position])
-    if node.target is tracing_ops._mask_to:
-        return node.args[1] == 0
-    if node.target in _SAME_ELEMENTS:
-        return keeps_zero(ctx, node.args[0])
-    if node.target is tracing_ops._phi:
-        return keeps_zero(ctx, node.args[1])
-    if node.target is operator.getitem and _is_loop(node.args[0]):
-        inner = ctx.host_function.device_ir.graphs[node.args[0].args[0]].graph
-        (outputs,) = next(iter(inner.find_nodes(op="output"))).args
-        outputs = outputs if isinstance(outputs, (list, tuple)) else [outputs]
-        return keeps_zero(ctx, outputs[node.args[1]])
-    operands = [keeps_zero(ctx, arg) for arg in node.args]
-    if node.target in (torch.ops.aten.mul.Tensor, torch.ops.aten.mul.Scalar):
-        # 0 times a value computed from padding may not be 0: 0 / 0, 0 * inf.
-        return any(operands) and all(
-            kept or not isinstance(arg, torch.fx.Node)
-            for kept, arg in zip(operands, node.args, strict=False)
-        )
-    if node.target in (
-        torch.ops.aten.add.Tensor,
-        torch.ops.aten.sub.Tensor,
-        torch.ops.aten.neg.default,
-    ):
-        return all(operands)
-    return False
 
 
 def _tile_has_symbol(ctx: BuildContext, block_id: int, body: torch.fx.Graph) -> bool:
@@ -753,29 +684,6 @@ def _tile_has_symbol(ctx: BuildContext, block_id: int, body: torch.fx.Graph) -> 
             ctx.env.resolve_block_id(size) == block_id for size in value.shape
         ):
             return True
-    return False
-
-
-def _masked_inside(
-    ctx: BuildContext, placeholder: torch.fx.Node, body: torch.fx.Graph
-) -> bool:
-    """A value computed from ``placeholder`` reaches a ``_mask_to`` in ``body`` or
-    in a loop nested in it."""
-    reached = {placeholder}
-    for node in body.nodes:
-        if node.target is torch.ops.aten.sym_size.int:
-            continue
-        if any(value in reached for value in node.all_input_nodes):
-            if node.target is tracing_ops._mask_to:
-                return True
-            if _is_loop(node):
-                inner = ctx.host_function.device_ir.graphs[node.args[0]].graph
-                for arg, inner_arg in zip(
-                    node.args[3], inner.find_nodes(op="placeholder"), strict=False
-                ):
-                    if arg in reached and _masked_inside(ctx, inner_arg, inner):
-                        return True
-            reached.add(node)
     return False
 
 

@@ -789,25 +789,16 @@ def _dot_kernel(fn: object) -> helion.Kernel:
 
 
 @pytest.mark.parametrize(
-    "fn", [dot_of_shifted, dot_of_one_shifted], ids=lambda v: v.__name__
-)
-def test_dot_of_a_computed_operand_at_a_partial_k_refused(fn: object) -> None:
-    """Regression: ``hl.dot`` gets no mask from Helion: 2.1 % off at 32x56x32, where
-    ``torch.addmm`` is right. ``dot_of_one_shifted`` is
-    right without the refusal: nothing proves the other operand finite."""
-    a, b = torch.rand(32, 56) + 1.0, torch.rand(56, 32) + 1.0
-    with pytest.raises(UnsupportedOperationError, match=r"torch\.addmm"):
-        _dot_kernel(fn)(a, b)
-
-
-@pytest.mark.parametrize(
     ("fn", "ref"),
     [
         (addmm_of_shifted, lambda a, b: (a + 1) @ (b + 1)),
+        # Helion masks no operand of hl.dot: this one was 2.1 % off.
+        (dot_of_shifted, lambda a, b: (a + 1) @ (b + 1)),
+        (dot_of_one_shifted, lambda a, b: a @ (b + 1)),
         (dot_of_loads, operator.matmul),
         (dot_of_scaled, lambda a, b: (a * 2) @ -b),
     ],
-    ids=["addmm", "loads", "scaled"],
+    ids=["addmm", "dot", "dot_of_one", "loads", "scaled"],
 )
 def test_right_contractions_at_a_partial_k(fn: object, ref: object) -> None:
     torch.manual_seed(0)

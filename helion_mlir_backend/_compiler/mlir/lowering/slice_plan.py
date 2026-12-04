@@ -12,6 +12,7 @@ rest, stores drop it).
 from __future__ import annotations
 
 from dataclasses import dataclass
+from dataclasses import replace
 from typing import TYPE_CHECKING
 from typing import Literal
 
@@ -128,6 +129,7 @@ def plan_slice(
     from ..analysis.signature import runtime_index_expr
     from ..support.errors import NodeLoweringError
     from ..support.index_meta import resolve_index_descriptor
+    from ..support.index_meta import specialized_blocks
 
     owned = owned or {}
     base_shape = ir.RankedTensorType(base.type).shape
@@ -153,6 +155,12 @@ def plan_slice(
             continue
 
         descriptor = resolve_index_descriptor(ctx, index_node)
+        blocks = specialized_blocks(ctx, index_node)
+        if descriptor.block_id is None and blocks:
+            size = ctx.sizes.extent(base, dimension, name)
+            descriptor = replace(
+                descriptor, block_id=_block_over(ctx, blocks, size, index_node)
+            )
         owner = owned.get(dimension)
         if owner is not None:
             inner = (
@@ -250,6 +258,26 @@ def plan_slice(
         dims.append(full(len(dims), slice(None)))
 
     return SlicePlan(dims)
+
+
+def _block_over(
+    ctx: BuildContext, blocks: list[int], extent: emit.Size, index_node: torch.fx.Node
+) -> int:
+    """Which of the active ``blocks`` the tile ``index_node`` of a dim of ``extent``
+    belongs to. Loops over the same range from 0 are alike if it has one tile."""
+    from ..support.errors import UnsupportedOperationError
+
+    over = [block for block in blocks if ctx.block_id_to_bounds[block] == (0, extent)]
+    if len(over) == 1 or (over and extent == 1):
+        return over[0]
+    raise UnsupportedOperationError(
+        "a tile of one element in nested loops",
+        reason=(
+            f"'{index_node.name}' may be the tile of several loops: "
+            "hl.register_block_size gave them the same constant size"
+        ),
+        alternatives=["hl.tile without a block_size from a dim of size 1"],
+    )
 
 
 def _from_the_end(ctx: BuildContext, offset: ir.Value, extent: ir.Value) -> ir.Value:

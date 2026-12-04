@@ -2,7 +2,7 @@
 
 Everything here comes from Helion's own metadata, never from tensor shapes:
 - the block size of each block id from the config (``BlockSizeInfo.from_config``; for an
-  ``hl.grid`` loop this is its step),
+  ``hl.grid`` loop this is its step), unless Helion made it a constant,
 - the iteration span from ``BlockSizeInfo.size`` (``end - begin``),
 - tile vs grid kind from the loop target's type (``TileIndexType`` / ``GridIndexType``),
 - the ``begin``/``end`` of every top-level loop from its ``hl.tile``/``hl.grid`` call.
@@ -98,7 +98,9 @@ class KernelGeometry:
                     info.block_id, None, "tile", None, span_expr, whole=True
                 )
                 continue
-            configured = info.from_config(config)
+            # Helion makes a block size that comes from a dim of size 1 the constant 1.
+            constant = _static_int_or_none(info.var)
+            configured = 1 if constant == 1 else info.from_config(config)
             block_size = _static_int(
                 configured if configured is not None else info.size,
                 f"block size of block_id {info.block_id}",

@@ -35,6 +35,10 @@ def inline_mlir(
     The function is cloned into the kernel's module and inlined into it before
     bufferization, so the lighthouse pipeline lowers it with the rest of the kernel.
 
+    Past the end of a partial tile, the arguments hold padding: 0 in a loaded tile, any
+    value in a computed one. A result with the tile's dim has to keep lane ``i`` at
+    position ``i``, as a reduction in the kernel leaves out the lanes past the end.
+
     Args:
         source: MLIR text, or an ``mlir.ir.Module``, with ``func.func`` ops only;
             the first one is called. It must be a module-level global (Helion

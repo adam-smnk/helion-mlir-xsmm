@@ -24,6 +24,8 @@ import torch
 from ..support import UnsupportedOperationError
 from . import emit
 from .control_flow import lower_subgraph
+from .padding import is_partial
+from .padding import masked
 from .registry import lowers
 from .view_ops import put
 from .view_ops import reshape
@@ -51,17 +53,9 @@ _ZERO_NEUTRAL = (arith_d.AddFOp, arith_d.AddIOp, arith_d.OrIOp)
 """Combiners padding's 0 doesn't change."""
 
 
-def _partial_tile(ctx: BuildContext, source: torch.fx.Node, dim: int) -> bool:
-    """``source``'s dim ``dim`` is a tile dim with a partial tile here."""
-    if source.op == "call_function" and source.target is tracing_ops._mask_to:
-        source = source.args[0]
-    size = source.meta["val"].shape[dim]
-    return ctx.block_id_to_valid.get(ctx.env.resolve_block_id(size)) is not None
-
-
 def _refuse_partial_tile(ctx: BuildContext, source: torch.fx.Node, dim: int) -> None:
     """A reverse scan starts in the partial tile's padding: wrong values, silently."""
-    if _partial_tile(ctx, source, dim):
+    if is_partial(ctx, source, dim):
         raise UnsupportedOperationError(
             "a reverse hl.associative_scan over a partial tile",
             reason="the scan would start in the tile's padding",
@@ -77,7 +71,7 @@ def _refuse_masked_with_zero(
     """``hl.reduce``'s ``other`` is what padded lanes hold, 0 by default, and then
     Helion leaves no mask: wrong for any combiner but a sum, silently."""
     masked = source.op == "call_function" and source.target is tracing_ops._mask_to
-    if (masked and source.args[1] != 0) or not _partial_tile(ctx, source, dim):
+    if (masked and source.args[1] != 0) or not is_partial(ctx, source, dim):
         return
     known = _known_combiner(ctx, graph_id, source.meta["val"].dtype)
     if known is None or known[0] not in _ZERO_NEUTRAL:
@@ -99,7 +93,8 @@ def lower_reduce(ctx: BuildContext, node: torch.fx.Node) -> ir.Value:
     if dim is None:
         raise UnsupportedOperationError("hl.reduce", reason="dim=None")
     _refuse_masked_with_zero(ctx, graph_id, source, dim)
-    value, dim, extent = _source(ctx, source, dim)
+    other = source.args[1] if source.target is tracing_ops._mask_to else 0
+    value, dim, extent = _source(ctx, source, dim, other)
     known = _known_combiner(ctx, graph_id, source.meta["val"].dtype)
     if known is not None:
         result = _linalg_reduce(value, dim, *known)
@@ -129,7 +124,7 @@ def lower_scan(ctx: BuildContext, node: torch.fx.Node) -> ir.Value:
     known = _known_combiner(ctx, graph_id, source.meta["val"].dtype)
     if reverse and (known is None or known[0] not in _ZERO_NEUTRAL):
         _refuse_partial_tile(ctx, source, dim)
-    value, dim, extent = _source(ctx, source, dim)
+    value, dim, extent = _source(ctx, source, dim, 0 if reverse else None)
     combine = _combine(ctx, graph_id)
     value_type = ir.RankedTensorType(value.type)
     last = (
@@ -174,10 +169,15 @@ def _operands(node: torch.fx.Node, name: str) -> tuple:
 
 
 def _source(
-    ctx: BuildContext, source: torch.fx.Node, dim: int
+    ctx: BuildContext, source: torch.fx.Node, dim: int, other: float | None
 ) -> tuple[ir.Value, int, emit.Size]:
+    """``source``'s value, with ``other`` (``None``: anything) in its padding, the dim
+    from the front and its size."""
     value = ctx.get_value(source)
     dim %= ir.RankedTensorType(value.type).rank
+    if other is not None:
+        kept = masked(ctx, source, [dim], other)
+        value = value if kept is None else kept
     return value, dim, emit.sizes(value)[dim]
 
 
