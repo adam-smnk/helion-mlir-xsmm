@@ -14,6 +14,7 @@ from ..support import UnsupportedOperationError
 from ..support import ValueNotFoundError
 from ..support import static_dim
 from . import emit
+from .padding import may_be_partial
 from .registry import NOT_APPLICABLE
 from .registry import lowers
 
@@ -29,6 +30,58 @@ aten = torch.ops.aten
 def lower_view(ctx: BuildContext, node: torch.fx.Node) -> object:
     reshaped = view(ctx, node)
     return NOT_APPLICABLE if reshaped is None else reshaped
+
+
+@lowers(aten.constant_pad_nd.default)
+def lower_cropping_pad(ctx: BuildContext, node: torch.fx.Node) -> object:
+    """A pad with negative amounts as a slice, then the pad of the other amounts.
+
+    Torch crops with negative amounts, and Helion kernels have no other slice of a
+    tile's values. torch-mlir keeps them on a ``tensor.pad``, which the pipeline
+    miscompiles (wrong values, or no lowering): what cannot be a slice is refused."""
+    amounts = list(node.args[1])
+    if all(isinstance(amount, int) and amount >= 0 for amount in amounts):
+        return NOT_APPLICABLE
+
+    if not all(isinstance(amount, int) for amount in amounts):
+        raise UnsupportedOperationError(
+            "a pad by runtime amounts",
+            "they may be negative, which is a slice and not a pad",
+            ["hl.constexpr amounts"],
+        )
+
+    def refuse(reason: str, *alternatives: str) -> None:
+        raise UnsupportedOperationError(
+            "a pad with negative amounts", reason, list(alternatives)
+        )
+
+    source = node.args[0]
+    value = ctx.get_value(source)
+    if value is None:
+        raise ValueNotFoundError(source, context="padded tensor")
+    sizes = emit.sizes(value)
+    low, high = [0] * len(sizes), [0] * len(sizes)
+    for pair in range(len(amounts) // 2):  # from the last dim
+        low[-1 - pair], high[-1 - pair] = amounts[2 * pair : 2 * pair + 2]
+    for dim, (before, after) in enumerate(zip(low, high, strict=True)):
+        if before == after == 0:
+            continue
+        if may_be_partial(ctx, source.meta["val"].shape[dim]):
+            refuse(
+                f"dim {dim} is a partial tile, whose end is its padding",
+                "block sizes that divide the sizes they tile, with static_shapes=True",
+            )
+        if not isinstance(sizes[dim], int):
+            refuse(f"the size of dim {dim} is only known at run time", "hl.specialize")
+        sizes[dim] += min(before, 0) + min(after, 0)
+        if sizes[dim] < 1:
+            refuse(f"the amounts {amounts} leave nothing of dim {dim}")
+    offsets = [ctx.index_const(max(-before, 0)) for before in low]
+    cropped = emit.extract_slice(value, offsets, sizes)
+    fill = node.args[2] if len(node.args) > 2 else node.kwargs.get("value", 0)
+    return emit.pad(
+        cropped, [max(a, 0) for a in low], [max(a, 0) for a in high], fill or 0
+    )
 
 
 def view(ctx: BuildContext, node: torch.fx.Node) -> ir.Value | None:

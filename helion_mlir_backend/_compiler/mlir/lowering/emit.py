@@ -312,6 +312,24 @@ def pad_high(value: ir.Value, sizes: list[Size], shape: list[int]) -> ir.Value:
     return pad.result
 
 
+def pad(value: ir.Value, low: list[int], high: list[int], fill: float) -> ir.Value:
+    """``value`` with ``low`` elements of ``fill`` before and ``high`` after each
+    dim (none on a runtime-sized one); ``value`` itself if there are none."""
+    if not any([*low, *high]):
+        return value
+    source = ir.RankedTensorType(value.type)
+    shape = [
+        size if a == b == 0 else a + size + b
+        for a, size, b in zip(low, source.shape, high, strict=True)
+    ]
+    result_type = ir.RankedTensorType.get(shape, source.element_type)
+    padded = tensor_d.PadOp(result_type, value, [], [], low, high)
+    body = padded.regions[0].blocks.append(*[ir.IndexType.get()] * len(shape))
+    with ir.InsertionPoint(body):
+        tensor_d.YieldOp(constant(source.element_type, fill))
+    return padded.result
+
+
 def keep_past(value: ir.Value, old: ir.Value, bounds: dict[int, ir.Value]) -> ir.Value:
     """``old`` with its ``index(dim) < bounds[dim]`` part from ``value``."""
     extents = list(starmap(bounds.get, enumerate(sizes(value))))

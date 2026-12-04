@@ -240,7 +240,9 @@ class BuildContext:
             return None
         size = self.geometry.tile_extent(block_id)
         d0, d1 = ir.AffineDimExpr.get(0), ir.AffineDimExpr.get(1)
-        if span is not None and span % size == 0:
+        if span is None:  # ``hl.tile(b, b + 64)``: runtime bounds, a static distance.
+            span = self.geometry.block(block_id).span
+        if size and span is not None and span % size == 0:
             return None
         if isinstance(begin, int) and isinstance(end, int):
             if end <= begin or (end - begin) % size == 0:
