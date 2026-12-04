@@ -27,6 +27,7 @@ import torch
 import torch.fx
 
 from ..support.errors import DynamicShapeError
+from ..support.errors import UnsupportedOperationError
 
 if TYPE_CHECKING:
     from helion._compiler.compile_environment import CompileEnvironment
@@ -105,13 +106,22 @@ class KernelGeometry:
                 configured if configured is not None else info.size,
                 f"block size of block_id {info.block_id}",
             )
-            blocks[info.block_id] = BlockGeometry(
+            block = BlockGeometry(
                 block_id=info.block_id,
                 block_size=block_size,
                 kind=kinds.get(info.block_id, "tile"),
                 span=span,
                 span_expr=span_expr,
             )
+            if constant not in (None, 1, block.tile_extent):
+                # The trace's tensors have that size.
+                raise UnsupportedOperationError(
+                    "an op that needs the size of a tile as a number",
+                    reason=f"Helion traces block {info.block_id} with {constant}, not "
+                    f"with its size {block.tile_extent}",
+                    alternatives=[f"tiles of {constant}, all of them whole"],
+                )
+            blocks[info.block_id] = block
         root_bounds: dict[int, LoopBounds] = {}
         for block_ids, (begins, ends) in root_calls:
             for block_id, begin, end in zip(block_ids, begins, ends, strict=True):

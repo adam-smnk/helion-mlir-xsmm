@@ -25,6 +25,7 @@ from typing import TYPE_CHECKING
 import torch
 
 from . import native
+from .size_variants import find_variant
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -192,7 +193,7 @@ def _find_bound(kernel: object, args: tuple[object, ...]) -> object | None:
         signature = kernel._base_specialization_key(candidate)  # type: ignore[attr-defined]
         key = kernel._get_bound_kernel_cache_key(candidate, signature)  # type: ignore[attr-defined]
         if key is not None and (bound := kernel._bound_kernels.get(key)) is not None:  # type: ignore[attr-defined]
-            return bound
+            return find_variant(bound, candidate)
     return None
 
 

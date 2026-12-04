@@ -27,8 +27,10 @@ def install() -> bool:
     try:
         from helion._compiler.backend_registry import register_compiler_backend
         from helion.runtime.kernel import BoundKernel
+        from helion.runtime.kernel import Kernel
 
         from helion_mlir_backend._compiler import call_trace
+        from helion_mlir_backend._compiler import size_variants
         from helion_mlir_backend._compiler.mlir.aten_bridge.original_args import (
             install_original_args_capture,
         )
@@ -45,11 +47,13 @@ def install() -> bool:
     _register_autotune_cache()
     _accept_mlir_module_globals()
     _keep_runtime_slice_sizes(MLIRBackend)
+    _trace_empty_slices_as_any(MLIRBackend)
     _key_function_args_by_globals_and_defaults(MLIRBackend)
     _key_constexpr_by_type_and_bits(MLIRBackend)
     _key_ints_read_at_compile_time(BoundKernel, MLIRBackend)
     _fast_key_functions_and_constexpr(MLIRBackend)
     _check_module_lookups(MLIRBackend)
+    size_variants.install(Kernel, BoundKernel, MLIRBackend)
     call_trace.install(MLIRBackend)
     install_trace_mode()
     install_original_args_capture()
@@ -118,6 +122,33 @@ def _keep_runtime_slice_sizes(MLIRBackend: type) -> None:
 
     CompileEnvironment.try_concretize_symint = try_concretize_symint
     CompileEnvironment._helion_mlir_runtime_slice_sizes = True
+
+
+def _trace_empty_slices_as_any(MLIRBackend: type) -> None:
+    """Trace a ``:`` slice that is empty in the first call as one of any size.
+
+    Helion gives the symbol of a slice of runtime size the next power of two as its
+    example, 1 for an empty one, and torch then takes it for a size of 1. For an empty
+    slice of static size Helion has 2 for that reason.
+    """
+    from helion._compiler.compile_environment import CompileEnvironment
+    from helion._compiler.compile_environment import shape_env_var_hints
+    import sympy
+
+    original = CompileEnvironment.allocate_reduction_dimension
+    if getattr(original, "_helion_mlir_empty_slices", False):
+        return
+
+    def allocate(self: CompileEnvironment, size: int | torch.SymInt) -> object:
+        info = original(self, size)
+        if isinstance(self.backend, MLIRBackend) and self.size_hint(size) == 0:
+            hints = shape_env_var_hints(self.shape_env)
+            if hints.get(info.symbol()) == 1:
+                hints[info.symbol()] = sympy.Integer(2)
+        return info
+
+    allocate._helion_mlir_empty_slices = True  # type: ignore[attr-defined]
+    CompileEnvironment.allocate_reduction_dimension = allocate
 
 
 class _SameObject:
@@ -231,7 +262,7 @@ def _source_steps(source: object) -> tuple[str, object] | None:
     steps)``, each step ``("attr", name)`` or ``("item", index)``. Helion's
     ``make_extractor`` can't read a closure cell, e.g.
     ``L['fn'].__closure__[0].cell_contents``. ``None``: no value of an argument, or
-    a tensor's size, which the key holds anyway. Steps ``None``: an argument's value
+    a tensor's size (``_compiler/size_variants.py``). Steps ``None``: an argument's value
     by a chain this can't follow, so the caller keys all the ints in that argument
     rather than leave them stale."""
     from torch._dynamo.source import AttrSource
