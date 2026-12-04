@@ -346,6 +346,8 @@ def _gemm_of_floats(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
 def _integers(dtype: str, *shape: int) -> torch.Tensor:
     if dtype == "bool":
         return torch.randint(0, 2, shape).bool()
+    if dtype == "uint8":
+        return torch.randint(0, 256, shape, dtype=torch.uint8)
     return torch.randint(-100, 100, shape, dtype=getattr(torch, dtype))
 
 
@@ -360,6 +362,8 @@ def _integers(dtype: str, *shape: int) -> torch.Tensor:
         ("bool", "bool"),
         ("int8", "int32"),
         ("bool", "int16"),
+        ("uint8", "uint8"),
+        ("uint8", "int8"),
         ("int32", "float32"),
     ],
     ids="_".join,

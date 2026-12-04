@@ -476,6 +476,8 @@ def entry_args(module: ir.Module, entry: str) -> tuple[EntryArg, ...]:
             )
             element_type = memref.element_type
         dtype = mlir_dtype_to_torch(str(element_type))
+        if "helion.dtype" in attrs:
+            dtype = getattr(torch, ir.StringAttr(attrs["helion.dtype"]).value)
         if dtype is None or (role == "scalar" and dtype not in _SCALAR_CTYPES):
             kind = "scalar" if role == "scalar" else "memref"
             raise ValueError(f"'{entry}' takes a {kind} of unsupported {element_type}")

@@ -145,11 +145,17 @@ def _dispatch(ctx: BuildContext, node: torch.fx.Node) -> ir.Value | None:
     from ..aten_bridge import lower_via_aten_helper
     from ..support import UnsupportedOperationError
     from .padding import neutral_padding
+    from .unsigned_ops import lower_unsigned
+    from .unsigned_ops import touches_unsigned
 
     if node.op != "call_function":
         raise UnsupportedOperationError(node.op, reason=f"FX node kind of {node.name}")
     refuse_counting_partial_tiles(ctx, node)
     with neutral_padding(ctx, node):
+        if touches_unsigned(node):
+            result = lower_unsigned(ctx, node)
+            if result is not NOT_APPLICABLE:
+                return result
         for handler in handlers_for(node.target):
             result = handler(ctx, node)
             if result is not NOT_APPLICABLE:

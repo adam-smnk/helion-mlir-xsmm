@@ -55,6 +55,7 @@ from .aten_bridge import AtenHelperTable
 from .build_context import BuildContext
 from .lowering import build_phase_body
 from .lowering import lower_node
+from .lowering.unsigned_ops import UNSIGNED
 from .support import MLIRBackendError
 from .support import torch_dtype_to_mlir
 from .support.compile_lock import compile_lock
@@ -62,6 +63,7 @@ from .support.compile_lock import compile_lock
 if TYPE_CHECKING:
     from helion._compiler.compile_environment import CompileEnvironment
     from helion._compiler.host_function import HostFunction
+    import torch
 
     from .analysis.signature import PhaseSignature
     from .analysis.signature import ScalarArg
@@ -193,12 +195,14 @@ class MLIRModuleBuilder:
             ir.MemRefType.get(list(t.shape), t.element_type) for t in tensor_types
         ]
         arg_types += [_scalar_type(scalar) for scalar in scalars]
+        arg_attrs = [
+            _arg_attr(ref.name, _role(ref), ref.tensor_param, ref.fake.dtype)
+            for ref in refs
+        ]
+        arg_attrs += [_arg_attr(scalar.host_expr, "scalar", None) for scalar in scalars]
         fn = func_d.FuncOp(self.hf.name, ir.FunctionType.get(arg_types, []))
         fn.attributes["sym_visibility"] = ir.StringAttr.get("public")
-        fn.attributes["arg_attrs"] = ir.ArrayAttr.get(
-            [_arg_attr(ref.name, _role(ref), ref.tensor_param) for ref in refs]
-            + [_arg_attr(scalar.host_expr, "scalar", None) for scalar in scalars]
-        )
+        fn.attributes["arg_attrs"] = ir.ArrayAttr.get(arg_attrs)
         entry = fn.add_entry_block()
         with ir.InsertionPoint(entry):
             args = list(entry.arguments)
@@ -264,12 +268,17 @@ def _role(ref: TensorRef) -> str:
     return "inout" if ref.written else "in"
 
 
-def _arg_attr(name: str, role: str, tensor_param: int | None) -> ir.DictAttr:
-    """Entry argument metadata: host expression, role, tensor-parameter position."""
+def _arg_attr(
+    name: str, role: str, tensor_param: int | None, dtype: torch.dtype | None = None
+) -> ir.DictAttr:
+    """Entry argument metadata: host expression, role, tensor-parameter position, and
+    the dtype if it is unsigned (the MLIR type has no sign)."""
     attrs = {
         "helion.name": ir.StringAttr.get(name),
         "helion.role": ir.StringAttr.get(role),
     }
+    if dtype in UNSIGNED:
+        attrs["helion.dtype"] = ir.StringAttr.get(str(dtype).removeprefix("torch."))
     if tensor_param is not None:
         attrs["helion.param"] = ir.IntegerAttr.get(
             ir.IntegerType.get_signless(64), tensor_param

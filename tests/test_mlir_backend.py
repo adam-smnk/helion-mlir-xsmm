@@ -66,8 +66,19 @@ class TestTypeConversions:
 
         with mlir_context, pytest.raises(UnsupportedOperationError):
             torch_dtype_to_mlir(torch.complex64)
-        with mlir_context, pytest.raises(UnsupportedOperationError, match="signless"):
-            torch_dtype_to_mlir(torch.uint8)
+
+    def test_unsigned_dtype_to_mlir(self, mlir_context):
+        """Signless: the sign is the torch dtype's (``lowering/unsigned_ops.py``)."""
+        from helion_mlir_backend._compiler.mlir.support.type_utils import (
+            mlir_dtype_to_torch,
+        )
+        from helion_mlir_backend._compiler.mlir.support.type_utils import (
+            torch_dtype_to_mlir,
+        )
+
+        with mlir_context:
+            assert str(torch_dtype_to_mlir(torch.uint8)) == "i8"
+            assert mlir_dtype_to_torch("i8") is torch.int8
 
 
 class TestBackendStructure:

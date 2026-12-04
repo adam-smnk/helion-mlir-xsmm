@@ -17,13 +17,23 @@ _DTYPE_TO_MLIR: dict[torch.dtype, str] = {
     torch.bool: "i1",
 }
 
+_UNSIGNED_TO_MLIR: dict[torch.dtype, str] = {
+    torch.uint8: "i8",
+    torch.uint16: "i16",
+    torch.uint32: "i32",
+    torch.uint64: "i64",
+}
+"""``arith`` and ``linalg`` integers have no sign: what computes with these takes it
+from the torch dtype (``lowering/unsigned_ops.py``)."""
+
 _MLIR_TO_DTYPE: dict[str, torch.dtype] = {
     mlir_name: dtype for dtype, mlir_name in _DTYPE_TO_MLIR.items()
 }
 
 
 def mlir_dtype_to_torch(name: str) -> torch.dtype | None:
-    """The PyTorch dtype of an MLIR scalar type name, if it has one."""
+    """The PyTorch dtype of an MLIR scalar type name, if it has one: the signed one of
+    an integer."""
     return _MLIR_TO_DTYPE.get(name)
 
 
@@ -35,15 +45,11 @@ def torch_dtype_to_mlir(dtype: torch.dtype) -> ir.Type:
 
     from .errors import UnsupportedOperationError
 
-    name = _DTYPE_TO_MLIR.get(dtype)
+    name = _DTYPE_TO_MLIR.get(dtype) or _UNSIGNED_TO_MLIR.get(dtype)
     if name is None:
-        reason = (
-            "arith/linalg integers are signless and this backend lowers them with "
-            "signed semantics"
-            if dtype == torch.uint8
-            else "no MLIR element type mapping"
+        raise UnsupportedOperationError(
+            f"dtype {dtype}", reason="no MLIR element type mapping"
         )
-        raise UnsupportedOperationError(f"dtype {dtype}", reason=reason)
     return ir.Type.parse(name)
 
 
