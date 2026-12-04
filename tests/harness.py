@@ -47,6 +47,17 @@ def opt_pipeline() -> contextlib.AbstractContextManager[None]:
     return use_pipeline("opt")
 
 
+def kernel_function(source: str, name: str, directory: Path) -> Callable[..., object]:
+    """The function ``name`` of ``source``, from a file in ``directory``: Helion reads a
+    kernel's source from its file."""
+    path = directory / f"{name}.py"
+    path.write_text(source)
+    spec = importlib.util.spec_from_file_location(name, path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return getattr(module, name)
+
+
 _FAKE_MODE = FakeTensorMode()
 
 

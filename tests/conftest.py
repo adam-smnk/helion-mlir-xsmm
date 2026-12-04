@@ -73,10 +73,13 @@ def _run_isolated(
     os.dup2(fd, 2)
     os.environ.clear()
     os.environ.update(env)
-    # The fork server does not run pytest's session hooks.
+    # The fork server runs neither pytest's session hooks nor fixtures that seed.
+    import torch
+
     from tests import ir_invariants
 
     ir_invariants.install()
+    torch.manual_seed(0)
     try:
         getattr(importlib.import_module(module), name)(**kwargs)
     except pytest.skip.Exception as skipped:
