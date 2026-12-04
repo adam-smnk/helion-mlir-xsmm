@@ -135,8 +135,11 @@ def test_large_k_small_output_reaches_amx(monkeypatch: pytest.MonkeyPatch) -> No
         (48, 48, 130, (32, 32, 64)),
         (64, 64, 256, (32, 32, 64), True, False),
         (64, 64, 256, (32, 32, 64), False, True),
+        # K of one AMX step, on tiles with register loops.
+        (64, 64, 32, (64, 64, 32)),
+        (80, 64, 32, (64, 32, 32), True, False),
     ],
-    ids=["rest_chunk", "partial", "trans_a", "trans_b"],
+    ids=["rest_chunk", "partial", "trans_a", "trans_b", "k32", "k32_partial"],
 )
 def test_fused_pack_reaches_amx(case: tuple) -> None:
     _assert_only_amx(_after(*_fused_pack_case(*case)))

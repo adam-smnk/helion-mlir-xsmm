@@ -1,4 +1,4 @@
-"""``helion_mlir_utils`` f32 GEMM paths: split-K for few output tiles, the
+"""``helion_mlir_utils`` GEMM paths: split-K for few output tiles, the
 batched kernel of ``bmm`` (batch as a grid dim), and their gates."""
 
 from __future__ import annotations
@@ -132,7 +132,7 @@ def test_bmm_bf16_gate(
         ("64", (128, 512, 1024, 2048), (1, 512, 512, 512)),  # the accumulator's limit
         ("64", (128, 1024, 1024, 1024), (1, 512, 512, 512)),
         ("64", (4, 32, 32, 64), (1, 32, 32, 64)),  # no tile left to halve: threads idle
-        # One AMX block per tile keeps K whole: in chunks it doesn't reach AMX.
+        # One AMX block per tile keeps K whole.
         ("16", (4, 64, 32, 1024), (1, 32, 32, 1024)),
         ("64", (8, 32, 32, 1024), (1, 32, 32, 1024)),
         ("64", (8, 64, 64, 1024), (1, 32, 32, 1024)),
@@ -177,3 +177,70 @@ def test_bmm_bf16_batched_is_the_per_slice_result(
         patch.setattr(mm, "_bmm_batched_tiles", lambda *_: None)
         per_slice = mm.bmm(a16, b16).clone()
     assert _error(out, per_slice.double()) < 2e-2
+
+
+@pytest.mark.parametrize(
+    ("threads", "shape", "tiles"),
+    [
+        ("64", (256, 256, 16384), (8, 64, 128)),  # level 1 problem 6
+        ("64", (256, 256, 8192), (4, 64, 64)),
+        ("64", (512, 512, 16384), (8, 256, 128)),
+        ("64", (256, 256, 1 << 19), (64, 256, 128)),  # no more splits than threads
+        ("64", (256, 96, 16384), (8, 64, 32)),  # 96 columns: no wider tile divides them
+        ("4", (256, 256, 16384), (4, 256, 128)),
+        ("1", (256, 256, 16384), None),
+        ("64", (256, 256, 4096), None),  # small K
+        ("64", (512, 512, 8192), None),  # many output elements for the K
+        ("64", (256, 250, 16384), None),  # columns of no whole AMX block
+        ("64", (256, 256, 16390), None),  # K of no whole chunks
+    ],
+)
+def test_split_k_vnni_tiles(
+    monkeypatch: pytest.MonkeyPatch,
+    threads: str,
+    shape: tuple[int, int, int],
+    tiles: tuple[int, int, int] | None,
+) -> None:
+    monkeypatch.setenv("OMP_NUM_THREADS", threads)
+    assert mm._split_k_vnni_tiles(*shape) == tiles
+
+
+@pytest.mark.parametrize("threads", ["4", "8"])
+def test_split_k_bf16_matches_reference(
+    monkeypatch: pytest.MonkeyPatch, threads: str
+) -> None:
+    """Fresh inputs on the second call: the prepared call reads them; strided ones
+    take its fallback."""
+    monkeypatch.setenv("OMP_NUM_THREADS", threads)
+    calls = _spy(monkeypatch, "_split_k_vnni_call")
+    generator = torch.Generator().manual_seed(0)
+    for strided in (False, False, True):
+        a = torch.randn(64, 8192, generator=generator).to(torch.bfloat16)
+        b = torch.randn(8192, 96, generator=generator).to(torch.bfloat16)
+        if strided:
+            a, b = a.T.contiguous().T, b.T.contiguous().T
+        assert _error(mm.matmul(a, b), a.double() @ b.double()) < 1e-2
+    assert len(calls) == 1
+
+
+@pytest.mark.parametrize(
+    ("m", "n", "k", "trans_a", "trans_b"),
+    [
+        (96, 64, 32, False, False),
+        (96, 64, 32, True, False),
+        (65, 33, 32, False, True),
+        (40, 40, 20, False, False),  # padded to one step and whole tiles
+    ],
+)
+def test_bf16_k_of_one_amx_step(
+    m: int, n: int, k: int, trans_a: bool, trans_b: bool
+) -> None:
+    a = torch.randn(m, k, dtype=torch.bfloat16)
+    b = torch.randn(k, n, dtype=torch.bfloat16)
+    out = mm.matmul(
+        a.T.contiguous() if trans_a else a,
+        b.T.contiguous() if trans_b else b,
+        trans_a=trans_a,
+        trans_b=trans_b,
+    )
+    assert _error(out, a.double() @ b.double()) < 1e-2
