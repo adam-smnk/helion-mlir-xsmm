@@ -255,6 +255,8 @@ FLOAT_OPS: dict[str, tuple[Op, float]] = {
     "sin": (lambda x, y: torch.sin(x), 2),
     "cos": (lambda x, y: torch.cos(x), 2),
     "atan2": (lambda x, y: torch.atan2(x, y), 40),
+    "sigmoid": (lambda x, y: torch.sigmoid(x), 5),
+    "gelu": (lambda x, y: F.gelu(x), 8),
     "gelu_tanh": (lambda x, y: F.gelu(x, approximate="tanh"), 8),
 }
 # Near a zero of the function, and where a polynomial ends in 0.
@@ -311,6 +313,40 @@ def test_floats(dtype: torch.dtype) -> None:
             values = (x, y, got, wanted[name])
             wrong[name] = int((~good).sum()), *(value[i].item() for value in values)
     assert not wrong
+
+
+NARROW_OPS: dict[str, Op] = {
+    "addcmul": lambda x, y: torch.addcmul(x, x, y, value=0.1),
+    "addcdiv": lambda x, y: torch.addcdiv(x, x, y, value=0.1),
+    "product": lambda x, y: x * 0.1,
+    "quotient": lambda x, y: x / 0.3,
+    "quotient_by_integer": lambda x, y: x / 5001,
+    # Beyond the largest f16 value.
+    "product_with_large": lambda x, y: x * 1e5,
+    "quotient_of_number": lambda x, y: 0.3 / y,
+    # It rounds these numbers first, but not those above.
+    "add_alpha": lambda x, y: torch.add(x, y, alpha=0.3),
+    "sub_alpha": lambda x, y: torch.sub(x, y, alpha=0.3),
+    "rsub_alpha": lambda x, y: torch.rsub(x, y, alpha=0.3),
+    "number_minus_multiple": lambda x, y: torch.rsub(x, 0.7, alpha=0.3),
+    # torch rounds the quotient of tiles here, too.
+    "trunc": lambda x, y: torch.div(x, y, rounding_mode="trunc"),
+    # It divides by the number, but takes the remainder by its rounding.
+    "floor_by_number": lambda x, y: x // 0.1,
+    "remainder_by_number": lambda x, y: x % 0.1,
+    "fmod_by_number": lambda x, y: torch.fmod(x, 0.1),
+    "sigmoid": lambda x, y: torch.sigmoid(x),
+}
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16], ids=ids)
+def test_steps_and_numbers_are_rounded_as_in_torch(dtype: torch.dtype) -> None:
+    x = torch.linspace(-9.0, 9.0, 1009).to(dtype)
+    y = torch.linspace(0.3, 7.0, 1009).to(dtype).flip(0)
+    wanted = {name: op(x, y) for name, op in NARROW_OPS.items()}
+    # The approximated exponential can be on the other side of a tie, and a product that
+    # is fused with a sum.
+    expect_equal(results(NARROW_OPS, x, y, wanted), wanted, differing=10)
 
 
 @_kernel

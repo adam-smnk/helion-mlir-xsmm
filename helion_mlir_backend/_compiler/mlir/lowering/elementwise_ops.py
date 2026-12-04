@@ -13,9 +13,11 @@ import mlir.ir as ir
 import torch
 
 from ..aten_bridge import original_args
+from ..aten_bridge.narrow_floats import NARROW_FLOATS
 from ..support import UnsupportedOperationError
 from ..support import torch_dtype_to_mlir
 from . import emit
+from .padding import PRODUCTS
 from .registry import NOT_APPLICABLE
 from .registry import lowers
 
@@ -33,6 +35,29 @@ _BINARY_KINDS = {
     aten.mul.Tensor: "mul",
     aten.div.Tensor: "div",
 }
+
+
+@lowers(aten.mul.Tensor, aten.mul.Scalar, aten.div.Tensor, aten.div.Scalar)
+def lower_narrow_scaling(ctx: BuildContext, node: torch.fx.Node) -> object:
+    """``x * number`` and ``x / number`` with a result narrower than f32, for a number that
+    its type may not hold. torch takes the number itself, unlike for sums."""
+    dtype = node.meta["val"].dtype
+    if dtype not in NARROW_FLOATS:
+        return NOT_APPLICABLE
+    product = node.target in PRODUCTS
+    operands = original_args(node)[0][:2]
+    if not any(_may_round(ctx, x, dtype) for x in operands[0 if product else 1 :]):
+        return NOT_APPLICABLE
+    op = arith_d.mulf if product else arith_d.divf
+    return in_result_type(ctx, node, op, exact_numbers=True)
+
+
+def _may_round(ctx: BuildContext, operand: object, dtype: torch.dtype) -> bool:
+    """Whether ``operand`` is a runtime scalar, or a number that ``dtype`` doesn't hold."""
+    if isinstance(operand, torch.fx.Node):
+        value = ctx.get_value(operand)
+        return value is not None and not _is_tensor(value)
+    return torch.tensor(operand, dtype=dtype).item() != operand
 
 
 @lowers(*_BINARY_KINDS)

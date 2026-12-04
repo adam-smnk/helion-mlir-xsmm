@@ -25,6 +25,9 @@ from .nan_minmax import INDEX_OPS
 from .nan_minmax import NAN_PROPAGATING_OPS
 from .nan_minmax import propagate_nan
 from .nan_minmax import take_nan_index
+from .narrow_floats import in_f32
+from .narrow_floats import rounds_steps
+from .narrow_floats import with_narrow_ends
 from .samples import substitute
 from .scalar_compares import COMPARE_OPS
 from .scalar_compares import compare_in_tile_type
@@ -78,6 +81,26 @@ class HelperCache:
         """Lower ``requests`` (with the node each came from) into the cache."""
         for request, node in requests:
             _refuse_what_crashes_torch_mlir(request, node)
+        self._lower(requests)
+        self._round_once([request for request, _ in requests])
+
+    def _round_once(self, requests: list[HelperRequest]) -> None:
+        """Replace the helpers that round narrow floats on the way: see narrow_floats."""
+        wide = [
+            (request, in_f32(request))
+            for request in requests
+            if rounds_steps(self._functions[request.name])
+        ]
+        wide = [(request, in_wider) for request, in_wider in wide if in_wider]
+        missing = [in_wider for _, in_wider in wide if in_wider.name not in self]
+        if missing:
+            self._add(_run_torch_mlir(missing), missing)
+        for request, in_wider in wide:
+            self._functions[request.name] = with_narrow_ends(
+                self._functions[in_wider.name], request
+            )
+
+    def _lower(self, requests: list[tuple[HelperRequest, torch.fx.Node]]) -> None:
         batch = [request for request, _ in requests]
         try:
             helpers = _run_torch_mlir(batch)

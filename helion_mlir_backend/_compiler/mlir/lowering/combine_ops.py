@@ -4,6 +4,10 @@ combine function, as a sequential ``scf.for`` along the dimension.
 The combine graph is lowered once per step on whole slices, which is valid
 because a combine function is elementwise in its two arguments. A reduction whose
 combine function is one known op of its two arguments is a ``linalg.reduce``.
+
+Sums and products of floats narrower than f32 accumulate in f32 and round each result
+once, as torch's do (``aten_bridge/narrow_floats.py`` for those of ATen helpers). With
+another combine function each step is in the type it was written for.
 """
 
 from __future__ import annotations
@@ -21,6 +25,7 @@ from mlir.dialects import scf as scf_d
 import mlir.ir as ir
 import torch
 
+from ..aten_bridge.narrow_floats import is_narrow
 from ..support import UnsupportedOperationError
 from . import emit
 from .control_flow import lower_subgraph
@@ -48,6 +53,9 @@ _ARITH: dict[object, tuple[type | None, type | None, type | None]] = {
     aten.logical_or.default: (None, None, arith_d.OrIOp),
     aten.bitwise_or.Tensor: (None, arith_d.OrIOp, arith_d.OrIOp),
 }
+
+_ROUNDING = (arith_d.AddFOp, arith_d.MulFOp)
+"""Combiners of floats that round."""
 
 _ZERO_NEUTRAL = (arith_d.AddFOp, arith_d.AddIOp, arith_d.OrIOp)
 """Combiners padding's 0 doesn't change."""
@@ -126,6 +134,9 @@ def lower_scan(ctx: BuildContext, node: torch.fx.Node) -> ir.Value:
         _refuse_partial_tile(ctx, source, dim)
     value, dim, extent = _source(ctx, source, dim, 0 if reverse else None)
     combine = _combine(ctx, graph_id)
+    element_type = ir.RankedTensorType(value.type).element_type
+    # The whole tile, not each slice: that is faster to compile and to run.
+    value = emit.cast_tensor(value, _accumulation_type(element_type, known))
     value_type = ir.RankedTensorType(value.type)
     last = (
         extent - 1
@@ -157,7 +168,16 @@ def lower_scan(ctx: BuildContext, node: torch.fx.Node) -> ir.Value:
         item = take(ctx, value, dim, position)
         acc = combine(item, acc) if reverse else combine(acc, item)
         scf_d.YieldOp([acc, put(ctx, partial, acc, dim, position)])
-    return loop.results[1]
+    return emit.cast_tensor(loop.results[1], element_type)
+
+
+def _accumulation_type(
+    element_type: ir.Type, known: tuple[type, float] | None
+) -> ir.Type:
+    """The type that the combiner ``known`` accumulates elements in."""
+    if is_narrow(element_type) and known is not None and known[0] in _ROUNDING:
+        return ir.F32Type.get()
+    return element_type
 
 
 def _operands(node: torch.fx.Node, name: str) -> tuple:
@@ -237,10 +257,14 @@ def _linalg_reduce(
 ) -> ir.Value:
     value_type = ir.RankedTensorType(value.type)
     element_type = value_type.element_type
+    accumulate_type = _accumulation_type(element_type, (arith_op, identity))
     shape = [size for index, size in enumerate(emit.sizes(value)) if index != dim]
-    init = emit.filled(shape, element_type, identity)
+    init = emit.filled(shape, accumulate_type, identity)
     reduce = linalg_d.ReduceOp([init.type], [value], [init], [dim])
-    body = reduce.regions[0].blocks.append(element_type, element_type)
+    body = reduce.regions[0].blocks.append(element_type, accumulate_type)
     with ir.InsertionPoint(body):
-        linalg_d.YieldOp([arith_op(*body.arguments).result])
-    return reduce.results[0]
+        # In the body, as nothing fuses a cast into a linalg.reduce.
+        item, accumulator = body.arguments
+        item = emit.cast_scalar(item, accumulate_type)
+        linalg_d.YieldOp([arith_op(item, accumulator).result])
+    return emit.cast_tensor(reduce.results[0], element_type)

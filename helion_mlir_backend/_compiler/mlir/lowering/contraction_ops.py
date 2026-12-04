@@ -115,7 +115,9 @@ def emit_contraction(ctx: BuildContext, contraction: Contraction) -> ir.Value:
 
     acc = _operand(ctx, contraction.acc)
     _check_accumulator(contraction, spec, operand_type, result_type, acc)
-    return _emit_op(contraction, spec, lhs, rhs, acc)
+    # A narrow accumulator is rounded once per contraction, not for each element.
+    acc = emit.cast_tensor(acc, _accumulation_type(result_type))
+    return emit.cast_tensor(_emit_op(contraction, spec, lhs, rhs, acc), result_type)
 
 
 def _neutral_padding(
