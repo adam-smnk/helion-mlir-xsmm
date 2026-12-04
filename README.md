@@ -69,7 +69,7 @@ Run tests with pytest:
 pytest -v
 ```
 
-A whole-suite run is parallel (`pytest-xdist`, `-n auto`: one worker per physical core).
+A whole-suite run is parallel (`pytest-xdist`, `-n auto`: one worker per physical core the run may use).
 
 ## Linting
 

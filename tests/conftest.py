@@ -37,7 +37,7 @@ _SKIPPED = "isolated test skipped: "
 if (_workers := os.environ.get("PYTEST_XDIST_WORKER_COUNT")) is not None:
     # xdist workers share the cores; per-process OpenMP/torch pools would oversubscribe.
     os.environ.setdefault(
-        "OMP_NUM_THREADS", str(max(2, (os.cpu_count() or 2) // int(_workers)))
+        "OMP_NUM_THREADS", str(max(2, len(os.sched_getaffinity(0)) // int(_workers)))
     )
 # Test kernels run fixed configs; autotuning tests re-enable the search explicitly.
 os.environ["HELION_DISALLOW_AUTOTUNING"] = "1"
@@ -190,6 +190,18 @@ def pytest_configure(config: pytest.Config) -> None:
     )
 
 
+def _usable_cores() -> int:
+    """The physical cores this process may run on: xdist counts the whole machine's,
+    so a run bound to some of them started several workers per core."""
+    cores = set()
+    for cpu in os.sched_getaffinity(0):
+        siblings = pathlib.Path(
+            f"/sys/devices/system/cpu/cpu{cpu}/topology/thread_siblings_list"
+        )
+        cores.add(siblings.read_text() if siblings.exists() else str(cpu))
+    return len(cores)
+
+
 @pytest.hookimpl(optionalhook=True)
 def pytest_xdist_auto_num_workers(config: pytest.Config) -> int | None:
     """``-n auto`` (the default) parallelizes whole-suite runs only.
@@ -201,7 +213,14 @@ def pytest_xdist_auto_num_workers(config: pytest.Config) -> int | None:
         not (config.invocation_params.dir / arg.split("::")[0]).is_dir()
         for arg in config.args
     )
-    return 0 if targeted else None
+    if targeted:
+        return 0
+    if (
+        config.option.numprocesses == "logical"
+        or "PYTEST_XDIST_AUTO_NUM_WORKERS" in os.environ
+    ):
+        return None  # xdist's own count
+    return _usable_cores()
 
 
 def pytest_sessionstart(session: pytest.Session) -> None:
