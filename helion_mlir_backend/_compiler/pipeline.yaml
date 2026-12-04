@@ -27,6 +27,9 @@ Pipeline:
 
   ## Initial elementwise operations fusion to group them.
   - pass: "linalg-fuse-elementwise-ops"
+  ## Fusion moves the reshape of a loaded tile (x[r, t], r from a grid) to its store: stored
+  ## from before it, else the tile gets a buffer of its own and a copy.
+  - schedule: "helion_transforms.py[gen=insert_uncollapsed_tiles]"
 
   ## Small transposes stay one vector transpose: register tiling unrolls narrow ones per element.
   - schedule: "helion_transforms.py[gen=pin_transposes]"
@@ -127,6 +130,9 @@ Pipeline:
   # Rank-reduced slices of an output tile's empty tensor (from unit-dim folding)
   # stay empty tensors: else bufferization writes the tile to a temporary and copies.
   - schedule: "helion_transforms.py[gen=fold_empty_slices]"
+  ## Unit dims next to one of runtime size dropped by the slice, not by a reshape of it: its
+  ## buffer would have no known stride, and be read element by element.
+  - schedule: "helion_transforms.py[gen=fold_unit_dim_collapses]"
   # A tile swapped between two outputs would otherwise be read after it's overwritten.
   - schedule: "helion_transforms.py[gen=copy_overwritten_sources]"
   # A row written to a tile in a buffer of its own must not lose the other rows.
@@ -143,6 +149,9 @@ Pipeline:
   - pass: canonicalize
   - pass: cse
   - pass: canonicalize
+  ## Buffers that come out of branches with the strides these agree in: bufferization makes
+  ## all of them unknown if one differs, and they're read and copied element by element.
+  - schedule: "helion_transforms.py[gen=join_branch_layouts]"
   ## The copies left (partial tiles into their output region) row by row: between
   ## strided buffers, they are calls copying one element at a time.
   - schedule: "helion_transforms.py[gen=split_strided_copies]"

@@ -210,6 +210,17 @@ def materialize_copies() -> ir.Module:
     return schedule
 
 
+def insert_uncollapsed_tiles() -> ir.Module:
+    """Schedule: every function's tiles that are stored without their unit dims stored
+    with them, so that they are written where they're stored."""
+    ht.HelionTransformDialect.load()
+    with schedule_boilerplate() as (schedule, named_seq):
+        funcs = lh_transform.match_op(named_seq.bodyTarget, "func.func")
+        ht.insert_uncollapsed_tiles(funcs)
+        transform.yield_()
+    return schedule
+
+
 def fold_pad_unit_inserts() -> ir.Module:
     """Schedule: pads put back into unit dims by an insert into an empty tensor,
     in every function, as reshapes."""
@@ -594,6 +605,29 @@ def mark_partial_writes() -> ir.Module:
     ht.HelionTransformDialect.load()
     with schedule_boilerplate() as (schedule, named_seq):
         ht.mark_partial_writes(lh_transform.match_op(named_seq.bodyTarget, "func.func"))
+        transform.yield_()
+    return schedule
+
+
+def fold_unit_dim_collapses() -> ir.Module:
+    """Schedule: every function's slices that a collapse drops unit dims of drop them
+    themselves, if the stride of a row of runtime size would get lost otherwise."""
+    ht.HelionTransformDialect.load()
+    with schedule_boilerplate() as (schedule, named_seq):
+        funcs = lh_transform.match_op(named_seq.bodyTarget, "func.func")
+        ht.fold_unit_dim_collapses(funcs)
+        transform.yield_()
+    return schedule
+
+
+def join_branch_layouts() -> ir.Module:
+    """Schedule: the buffers that come out of every function's branches with the strides
+    that both branches have."""
+    ht.HelionTransformDialect.load()
+    with schedule_boilerplate() as (schedule, named_seq):
+        funcs = lh_transform.match_op(named_seq.bodyTarget, "func.func")
+        ht.join_branch_layouts(funcs)
+        lh_transform.cleanup(named_seq.bodyTarget)
         transform.yield_()
     return schedule
 

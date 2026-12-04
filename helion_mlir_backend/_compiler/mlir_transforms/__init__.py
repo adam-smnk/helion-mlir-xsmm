@@ -17,9 +17,12 @@ from .first_touch import mark_overwritten_args
 from .fit_subviews_to_reads import fit_subviews_to_reads
 from .fold_full_insert_slices import fold_full_insert_slices
 from .fold_pad_unit_inserts import fold_pad_unit_inserts
+from .fold_unit_dim_collapses import fold_unit_dim_collapses
 from .forward_rows import forward_rows
 from .hoist_allocas import hoist_allocas
 from .hoist_invariant_scalars import hoist_invariant_scalars
+from .insert_uncollapsed_tiles import insert_uncollapsed_tiles
+from .join_branch_layouts import join_branch_layouts
 from .keep_partial_copies import keep_partial_copies
 from .legalize_for_llvm import legalize_for_llvm
 from .loop_bounds import loop_bounds
@@ -73,9 +76,12 @@ __all__ = [
     "fit_subviews_to_reads",
     "fold_full_insert_slices",
     "fold_pad_unit_inserts",
+    "fold_unit_dim_collapses",
     "forward_rows",
     "hoist_allocas",
     "hoist_invariant_scalars",
+    "insert_uncollapsed_tiles",
+    "join_branch_layouts",
     "keep_partial_copies",
     "legalize_for_llvm",
     "loop_bounds",
