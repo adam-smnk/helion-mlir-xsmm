@@ -3,10 +3,10 @@
 A size is a sympy expression over Helion's size symbols. Block-size symbols
 take the config's block sizes (the span, for a block covering a whole runtime
 dim). A remaining size symbol is ``tensor.dim`` of the first host tensor
-argument with that size, else the runtime scalar that carries it; compound
-expressions are ``index`` arithmetic. Values are emitted at the start of the
-function, so they dominate every use, and shared by equal expressions, so equal
-sizes are the same SSA value.
+argument with that size, else the runtime scalar that carries it, else an argument
+added to the function (``size_at_launch``); compound expressions are ``index``
+arithmetic. Values are emitted at the start of the function, so they dominate every
+use, and shared by equal expressions, so equal sizes are the same SSA value.
 """
 
 from __future__ import annotations
@@ -21,6 +21,7 @@ import sympy
 import torch
 from torch.utils._sympy import functions as sympy_functions
 
+from .analysis.signature import size_at_launch
 from .support import DynamicShapeError
 
 if TYPE_CHECKING:
@@ -38,10 +39,13 @@ class Sizes:
         self._anchor: ir.Operation | None = None
         self._block_symbols: dict[sympy.Expr, sympy.Expr] | None = None
         self._refs: dict[str, list[sympy.Expr]] = {}
+        self.added: list[ir.Value] = []
+        """The sizes of tensors that the function has arguments of their own for."""
 
     def begin_function(self, block: ir.Block) -> None:
         """Size values of the function with entry ``block`` go after its current ops."""
         self._values.clear()
+        self.added.clear()
         self._block = block
         self._setup = len(block.operations)
         self._anchor = None
@@ -157,7 +161,22 @@ class Sizes:
                 and self.expr(scalar.expr) == expr
             ):
                 return ctx.cast_to_index(ctx.scalars[key])
-        return None
+        return self._added(expr) if expr.is_Symbol else None
+
+    def _added(self, size: sympy.Symbol) -> ir.Value | None:
+        """``size`` as a new argument of the function, which has no other with it."""
+        ctx = self._ctx
+        scalar = size_at_launch(ctx.host_function, size, self.expr)
+        if scalar is None:
+            return None
+        ctx.signature.scalars.setdefault(scalar.key, scalar)
+        ctx.scalars[scalar.key] = self._block.add_argument(
+            ir.IntegerType.get_signless(64), ir.Location.unknown()
+        )
+        value = ctx.cast_to_index(ctx.scalars[scalar.key])
+        if scalar.is_size:
+            self.added.append(value)
+        return value
 
     def _describe(self, expr: sympy.Expr) -> str:
         origins = {

@@ -16,6 +16,7 @@ generator's return value is the kernel's return value.
 from __future__ import annotations
 
 import ast
+import collections
 import copy
 import types
 from typing import TYPE_CHECKING
@@ -26,6 +27,8 @@ from .support import UnsupportedOperationError
 
 if TYPE_CHECKING:
     from collections.abc import Generator
+    from collections.abc import Iterable
+    from collections.abc import Iterator
 
     from helion._compiler.host_function import HostFunction
     from helion.runtime.config import Config
@@ -95,6 +98,32 @@ def build_host_function(
     function._helion_mlir_metadata_only = metadata_only.check(body)  # type: ignore[attr-defined]
     function._helion_mlir_host_refusal = metadata_only.refusal  # type: ignore[attr-defined]
     return function  # type: ignore[return-value]
+
+
+def names_at_launch(hf: HostFunction) -> set[str]:
+    """The host names that hold at the launch what they did in the trace: parameters,
+    locals that the host code assigns once before, and the modules of globals. None that
+    a device loop assigns, as Helion may name a device value by it."""
+    loops = [stmt for stmt in hf.body if _is_device_statement(stmt)]
+    before = hf.body[: hf.body.index(loops[0])] if loops else hf.body
+    assigned = collections.Counter(_assigned([*before, *loops]))
+    once = {
+        name
+        for name in _assigned(
+            stmt for stmt in before if isinstance(stmt, (ast.Assign, ast.AnnAssign))
+        )
+        if assigned[name] == 1
+    }
+    parameters = set(hf.params.arguments)
+    modules = {imported.alias for imported in hf.global_imports.values()}
+    return (parameters - assigned.keys()) | (once - parameters) | modules
+
+
+def _assigned(statements: Iterable[ast.stmt]) -> Iterator[str]:
+    for stmt in statements:
+        for node in ast.walk(stmt):
+            if isinstance(node, ast.Name) and not isinstance(node.ctx, ast.Load):
+                yield node.id
 
 
 def _is_device_statement(stmt: ast.stmt) -> bool:

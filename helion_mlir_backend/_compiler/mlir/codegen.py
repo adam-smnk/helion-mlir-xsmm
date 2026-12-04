@@ -146,8 +146,11 @@ class MLIRModuleBuilder:
             exc.add_note(f"While generating MLIR for Helion kernel '{self.hf.name}'")
             raise
 
-    def _build_phase_function(self, index: int, phase: PhaseSignature) -> func_d.FuncOp:
-        """``(ins..., inouts..., scalars...) -> inouts...`` over tensors."""
+    def _build_phase_function(
+        self, index: int, phase: PhaseSignature
+    ) -> tuple[func_d.FuncOp, list[str]]:
+        """``(ins..., inouts..., scalars...) -> inouts...`` over tensors, and the keys of
+        the scalars: the phase's, and the sizes its lowering added."""
         ctx = self.context
         refs = [*phase.ins, *phase.inouts]
         arg_types = [self._tensor_type(name) for name in refs]
@@ -167,9 +170,15 @@ class MLIRModuleBuilder:
             ctx.sizes.begin_function(entry)
             results = build_phase_body(ctx, list(phase.root_positions), phase.inouts)
             func_d.ReturnOp(results)
-        return fn
+        arg_types = [arg.type for arg in entry.arguments]
+        fn.attributes["function_type"] = ir.TypeAttr.get(
+            ir.FunctionType.get(arg_types, result_types)
+        )
+        return fn, list(ctx.scalars)
 
-    def _build_entry_function(self, phases: list[func_d.FuncOp]) -> None:
+    def _build_entry_function(
+        self, phases: list[tuple[func_d.FuncOp, list[str]]]
+    ) -> None:
         """Public ``@<kernel>(inouts..., ins..., scalars...)``: memrefs, then
         runtime scalars by value (``f64``, ``i64``, ...).
 
@@ -203,9 +212,9 @@ class MLIRModuleBuilder:
                 scalar.key: arg
                 for scalar, arg in zip(scalars, args[len(refs) :], strict=True)
             }
-            for phase, fn_op in zip(signature.phases, phases, strict=True):
+            for phase, (fn_op, keys) in zip(signature.phases, phases, strict=True):
                 operands = [values[name] for name in (*phase.ins, *phase.inouts)]
-                operands += [scalar_values[key] for key in phase.scalars]
+                operands += [scalar_values[key] for key in keys]
                 call = func_d.CallOp(fn_op, operands)
                 values.update(zip(phase.inouts, call.results, strict=True))
             for ref, arg in zip(refs, args, strict=False):

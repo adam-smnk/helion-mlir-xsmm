@@ -108,7 +108,7 @@ def index_facts(
 ) -> IndexFacts:
     """Facts of ``value``, from constants through ``+``, ``-``, ``*`` and ``//`` by a
     constant, ``min``, ``max`` and ``affine.apply``; ``known`` gives those of a loop's
-    position (``None`` for any other value)."""
+    position or a size (``None`` for any other value)."""
     if isinstance(value, int):
         return _constant(value)
     if (facts := known(value)) is not None:

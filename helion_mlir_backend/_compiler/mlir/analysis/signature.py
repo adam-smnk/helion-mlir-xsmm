@@ -9,11 +9,14 @@ reshape) is not a ref: it lowers to a reshape of that parameter. Any other view
 (a slice, a transpose) is a ref of its own, which the host code computes.
 
 Runtime scalars are symbolic ints/floats/bools with a host origin (non-constexpr scalar
-parameters); Helion keys them by type only, so their values are call arguments.
+parameters); Helion keys them by type only, so their values are call arguments. So are
+the sizes that a phase uses of tensors it doesn't access (:func:`size_at_launch`), which
+its lowering finds.
 """
 
 from __future__ import annotations
 
+import ast
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
@@ -23,6 +26,7 @@ import torch
 import torch.fx
 from torch.fx.experimental.symbolic_shapes import statically_known_true
 
+from ..host_code import names_at_launch
 from ..support.block_ids import SCALAR_SYMBOL_KINDS
 from ..support.block_ids import block_id_from_key
 from ..support.block_ids import symbol_origin_info
@@ -33,6 +37,7 @@ from .tensor_effects import host_tensor_name
 from .tensor_effects import subgraph_ids
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
     from collections.abc import Iterator
     from collections.abc import Mapping
 
@@ -60,6 +65,8 @@ class ScalarArg:
     dtype: torch.dtype
     expr: object = None
     """The ``sympy`` expression an int scalar carries (a size source)."""
+    is_size: bool = False
+    """It is a tensor's size, so it isn't negative."""
 
 
 @dataclass(frozen=True)
@@ -377,6 +384,37 @@ def _runtime_scalar(hf: HostFunction, node: torch.fx.Node) -> ScalarArg | None:
     if isinstance(value, torch.SymBool):
         return ScalarArg(key, symbol_origin.origin.host_str(), torch.bool)
     return ScalarArg(key, symbol_origin.origin.host_str(), torch.int64, value.node.expr)
+
+
+def size_at_launch(
+    hf: HostFunction, size: sympy.Symbol, resolve: Callable[[object], sympy.Expr]
+) -> ScalarArg | None:
+    """The size symbol ``size`` as a runtime scalar, for a function that has no argument
+    with it; ``resolve`` gives a size as the expression to compare. Its key is that of no
+    device value, and it has no ``expr``: no position is computed from it."""
+    from helion._compiler.variable_origin import TensorSizeOrigin
+
+    sources = []
+    for name, value in hf.params.arguments.items():
+        if isinstance(value, torch.Tensor):
+            sources += [
+                (f"{name}.size({dim})", True)
+                for dim, other in enumerate(value.shape)
+                if resolve(other) == size
+            ]
+        elif isinstance(value, torch.SymInt) and resolve(value) == size:
+            sources.append((name, False))
+    known = hf.expr_to_origin.get(size)
+    if known is not None and known.origin.is_host():
+        is_size = isinstance(known.origin, TensorSizeOrigin)
+        sources.append((known.origin.host_str(), is_size))
+    names = names_at_launch(hf)
+    for host_expr, is_size in sources:
+        nodes = ast.walk(ast.parse(host_expr, mode="eval"))
+        if names >= {node.id for node in nodes if isinstance(node, ast.Name)}:
+            key = f"size {host_expr}"
+            return ScalarArg(key, host_expr, torch.int64, is_size=is_size)
+    return None
 
 
 def _on_tile_positions(hf: HostFunction, expr: sympy.Basic) -> bool:

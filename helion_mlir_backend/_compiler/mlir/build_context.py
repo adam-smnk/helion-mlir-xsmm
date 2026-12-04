@@ -259,7 +259,9 @@ class BuildContext:
         """What is known of ``value``, as a multiple and bounds, from the loops it is
         built from."""
 
-        def position(candidate: ir.Value) -> IndexFacts | None:
+        def known(candidate: ir.Value) -> IndexFacts | None:
+            if candidate in self.sizes.added:
+                return IndexFacts(low=0)
             for block_id, offset in self.block_id_to_iv.items():
                 if offset != candidate:
                     continue
@@ -284,7 +286,7 @@ class BuildContext:
                 )
             return None
 
-        return index_facts(value, position)
+        return index_facts(value, known)
 
     @contextmanager
     def enter_for_loop(
