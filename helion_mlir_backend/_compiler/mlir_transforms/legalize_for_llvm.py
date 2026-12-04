@@ -3,9 +3,11 @@ wrong become per-element scalar loads and stores: 0-d transfers (lowered only on
 memrefs of unit inner stride) and i1 transfers (LLVM packs i1 vectors into bits,
 while a memref holds one byte per i1). Contractions with operands narrower than
 the accumulator (folded extensions, for x86 dot-product and AMX patterns) that
-no x86 pattern took get their operands extended again. Gathers along a dim with
-a stride other than 1 (a column, ``w[idx[t], 1]``), which aren't lowered, become
-gathers of the contiguous memory with the stride in their positions."""
+no x86 pattern took get their operands extended again. One that adds up the rows of a
+product (``(x * y).sum(0)``) does it row by row: the lowering would go through the
+columns, element by element. Gathers along a dim with a stride other than 1 (a column,
+``w[idx[t], 1]``), which aren't lowered, become gathers of the contiguous memory with
+the stride in their positions."""
 
 import itertools
 
@@ -146,6 +148,41 @@ def _extend_contraction(
     rewriter.replace_op(contract, [result])
 
 
+def _add_rows(
+    contract: vector.ContractionOp, rewriter: transform.TransformRewriter
+) -> None:
+    lhs, rhs, acc = (
+        [
+            ir.AffineDimExpr(expr).position
+            for expr in ir.AffineMapAttr(map_).value.results
+        ]
+        for map_ in contract.indexing_maps
+    )
+    if (
+        not acc
+        or lhs != rhs
+        or lhs[1:] != acc
+        or contract.operation.parent.name == "vector.mask"
+        or str(contract.kind) != "#vector.kind<add>"
+    ):
+        return
+    rows = ir.VectorType(contract.lhs.type)
+    element = ir.VectorType(contract.acc.type).element_type
+    if any(
+        ir.VectorType(x.type).element_type != element for x in contract.operands[:2]
+    ):
+        return
+    total = contract.acc
+    with ir.InsertionPoint(contract), contract.location:
+        for i in range(rows.shape[0]):
+            row = [vector.extract(x, [], [i]) for x in (contract.lhs, contract.rhs)]
+            if isinstance(element, ir.FloatType):
+                total = vector.FMAOp(*row, total).result
+            else:
+                total = arith.AddIOp(total, arith.MulIOp(*row).result).result
+    rewriter.replace_op(contract, [total])
+
+
 def _gather_contiguous(
     gather: vector.GatherOp, rewriter: transform.TransformRewriter
 ) -> None:
@@ -201,8 +238,9 @@ def _gather_contiguous(
 class LegalizeForLLVMOp(HelionTransformDialect.Operation, name="legalize_for_llvm"):
     """Rewrite every 0-d or i1 minor-identity memref transfer in the target as
     per-element scalar loads or stores, every floating-point contraction with
-    operands narrower than its accumulator as one of extended operands, and every
-    gather along a strided dim as one of contiguous memory."""
+    operands narrower than its accumulator as one of extended operands, every one that
+    adds up rows of a product as one addition per row, and every gather along a strided
+    dim as one of contiguous memory."""
 
     target: ext.Operand[transform.AnyOpType]
 
@@ -218,6 +256,8 @@ class LegalizeForLLVMOp(HelionTransformDialect.Operation, name="legalize_for_llv
             _scalarize(transfer, rewriter)
         for contract in payload_ops(state, op.target, vector.ContractionOp):
             _extend_contraction(contract, rewriter)
+        for contract in payload_ops(state, op.target, vector.ContractionOp):
+            _add_rows(contract, rewriter)
         for gather in payload_ops(state, op.target, vector.GatherOp):
             _gather_contiguous(gather, rewriter)
         return DiagnosedSilenceableFailure.Success

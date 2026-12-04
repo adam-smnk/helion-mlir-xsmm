@@ -1114,6 +1114,86 @@ def test_legalize_0d_transfers() -> None:
     assert "memref.store" in text
 
 
+CONTRACTION = """
+func.func @f(%lhs: vector<{lhs}>, %rhs: vector<{rhs}>, %acc: {acc}) -> {acc} {{
+  %r = vector.contract {{
+    indexing_maps = [affine_map<(d0, d1) -> ({on_lhs})>,
+                     affine_map<(d0, d1) -> (d0, d1)>, affine_map<(d0, d1) -> ({on_acc})>],
+    iterator_types = ["reduction", "{last}"], kind = #vector.kind<{kind}>
+  }} %lhs, %rhs, %acc : vector<{lhs}>, vector<{rhs}> into {acc}
+  return %r : {acc}
+}}
+"""
+
+
+@pytest.mark.parametrize(
+    ("rows", "element", "ops"),
+    [
+        (1, "f32", ["vector.fma"]),
+        (3, "f32", ["vector.fma"]),
+        (3, "i32", ["arith.muli", "arith.addi"]),
+    ],
+)
+def test_rows_of_products_are_added_up_row_by_row(
+    rows: int, element: str, ops: list[str]
+) -> None:
+    factor = f"{rows}x16x{element}"
+    text = _apply(
+        legalize_for_llvm,
+        CONTRACTION.format(
+            lhs=factor,
+            rhs=factor,
+            acc=f"vector<16x{element}>",
+            on_lhs="d0, d1",
+            on_acc="d1",
+            last="parallel",
+            kind="add",
+        ),
+    )
+    assert "vector.contract" not in text
+    assert [text.count(op) for op in ops] == [rows] * len(ops)
+
+
+@pytest.mark.parametrize(
+    ("lhs", "on_lhs", "kind"),
+    [
+        ("3x16xf32", "d0, d1", "maximumf"),
+        ("16x3xf32", "d1, d0", "add"),
+        ("3xf32", "d0", "add"),
+    ],
+)
+def test_other_contractions_are_left_alone(lhs: str, on_lhs: str, kind: str) -> None:
+    text = _apply(
+        legalize_for_llvm,
+        CONTRACTION.format(
+            lhs=lhs,
+            rhs="3x16xf32",
+            acc="vector<16xf32>",
+            on_lhs=on_lhs,
+            on_acc="d1",
+            last="parallel",
+            kind=kind,
+        ),
+    )
+    assert "vector.contract" in text
+
+
+def test_full_sum_of_products_is_left_alone() -> None:
+    text = _apply(
+        legalize_for_llvm,
+        CONTRACTION.format(
+            lhs="3x16xf32",
+            rhs="3x16xf32",
+            acc="f32",
+            on_lhs="d0, d1",
+            on_acc="",
+            last="reduction",
+            kind="add",
+        ),
+    )
+    assert "vector.contract" in text
+
+
 ALLOCA_IN_LOOP = """
 func.func @f(%n: index) {
   %c0 = arith.constant 0 : index
