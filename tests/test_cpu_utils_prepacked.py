@@ -3,6 +3,8 @@ call that :func:`linear` caches, and the small-M VNNI panel choice."""
 
 from __future__ import annotations
 
+import copy
+import gc
 import importlib
 import os
 
@@ -10,6 +12,10 @@ from helion_mlir_utils.linear import linear
 from helion_mlir_utils.matmul import identity_epilogue
 import pytest
 import torch
+
+from tests.weight_changes import WEIGHT_CHANGES
+from tests.weight_changes import check_inference_mode
+from tests.weight_changes import check_weight_change
 
 # The package exports functions named like these modules.
 mm = importlib.import_module("helion_mlir_utils.matmul")
@@ -851,3 +857,64 @@ def test_tall_output_tiles(
 ) -> None:
     monkeypatch.setenv("OMP_NUM_THREADS", str(threads))
     assert mm.tall_output_tiles(m, n, k) == expected
+
+
+@pytest.mark.parametrize("change", WEIGHT_CHANGES)
+def test_linear_follows_weight_changes(change: str) -> None:
+    layer, x = torch.nn.Linear(64, 32), torch.randn(40, 64)
+    check_weight_change(change, layer, x, lambda x, m, c: linear(x, m, cache=c))
+
+
+@pytest.mark.parametrize("change", WEIGHT_CHANGES)
+def test_linear_affine_follows_weight_changes(change: str) -> None:
+    from helion_mlir_utils.linear import linear_affine
+
+    layer, x, one = torch.nn.Linear(64, 32), torch.randn(40, 64), torch.ones(1)
+    check_weight_change(
+        change, layer, x, lambda x, m, c: linear_affine(x, m, one, cache=c)
+    )
+
+
+@pytest.mark.parametrize("assign", ["parameter", "data"])
+def test_transposed_weight_is_packed_anew(assign: str) -> None:
+    """The transposed weight has the same storage, shape and version."""
+    from helion_mlir_utils.linear import linear_affine
+
+    x, one = torch.randn(40, 64), torch.ones(1)
+    for run in (
+        lambda x, m, c: linear(x, m, cache=c),
+        lambda x, m, c: linear_affine(x, m, one, cache=c),
+    ):
+        layer = torch.nn.Linear(64, 64)
+        layer.weight = torch.nn.Parameter(torch.randn(64, 64))
+        with torch.no_grad():
+            _, cache = run(x, layer, None)
+            if assign == "data":
+                layer.weight.data = layer.weight.data.T
+            else:
+                layer.weight = torch.nn.Parameter(layer.weight.data.T)
+            out, _ = run(x, layer, cache)
+            torch.testing.assert_close(out, layer(x), atol=1e-3, rtol=1e-3)
+
+
+def test_linear_layers_and_inference_mode() -> None:
+    from helion_mlir_utils.linear import linear_affine
+
+    one = torch.ones(1)
+    for run in (
+        lambda x, m, c: linear(x, m, cache=c),
+        lambda x, m, c: linear_affine(x, m, one, cache=c),
+    ):
+        check_inference_mode(lambda: torch.nn.Linear(64, 32), torch.randn(40, 64), run)
+
+
+def test_a_weight_cache_keeps_no_replaced_weight_and_no_copied_key() -> None:
+    layer, x = torch.nn.Linear(64, 32), torch.randn(40, 64)
+    with torch.no_grad():
+        out, cache = linear(x, layer)
+        copied = copy.deepcopy(cache)
+        assert copied.key != cache.key
+        assert torch.equal(linear(x, layer, cache=copied)[0], out)
+        del layer
+        gc.collect()
+        assert cache.sources[0].expired()
