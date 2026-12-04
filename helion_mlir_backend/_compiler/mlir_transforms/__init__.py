@@ -5,6 +5,7 @@ The op modules are imported before the dialect is loaded: a Python-defined
 dialect only registers the ops defined before it is loaded."""
 
 from .align_operand_rows import align_operand_rows
+from .clamp_loops_to_buffers import clamp_loops_to_buffers
 from .copy_overwritten_sources import copy_overwritten_sources
 from .dialect import HelionTransformDialect
 from .drop_contraction_read_unit_dims import drop_contraction_read_unit_dims
@@ -49,6 +50,7 @@ from .vectorize_pads import vectorize_pads
 from .version_padded_operands import version_padded_operands
 from .widen_misread_amx_operands import widen_misread_amx_operands
 from .widen_transposes import widen_transposes
+from .write_accumulator_results import write_accumulator_results
 
 __all__ = [
     "AMX_OFF_ATTR_NAME",
@@ -56,6 +58,7 @@ __all__ = [
     "OVERWRITTEN_ATTR_NAME",
     "HelionTransformDialect",
     "align_operand_rows",
+    "clamp_loops_to_buffers",
     "copy_overwritten_sources",
     "drop_contraction_read_unit_dims",
     "expand_atan2",
@@ -96,4 +99,5 @@ __all__ = [
     "version_padded_operands",
     "widen_misread_amx_operands",
     "widen_transposes",
+    "write_accumulator_results",
 ]

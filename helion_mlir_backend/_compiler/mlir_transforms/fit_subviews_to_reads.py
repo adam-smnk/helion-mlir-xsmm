@@ -25,8 +25,8 @@ not cover): the minimum is added to the offsets and subtracted from the read
 indices, so the tile starts at the subview's origin, as the rewrite assumes.
 The subviews keep the strides (an explicit strided layout). Only groups that
 are the accumulator tile the rewrite expects are fitted: 16x16 reads (unit dims
-aside) tiling a region of 32x32 inner extents without overlap, lighthouse's AMX
-register tile (2x2 contractions of 16x16).
+aside) tiling a region of 32x32 or 16x32 inner extents without overlap: lighthouse's
+AMX register tile (2x2 contractions of 16x16), and that of a GEMM of 16 rows.
 
 Left alone: subviews with other uses (other ops, nested subviews), reads of
 anything but accumulators (contraction operands: see below), reads with runtime indices, permuted, masked
@@ -37,10 +37,9 @@ reaches the rewrite silently from lighthouse: it tiles AMX contractions 32x32
 in registers, unrolled to 16x16 (``strategy_register_parallel`` /
 ``_unroll``), so its groups are 2x2, or 1x2 / 2x1 for a dim of 16, never
 taller or wider. The rewrite pairs contractions along N and leaves 2x1 groups
-alone (it fails to find the pair); a 1x2 group (16x32) unfitted keeps its
-buffer's sizes, so in a taller buffer the rewrite would store more result
-tiles than it has results and assert (the eudsl wheel has assertions), as all
-tiles did before this fit: loud, not silent.
+alone (it fails to find the pair). The loop it ends a 1x2 group with goes past its
+16 rows: ``clamp_loops_to_buffers`` stops it there. A tile not fitted goes off AMX if
+the rewrite would take its memref as the tile (``widen_misread_amx_operands``).
 
 Operand subviews whose reads do not start at their origin are fitted too.
 In a K loop, the rewrite packs a flat RHS (``K x N``) to VNNI from the
@@ -129,7 +128,7 @@ def _is_register_tile(
 ) -> bool:
     """Whether ``reads`` tile ``[low, high)`` as the accumulator tile the AMX
     rewrite expects: 16x16 tiles (unit dims aside), not overlapping, of a
-    region whose two inner extents are 32x32: lighthouse's 2x2 register tile.
+    region whose two inner extents are 32x32 or 16x32: lighthouse's register tile.
     The rewrite reads the C rows 32 wide (two halves, at columns 0 and 16)
     and pairs the contractions of such a tile; a taller group (e.g. 64x32, 8
     contractions) is no tile it handles."""
@@ -138,9 +137,11 @@ def _is_register_tile(
         if [size for size in shape if size != 1] != [_TILE, _TILE]:
             return False
     extents = [h - lo for lo, h in zip(low, high, strict=True)]
-    return extents[-2:] == [2 * _TILE, 2 * _TILE] and math.prod(
-        extents
-    ) == _TILE * _TILE * len(reads)
+    return (
+        extents[-2] in (_TILE, 2 * _TILE)
+        and extents[-1] == 2 * _TILE
+        and math.prod(extents) == _TILE * _TILE * len(reads)
+    )
 
 
 def _fitted_groups(subview: memref.SubViewOp) -> list[_Group] | None:

@@ -53,7 +53,7 @@ accumulators) skip a dim that is not of static size 1 (unless leading, as a
 minor identity allows), broadcast dims, reads of tensors or of memrefs
 without a strided layout (e.g. an affine-map layout), and writes. Contractions
 whose operand reads stay in a form the rewrite misreads are widened to f32
-(``widen_misread_amx_operands``, last in ``amx_move_offsets``).
+(``widen_misread_amx_operands``, right before it).
 """
 
 from mlir import ir

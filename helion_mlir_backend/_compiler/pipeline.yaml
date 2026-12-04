@@ -146,8 +146,12 @@ Pipeline:
   # The AMX rewrite rebuilds a K loop without the loop-invariant index ops defined in
   # it (outer tiles of several blocks): left in the erased loop, they abort the rewrite.
   - pass: "loop-invariant-code-motion"
+  # What the rewrite would still get wrong is kept off AMX.
+  - schedule: "helion_transforms.py[gen=widen_misread_amx_operands]"
   # Not lighthouse's x86_vectorization: it moves reads past writes of their memory.
   - schedule: "helion_transforms.py[gen=x86_contractions]"
+  # The AMX rewrite's loop over the rows of a tile runs past one of 16 rows.
+  - schedule: "helion_transforms.py[gen=clamp_loops_to_buffers]"
   ## Fills and copies that bufferization made, too large for one vector, in chunks: the
   ## next step vectorizes them whole.
   - schedule: "helion_transforms.py[gen=split_large_moves]"

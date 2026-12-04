@@ -338,8 +338,7 @@ def amx_move_offsets() -> ir.Module:
     skip unit dims of their buffer are first made minor-identity reads of a
     view without them (the rewrite ignores read maps: it loads operand rows
     along the memref's inner dims, and accumulators in place only from
-    minor-identity reads). Last, on an AMX target, bf16 contractions with an
-    operand read the rewrite would still misread are widened to f32."""
+    minor-identity reads)."""
     ht.HelionTransformDialect.load()
     with schedule_boilerplate() as (schedule, named_seq):
         funcs = lh_transform.match_op(named_seq.bodyTarget, "func.func")
@@ -347,7 +346,29 @@ def amx_move_offsets() -> ir.Module:
         ht.move_offsets_to_subview(funcs)
         transform.apply_cse(funcs)
         ht.fit_subviews_to_reads(funcs)
+        ht.write_accumulator_results(funcs)
+        transform.yield_()
+    return schedule
+
+
+def widen_misread_amx_operands() -> ir.Module:
+    """Schedule: on an AMX target, every function's bf16 contractions that the x86
+    AMX rewrite isn't known to compute right widened to f32."""
+    ht.HelionTransformDialect.load()
+    with schedule_boilerplate() as (schedule, named_seq):
+        funcs = lh_transform.match_op(named_seq.bodyTarget, "func.func")
         ht.widen_misread_amx_operands(funcs)
+        transform.yield_()
+    return schedule
+
+
+def clamp_loops_to_buffers() -> ir.Module:
+    """Schedule: every function's loops over the rows of a buffer stopped at its
+    last row: the AMX rewrite of a flat RHS goes over 32 rows of a 16-row tile."""
+    ht.HelionTransformDialect.load()
+    with schedule_boilerplate() as (schedule, named_seq):
+        funcs = lh_transform.match_op(named_seq.bodyTarget, "func.func")
+        ht.clamp_loops_to_buffers(funcs)
         transform.yield_()
     return schedule
 
