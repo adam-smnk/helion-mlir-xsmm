@@ -518,6 +518,17 @@ def copy_overwritten_sources() -> ir.Module:
     return schedule
 
 
+def shield_effects() -> ir.Module:
+    """Schedule: what tile-and-fuse can't fuse and has side effects (e.g. a loop with a
+    print) shielded from being copied into the tile loops of its users. Right before
+    tile-and-fuse: canonicalization undoes it."""
+    ht.HelionTransformDialect.load()
+    with schedule_boilerplate() as (schedule, named_seq):
+        ht.shield_effects(lh_transform.match_op(named_seq.bodyTarget, "func.func"))
+        transform.yield_()
+    return schedule
+
+
 def mark_partial_writes() -> ir.Module:
     """Schedule: writes of a part of a tensor that bufferization takes for writes of
     all of it, made recognizable. Right before it: canonicalization undoes it."""

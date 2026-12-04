@@ -63,6 +63,8 @@ Pipeline:
   ## Contractions kept off AMX (normalize_amx_contractions) tiled as without AMX;
   ## each tiling stage re-tiles the ops the previous one made.
   - schedule: "helion_transforms.py[gen=pin_amx_off_tile_sizes]{strategy=register_parallel}"
+  ## Loops with side effects aren't copied into the tile loops of their users.
+  - schedule: "helion_transforms.py[gen=shield_effects]"
   - include: x86_64/tile-and-fuse.yaml {
                                   strategy=register_parallel
                                   propagate=True
@@ -81,6 +83,7 @@ Pipeline:
   # Tiling clears the pins; operand packs must not be tiled into tiny ops either.
   - schedule: "helion_transforms.py[gen=pin_transposes]"
   - schedule: "helion_transforms.py[gen=pin_amx_off_tile_sizes]{strategy=register_reduction}"
+  - schedule: "helion_transforms.py[gen=shield_effects]"
   - include: x86_64/fuse-reductions.yaml {
                           strategy=register_reduction
                           use_forall=False

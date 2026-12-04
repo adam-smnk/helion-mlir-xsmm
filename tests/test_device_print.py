@@ -199,6 +199,18 @@ def gemm_k_label_f32(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
     return out
 
 
+def rows_then_sum(x: torch.Tensor) -> torch.Tensor:
+    sums = torch.empty([x.size(0)], dtype=x.dtype, device=x.device)
+    out = torch.empty([1], dtype=x.dtype, device=x.device)
+    for i in hl.grid(x.size(0)):
+        print("row")
+        sums[i] = x[i, :].sum()
+    hl.barrier()
+    for i in hl.grid(1):
+        out[i] = sums[:].sum()
+    return out
+
+
 def in_host_code(x: torch.Tensor) -> torch.Tensor:
     out = torch.empty_like(x)
     hl.device_print("start", x)
@@ -354,16 +366,22 @@ def test_label_once_per_k_tile() -> None:
     assert _normalized_error(out, a.double() @ b.double()) < 2**-7
 
 
-def test_k_loop_may_repeat_but_the_result_stands() -> None:
-    """A documented limit: fusion can copy a K loop with a print for a register-tiled
-    consumer, so its lines repeat. Whole repeats only, and a right result."""
+def test_label_once_per_k_tile_with_a_tiled_consumer() -> None:
+    """The K loop's result is cast, in register tiles: each had a copy of the loop."""
     a, b = _ab()
     with _stdout_lines() as lines:
         out = _kernel(gemm_k_label, BLOCKS_GEMM)(a, b)
-    assert lines
-    assert set(lines) == {"k"}
-    assert len(lines) % (4 * 2) == 0
+    assert lines == ["k"] * (4 * 2)
     assert _normalized_error(out.to(torch.float32), a.double() @ b.double()) < 2**-7
+
+
+def test_rows_once_with_a_reduction_of_the_output() -> None:
+    """The sum runs in tiles, and each had a copy of the loop over the rows."""
+    x = _x()
+    with _stdout_lines() as lines:
+        out = _kernel(rows_then_sum, [])(x)
+    assert sorted(lines) == ["row"] * x.size(0)
+    torch.testing.assert_close(out, x.sum().view(1))
 
 
 def test_loaded_tile_in_the_k_loop() -> None:
