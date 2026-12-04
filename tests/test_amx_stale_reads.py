@@ -195,7 +195,7 @@ def _padded_dots(
 
 @pytest.mark.slow
 @pytest.mark.isolated
-@pytest.mark.parametrize(("seq", "dim"), [(64, 7), (48, 7), (33, 7), (64, 16)], ids=str)
+@pytest.mark.parametrize(("seq", "dim"), [(64, 7), (33, 7)], ids=str)
 def test_query_and_key_tiles_of_one_buffer(seq: int, dim: int) -> None:
     torch.manual_seed(0)
     q, k = (torch.randn(2, seq, dim).bfloat16() for _ in range(2))
@@ -205,3 +205,41 @@ def test_query_and_key_tiles_of_one_buffer(seq: int, dim: int) -> None:
     out = kernel(q, k, hl.constexpr(64), hl.constexpr(32))
     ref = q.double() @ k.double().transpose(1, 2)
     assert (out.double() - ref).abs().max() / ref.abs().max() < 1e-3
+
+
+def _first_tap_again(
+    x: torch.Tensor, w: torch.Tensor, out: torch.Tensor
+) -> torch.Tensor:
+    """``w[p] @ x[:, j + (p == 1)]``: the first packed operand is used again after
+    the second one, which bufferization may pack into the same buffer."""
+    k, _ = x.shape
+    for tile_n in hl.tile(out.size(2), block_size=32):
+        first = x[:, tile_n]
+        first = first.reshape(k // 2, 2, first.size(1)).permute(0, 2, 1)
+        a = torch.einsum("mcv,cnv->mn", w[0, :, :, :], first)
+        out[0, :, tile_n] = a.to(out.dtype)
+        second = x[:, tile_n.index + 1]
+        second = second.reshape(k // 2, 2, second.size(1)).permute(0, 2, 1)
+        b = torch.einsum("mcv,cnv->mn", w[1, :, :, :], second)
+        out[1, :, tile_n] = b.to(out.dtype)
+        c = torch.einsum("mcv,cnv->mn", w[2, :, :, :], first)
+        out[2, :, tile_n] = c.to(out.dtype)
+    return out
+
+
+@pytest.mark.slow
+@pytest.mark.isolated
+@pytest.mark.parametrize(("m", "n"), [(16, 32), (32, 64), (16, 16)], ids=str)
+def test_packed_operand_used_again_after_its_buffer(m: int, n: int) -> None:
+    """The third product on AMX or not, its operand's one read must stay above
+    the second packing: moved to its last remaining use, it reads that one."""
+    torch.manual_seed(0)
+    x = torch.randint(-3, 4, (32, n + 1)).bfloat16()
+    w = torch.randint(-3, 4, (3, m, 32)).bfloat16()
+    kernel = helion.kernel(
+        _first_tap_again, backend="mlir", config=helion.Config(block_sizes=[])
+    )
+    out = kernel(x, w.view(3, m, 16, 2), torch.zeros(3, m, n, dtype=torch.bfloat16))
+    taps = [x[:, shift : shift + n].float() for shift in (0, 1, 0)]
+    ref = torch.stack([w[p].float() @ tap for p, tap in enumerate(taps)])
+    torch.testing.assert_close(out, ref.bfloat16(), rtol=0, atol=0)

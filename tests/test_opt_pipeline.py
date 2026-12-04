@@ -20,8 +20,10 @@ from mlir.dialects.transform import structured
 import pytest
 import torch
 
+from tests.harness import lower_opt_with_amx
 from tests.harness import opt_pipeline
 
+from helion_mlir_backend import generate_mlir
 from helion_mlir_backend import lower_mlir
 from helion_mlir_backend._compiler.helion_transforms import align_operand_rows
 from helion_mlir_backend._compiler.helion_transforms import amx_move_offsets
@@ -40,6 +42,7 @@ from helion_mlir_backend._compiler.helion_transforms import split_transfers
 from helion_mlir_backend._compiler.helion_transforms import unroll_transfers
 from helion_mlir_backend._compiler.helion_transforms import vectorize_linalg
 from helion_mlir_backend._compiler.helion_transforms import version_padded_operands
+from helion_mlir_backend._compiler.helion_transforms import x86_contractions
 from helion_mlir_backend._compiler.mlir_transforms import HelionTransformDialect
 from helion_mlir_backend._compiler.mlir_transforms import (
     forward_rows as forward_rows_op,
@@ -320,6 +323,41 @@ def test_split_transfers_rank_reducing() -> None:
     # The read and the write, each on its in-bounds path (cleanup merges the ifs).
     assert "scf.if" in text
     assert text.count("in_bounds = [true]") == 2
+
+
+READ_BEFORE_WRITE = """
+func.func @f(%m: memref<16xf32>, %new: vector<16xf32>) -> vector<16xf32> {
+  %c0 = arith.constant 0 : index
+  %pad = arith.constant 0.0 : f32
+  %old = vector.transfer_read %m[%c0], %pad {in_bounds = [true]}
+      : memref<16xf32>, vector<16xf32>
+  vector.transfer_write %new, %m[%c0] {in_bounds = [true]}
+      : vector<16xf32>, memref<16xf32>
+  %sum = arith.addf %old, %new : vector<16xf32>
+  return %sum : vector<16xf32>
+}
+"""
+
+
+def test_x86_contractions_keeps_read_above_write() -> None:
+    text = _apply(x86_contractions, READ_BEFORE_WRITE)
+    assert text.index("vector.transfer_read") < text.index("vector.transfer_write")
+
+
+def test_pipeline_does_not_sink_reads() -> None:
+    """No stage applies upstream's sinking of reads, which crosses writes."""
+    from mlir.dialects.transform import x86
+
+    assert hasattr(x86, "apply_patterns_x86_sink_vector_producer_ops")
+    stages: list[str] = []
+    x = torch.empty(32, 32)
+    lower_opt_with_amx(
+        generate_mlir(opt_elementwise_kernel, [x, x]),
+        "opt_elementwise_kernel",
+        lambda stage, _: bool(stages.append(stage)),
+    )
+    assert any("x86.vector_contract_to_amx_dot_product" in stage for stage in stages)
+    assert not any("sink_vector_producer_ops" in stage for stage in stages)
 
 
 # The copy of a partial tile into a padded block (e.g. a pad or an operand pack),

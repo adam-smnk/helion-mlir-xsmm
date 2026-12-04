@@ -354,6 +354,21 @@ def amx_move_offsets() -> ir.Module:
     return schedule
 
 
+def update_in_place() -> ir.Module:
+    """Schedule: every function's elementwise ops that overwrite a value they read
+    read it as their init."""
+    ht.HelionTransformDialect.load()
+    with schedule_boilerplate() as (schedule, named_seq):
+        funcs = lh_transform.match_op(named_seq.bodyTarget, "func.func")
+        updated = ht.update_in_place(funcs)
+        # The pattern takes only generics.
+        structured.structured_generalize(transform.AnyOpType.get(), updated)
+        with ir.InsertionPoint(transform.ApplyPatternsOp(funcs).patterns):
+            structured.apply_patterns_linalg_erase_unnecessary_inputs()
+        transform.yield_()
+    return schedule
+
+
 def pin_transposes() -> ir.Module:
     """Schedule: keep every function's small static transposes untiled."""
     ht.HelionTransformDialect.load()
@@ -449,6 +464,28 @@ def sink_copies_into_branches() -> ir.Module:
     return schedule
 
 
+def copy_overwritten_sources() -> ir.Module:
+    """Schedule: copies of the tiles an earlier commit to another tensor
+    overwrites, which bufferization doesn't make. Right before it."""
+    ht.HelionTransformDialect.load()
+    with schedule_boilerplate() as (schedule, named_seq):
+        ht.copy_overwritten_sources(
+            lh_transform.match_op(named_seq.bodyTarget, "func.func")
+        )
+        transform.yield_()
+    return schedule
+
+
+def mark_partial_writes() -> ir.Module:
+    """Schedule: writes of a part of a tensor that bufferization takes for writes of
+    all of it, made recognizable. Right before it: canonicalization undoes it."""
+    ht.HelionTransformDialect.load()
+    with schedule_boilerplate() as (schedule, named_seq):
+        ht.mark_partial_writes(lh_transform.match_op(named_seq.bodyTarget, "func.func"))
+        transform.yield_()
+    return schedule
+
+
 def fold_empty_slices() -> ir.Module:
     """Schedule: slices of empty tensors as empty tensors of the slice shape.
 
@@ -465,6 +502,26 @@ def fold_empty_slices() -> ir.Module:
             transform_tensor.apply_patterns_tensor_fold_tensor_empty()
             transform_tensor.apply_patterns_tensor_merge_consecutive_insert_extract_slice()
             transform.apply_patterns_canonicalization()
+        transform.yield_()
+    return schedule
+
+
+def x86_contractions() -> ir.Module:
+    """Schedule: contractions as AMX, packed-type and FMA ops.
+
+    Lighthouse's ``vectorization.py[gen=x86_vectorization]`` without upstream's
+    ``x86.sink_vector_producer_ops``, which moves a read in front of its first
+    user also when its memory is written in between: the user then gets the
+    new value.
+    """
+    with schedule_boilerplate() as (schedule, named_seq):
+        with ir.InsertionPoint(
+            transform.ApplyPatternsOp(named_seq.bodyTarget).patterns
+        ):
+            transform_x86.apply_patterns_x86_vector_contract_to_amx_dot_product()
+            transform_x86.apply_patterns_x86_vector_contract_to_packed_type_dot_product()
+            transform_x86.apply_patterns_x86_vector_contract_to_fma()
+        lh_transform.cleanup(named_seq.bodyTarget)
         transform.yield_()
     return schedule
 

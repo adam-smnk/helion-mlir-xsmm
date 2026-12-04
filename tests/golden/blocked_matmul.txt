@@ -30,5 +30,5 @@ func.func {arg_attrs=[{helion.name = "out", helion.role = "inout"}, {helion.name
       linalg.yield
     scf.forall.in_parallel
       tensor.parallel_insert_slice {operandSegmentSizes=array<i32: 1, 1, 2, 0, 0>, static_offsets=array<i64: -9223372036854775808, 0, -9223372036854775808, 0>, static_sizes=array<i64: 1, 32, 1, 32>, static_strides=array<i64: 1, 1, 1, 1>}
-  bufferization.materialize_in_destination {restrict=unit, writable=unit}
+  bufferization.materialize_in_destination {writable=unit}
   func.return

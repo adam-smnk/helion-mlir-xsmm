@@ -5,6 +5,7 @@ The op modules are imported before the dialect is loaded: a Python-defined
 dialect only registers the ops defined before it is loaded."""
 
 from .align_operand_rows import align_operand_rows
+from .copy_overwritten_sources import copy_overwritten_sources
 from .dialect import HelionTransformDialect
 from .drop_contraction_read_unit_dims import drop_contraction_read_unit_dims
 from .first_touch import OVERWRITTEN_ATTR_NAME
@@ -20,6 +21,7 @@ from .legalize_for_llvm import legalize_for_llvm
 from .loop_bounds import loop_bounds
 from .mark_operand_packs import OPERAND_PACK_ATTR_NAME
 from .mark_operand_packs import mark_operand_packs
+from .mark_partial_writes import mark_partial_writes
 from .match_scalar_contractions import match_scalar_contractions
 from .materialize_copies import materialize_copies
 from .materialize_operand_pads import materialize_operand_pads
@@ -40,6 +42,7 @@ from .split_large_moves import split_large_moves
 from .split_transfers import split_transfers
 from .tile_sizes import tile_sizes
 from .unmask_contractions import unmask_contractions
+from .update_in_place import update_in_place
 from .vectorize_pads import vectorize_pads
 from .version_padded_operands import version_padded_operands
 from .widen_misread_amx_operands import widen_misread_amx_operands
@@ -51,6 +54,7 @@ __all__ = [
     "OVERWRITTEN_ATTR_NAME",
     "HelionTransformDialect",
     "align_operand_rows",
+    "copy_overwritten_sources",
     "drop_contraction_read_unit_dims",
     "first_touch_outputs",
     "fit_subviews_to_reads",
@@ -63,6 +67,7 @@ __all__ = [
     "loop_bounds",
     "mark_operand_packs",
     "mark_overwritten_args",
+    "mark_partial_writes",
     "match_scalar_contractions",
     "materialize_copies",
     "materialize_operand_pads",
@@ -82,6 +87,7 @@ __all__ = [
     "split_transfers",
     "tile_sizes",
     "unmask_contractions",
+    "update_in_place",
     "vectorize_pads",
     "version_padded_operands",
     "widen_misread_amx_operands",

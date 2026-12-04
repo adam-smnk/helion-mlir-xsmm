@@ -205,7 +205,7 @@ class MLIRModuleBuilder:
             for ref, arg in zip(refs, args, strict=False):
                 if ref.written:
                     bufferization_d.MaterializeInDestinationOp(
-                        None, values[ref.name], arg, restrict=True, writable=True
+                        None, values[ref.name], arg, writable=True
                     )
             func_d.ReturnOp([])
 

@@ -111,6 +111,17 @@ def is_operand_pack(op: ir.OpView) -> bool:
     return bool(uses) and all(is_contraction_input(use) for use in uses)
 
 
+def is_within(value: ir.Value, op: ir.Operation) -> bool:
+    """Whether ``value`` is defined in a region of ``op``."""
+    owner = value.owner
+    parent = owner.owner if isinstance(value, ir.BlockArgument) else owner.parent
+    while parent is not None and not isinstance(parent, ir.Module):
+        if parent.operation == op:
+            return True
+        parent = parent.operation.parent
+    return False
+
+
 def is_strided(side: ir.Type) -> bool:
     """Whether ``side`` is a ranked memref of identity or strided layout."""
     if not isinstance(side, ir.MemRefType):

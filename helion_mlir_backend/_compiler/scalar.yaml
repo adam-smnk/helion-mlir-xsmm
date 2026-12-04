@@ -5,4 +5,7 @@ Pipeline:
   - schedule: "asserts.py[gen=remove_asserts]"
   - schedule: "x86/pack_lowering.py[gen=lower_packs_unpacks]{tile_size=32}"
   - include: cleanup.yaml
+  # As in the optimizing pipeline: tiles swapped between two outputs, partial stores.
+  - schedule: "helion_transforms.py[gen=copy_overwritten_sources]"
+  - schedule: "helion_transforms.py[gen=mark_partial_writes]"
   - include: scalar-lowering.yaml

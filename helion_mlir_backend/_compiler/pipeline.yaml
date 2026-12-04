@@ -40,6 +40,9 @@ Pipeline:
   ## Remap iteration space of parallel loops for communication avoidance.
   - schedule: "sfc.py[gen=remap]"
 
+  ## An op that overwrites an argument it reads (x[:] = x[:] * 2, one tile) reads it where
+  ## it writes: else bufferization computes the new value in a buffer of its own.
+  - schedule: "helion_transforms.py[gen=update_in_place]"
   ## Normalize ops to category.
   - pass: "linalg-categorize-ops"
   ## AMX contractions in the layouts upstream's AMX rewrite assumes (it checks
@@ -113,6 +116,10 @@ Pipeline:
   # Rank-reduced slices of an output tile's empty tensor (from unit-dim folding)
   # stay empty tensors: else bufferization writes the tile to a temporary and copies.
   - schedule: "helion_transforms.py[gen=fold_empty_slices]"
+  # A tile swapped between two outputs would otherwise be read after it's overwritten.
+  - schedule: "helion_transforms.py[gen=copy_overwritten_sources]"
+  # A row written to a tile in a buffer of its own must not lose the other rows.
+  - schedule: "helion_transforms.py[gen=mark_partial_writes]"
   - include: bufferization.yaml
   # Per-tile scratch (accumulators, staging) on the stack: no malloc/free per tile.
   - schedule: "helion_transforms.py[gen=promote_buffers_to_stack]{max_alloc_size_in_bytes=1048576}"
@@ -139,7 +146,8 @@ Pipeline:
   # The AMX rewrite rebuilds a K loop without the loop-invariant index ops defined in
   # it (outer tiles of several blocks): left in the erased loop, they abort the rewrite.
   - pass: "loop-invariant-code-motion"
-  - schedule: "vectorization.py[gen=x86_vectorization]"
+  # Not lighthouse's x86_vectorization: it moves reads past writes of their memory.
+  - schedule: "helion_transforms.py[gen=x86_contractions]"
   ## Fills and copies that bufferization made, too large for one vector, in chunks: the
   ## next step vectorizes them whole.
   - schedule: "helion_transforms.py[gen=split_large_moves]"

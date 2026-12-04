@@ -109,7 +109,7 @@ def _forall(
       {chr(10).join([insert] * inserts)}
     }}
   }}
-  bufferization.materialize_in_destination %1 in restrict writable {dest} : (tensor<{out}xbf16>, memref<{out}xbf16>) -> ()"""
+  bufferization.materialize_in_destination %1 in writable {dest} : (tensor<{out}xbf16>, memref<{out}xbf16>) -> ()"""
     if nested:
         body = f"""
   %c0 = arith.constant 0 : index
@@ -171,7 +171,7 @@ func.func @f(%arg0: memref<128x128x32x32xf32>, %t: tensor<1x1x32x32xf32>) {
       tensor.parallel_insert_slice %t into %o[%i, %j, 0, 0] [1, 1, 32, 32] [1, 1, 1, 1] : tensor<1x1x32x32xf32> into tensor<128x128x32x32xf32>
     }
   }
-  bufferization.materialize_in_destination %1 in restrict writable %arg0 : (tensor<128x128x32x32xf32>, memref<128x128x32x32xf32>) -> ()
+  bufferization.materialize_in_destination %1 in writable %arg0 : (tensor<128x128x32x32xf32>, memref<128x128x32x32xf32>) -> ()
   return
 }
 """
@@ -231,8 +231,8 @@ func.func @f(%arg0: memref<4096x4096xbf16>, %arg1: memref<4096x4096xbf16>, %ka: 
       tensor.parallel_insert_slice %tw into %p[%r, 0] [2048, 128] [1, 1] : tensor<2048x128xbf16> into tensor<4096x4096xbf16>
     }
   }
-  bufferization.materialize_in_destination %2#0 in restrict writable %arg0 : (tensor<4096x4096xbf16>, memref<4096x4096xbf16>) -> ()
-  bufferization.materialize_in_destination %2#1 in restrict writable %arg1 : (tensor<4096x4096xbf16>, memref<4096x4096xbf16>) -> ()
+  bufferization.materialize_in_destination %2#0 in writable %arg0 : (tensor<4096x4096xbf16>, memref<4096x4096xbf16>) -> ()
+  bufferization.materialize_in_destination %2#1 in writable %arg1 : (tensor<4096x4096xbf16>, memref<4096x4096xbf16>) -> ()
   return
 }
 """
@@ -292,7 +292,7 @@ func.func @f(%arg0: memref<4096x4096x{elem}>, %t0: {piece}, %u0: {piece}, %b: i1
       tensor.parallel_insert_slice {insert} into %o[%r, %c] [2048, 128] [1, 1] : {piece} into {out}
     }}
   }}
-  bufferization.materialize_in_destination %1 in restrict writable %arg0 : ({out}, memref<4096x4096x{elem}>) -> ()
+  bufferization.materialize_in_destination %1 in writable %arg0 : ({out}, memref<4096x4096x{elem}>) -> ()
   return
 }}
 """
@@ -766,20 +766,16 @@ func.func @f(%arg0: memref<4096x4096xbf16>, %arg1: memref<4096x4096xbf16>, %ka: 
       tensor.parallel_insert_slice %tw into %o[%r, %c] [2048, 128] [1, 1] : tensor<2048x128xbf16> into tensor<4096x4096xbf16>
     }
   }
-  bufferization.materialize_in_destination %2#0 in restrict writable %arg1 : (tensor<4096x4096xbf16>, memref<4096x4096xbf16>) -> ()
-  bufferization.materialize_in_destination %2#1 in restrict writable %arg0 : (tensor<4096x4096xbf16>, memref<4096x4096xbf16>) -> ()
+  bufferization.materialize_in_destination %2#0 in writable %arg1 : (tensor<4096x4096xbf16>, memref<4096x4096xbf16>) -> ()
+  bufferization.materialize_in_destination %2#1 in writable %arg0 : (tensor<4096x4096xbf16>, memref<4096x4096xbf16>) -> ()
   return
 }
 """
     )
     assert _marked(source)[:2] == [True, False]
     # Crossed: each result materialized into the other argument.
-    crossed = source.replace(
-        "%2#0 in restrict writable %arg1", "%2#0 in restrict writable %argX"
-    )
-    crossed = crossed.replace(
-        "%2#1 in restrict writable %arg0", "%2#1 in restrict writable %arg1"
-    )
+    crossed = source.replace("%2#0 in writable %arg1", "%2#0 in writable %argX")
+    crossed = crossed.replace("%2#1 in writable %arg0", "%2#1 in writable %arg1")
     crossed = crossed.replace("%argX", "%arg0")
     assert _marked(crossed)[:2] == [False, False]
 

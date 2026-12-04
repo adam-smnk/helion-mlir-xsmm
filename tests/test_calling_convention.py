@@ -202,7 +202,9 @@ def test_entry_function_states_argument_roles() -> None:
     assert "func.func private @copy_plus_one__phase0" in text
     assert "bufferization.to_tensor %arg0 restrict writable" in text
     assert "bufferization.to_tensor %arg1 restrict :" in text
-    assert "materialize_in_destination" in text
+    # Not restrict: the argument is also read as a tensor.
+    commit = text[text.index("materialize_in_destination") :].splitlines()[0]
+    assert " in writable %arg0 " in commit
     assert 'helion.name = "b", helion.param = 1 : i64, helion.role = "inout"' in text
 
 

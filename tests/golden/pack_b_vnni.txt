@@ -16,5 +16,5 @@ func.func {arg_attrs=[{helion.name = "out", helion.role = "inout"}, {helion.name
     tensor.insert_slice {operandSegmentSizes=array<i32: 1, 1, 0, 0, 0>, static_offsets=array<i64: 0, 0, 0, 0, 0>, static_sizes=array<i64: 1, 1, 16, 32, 2>, static_strides=array<i64: 1, 1, 1, 1, 1>} -> tensor<1x1x16x32x2xbf16>
     scf.forall.in_parallel
       tensor.parallel_insert_slice {operandSegmentSizes=array<i32: 1, 1, 2, 0, 0>, static_offsets=array<i64: -9223372036854775808, -9223372036854775808, 0, 0, 0>, static_sizes=array<i64: 1, 1, 16, 32, 2>, static_strides=array<i64: 1, 1, 1, 1, 1>}
-  bufferization.materialize_in_destination {restrict=unit, writable=unit}
+  bufferization.materialize_in_destination {writable=unit}
   func.return
