@@ -14,7 +14,8 @@ right; every other contraction is matched:
   innermost stride 1. The rewrite ignores all of these.
 - **Memory:** nothing writes what is read between the read and the contraction, in a
   loop around it too. The memory can be told apart from other memory: an allocation
-  or a function argument. One-shot bufferization may give two pads of one shape one
+  or a function argument. Or it's a constant (e.g. zeros that several accumulators
+  start from). One-shot bufferization may give two pads of one shape one
   buffer, as a read vector needs no memory once it's read, and two GEMMs starting
   from equal accumulators share one read after CSE.
 - **Product:** a 16x16 block with the maps ``(m, k)``, ``(k, n)`` and ``(m, n)``, or
@@ -241,6 +242,20 @@ def _is_distinct_root(root: ir.Value) -> bool:
     return root.owner.owner.operation.name == "func.func"
 
 
+def _is_constant(root: ir.Value) -> bool:
+    """Whether ``root`` is a constant global, which nothing writes."""
+    if not isinstance(root, ir.OpResult):
+        return False
+    get_global = opview(root.owner)
+    if not isinstance(get_global, memref.GetGlobalOp):
+        return False
+    module = get_global.operation.parent
+    while module.name != "builtin.module":
+        module = module.parent
+    symbol = ir.FlatSymbolRefAttr(get_global.operation.attributes["name"]).value
+    return "constant" in ir.SymbolTable(module)[symbol].attributes
+
+
 def _may_write(op: ir.Operation, root: ir.Value) -> bool:
     """Whether ``op`` or an op nested in it may write ``root`` or a view of it."""
     found = False
@@ -276,6 +291,8 @@ def is_stale_read(value: ir.Value, op: vector.ContractionOp) -> bool:
     if not isinstance(read, vector.TransferReadOp):
         return False
     root = _root(read.base)
+    if _is_constant(root):
+        return False
     if not _is_distinct_root(root):
         return True
     block = read.operation.block

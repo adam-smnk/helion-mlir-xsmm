@@ -157,6 +157,24 @@ def test_accumulator_unwritten_before_the_second_loop_is_left(between: str) -> N
     assert _apply(source, widen_misread_amx_operands) == _parsed(source)
 
 
+@pytest.mark.parametrize("constant", [True, False])
+def test_accumulators_that_start_from_a_global(constant: bool) -> None:
+    """A constant is as good as memory of its own; what may write another global isn't
+    known."""
+    start = "constant @start" if constant else "@start"
+    source = _two_gemms(_write("%other"), read="%global").replace(
+        "  %f0 = arith.constant 0.0 : f32\n",
+        "  %f0 = arith.constant 0.0 : f32\n"
+        "  %global = memref.get_global @start : memref<16x32xf32>\n",
+    )
+    source += f'memref.global "private" {start} : memref<16x32xf32> = dense<1.5>\n'
+    text = _apply(source, widen_misread_amx_operands)
+    if constant:
+        assert text == _parsed(source)
+    else:
+        assert text.count("arith.extf") == 8
+
+
 def _two_outputs(
     a: Tensor, b: Tensor, bias: Tensor, out: Tensor, from_bias: hl.constexpr
 ) -> Tensor:
