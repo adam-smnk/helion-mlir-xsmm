@@ -20,6 +20,7 @@ from .hoist_allocas import hoist_allocas
 from .hoist_invariant_scalars import hoist_invariant_scalars
 from .legalize_for_llvm import legalize_for_llvm
 from .loop_bounds import loop_bounds
+from .lower_bf16 import lower_bf16
 from .mark_operand_packs import OPERAND_PACK_ATTR_NAME
 from .mark_operand_packs import mark_operand_packs
 from .mark_partial_writes import mark_partial_writes
@@ -37,7 +38,6 @@ from .prefetch_large_gemm import prefetch_large_gemm
 from .reduce_periodic_arguments import reduce_periodic_arguments
 from .schedule_amx_loads import schedule_amx_loads
 from .sink_copies_into_branches import sink_copies_into_branches
-from .split_bf16_loads import split_bf16_loads
 from .split_contraction_operands import split_contraction_operands
 from .split_copies import split_copies
 from .split_large_moves import split_large_moves
@@ -68,6 +68,7 @@ __all__ = [
     "hoist_invariant_scalars",
     "legalize_for_llvm",
     "loop_bounds",
+    "lower_bf16",
     "mark_operand_packs",
     "mark_overwritten_args",
     "mark_partial_writes",
@@ -84,7 +85,6 @@ __all__ = [
     "reduce_periodic_arguments",
     "schedule_amx_loads",
     "sink_copies_into_branches",
-    "split_bf16_loads",
     "split_contraction_operands",
     "split_copies",
     "split_large_moves",

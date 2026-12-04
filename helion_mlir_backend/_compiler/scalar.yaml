@@ -9,3 +9,5 @@ Pipeline:
   - schedule: "helion_transforms.py[gen=copy_overwritten_sources]"
   - schedule: "helion_transforms.py[gen=mark_partial_writes]"
   - include: scalar-lowering.yaml
+  # As in the optimizing pipeline: LLVM aborts on bf16 vectors, its own too.
+  - schedule: "helion_transforms.py[gen=lower_bf16]"

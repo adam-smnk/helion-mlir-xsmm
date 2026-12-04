@@ -178,5 +178,5 @@ Pipeline:
   ## for DRAM.
   - schedule: "helion_transforms.py[gen=prefetch_large_gemm]"
   - include: llvm-lowering.yaml
-  ## Loads of bf16 vectors of 8k+1 elements abort x86 code generation: split.
-  - schedule: "helion_transforms.py[gen=split_bf16_loads]"
+  ## LLVM aborts on many bf16 vectors: values are moved as i16 and computed with as f32.
+  - schedule: "helion_transforms.py[gen=lower_bf16]"

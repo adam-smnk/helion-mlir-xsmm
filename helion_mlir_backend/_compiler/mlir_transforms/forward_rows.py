@@ -18,6 +18,12 @@ all:
 - ``vector.transfer_write`` of the whole vector, unmasked, in bounds and
   minor identity, to a memref or a tensor (one write per row).
 
+A row of a vector that was built otherwise is taken out before its casts, not after
+them: ``vector.extract`` of one row at a static position from casts that keep the
+leading dim, e.g. the rows of a VNNI pack ``[32, 16, 2]`` that was transposed as i32
+pairs ``[32, 16]``. Lowered as they are, such casts rebuild the whole vector pair by
+pair.
+
 Left alone: partial rows (a row's elements from several vectors, or only some
 of a vector's), rows out of order, mixed element types, scalable or dynamic
 shapes, rank 0 and 1 vectors, more than 64 rows, and any other use: an extract of less than a
@@ -222,12 +228,50 @@ def _write_rows(
         rewriter.erase_op(write)
 
 
+def _extract_first(
+    extract: vector.ExtractOp, rewriter: transform.TransformRewriter
+) -> None:
+    """``extract``, if it takes a row of casts that keep the leading dim, as the casts of
+    that row."""
+    value = extract.source
+    if not _is_row_vector(value.type):
+        return
+    leading = ir.VectorType(value.type).shape[0]
+    if not _is_row_extract(extract, leading):
+        return
+    casts = []
+    while isinstance(value, ir.OpResult) and value.owner.name in _CASTS:
+        source = value.owner.operands[0]
+        if not _is_row_vector(source.type) or (
+            ir.VectorType(source.type).shape[0] != leading
+        ):
+            break
+        casts.append(value.owner)
+        value = source
+    if not casts:
+        return
+    position = extract.static_position[0]
+    with ir.InsertionPoint(extract), extract.location:
+        row = vector.ExtractOp(value, [], [position]).result
+        for cast in reversed(casts):
+            result_type = ir.VectorType(cast.results[0].type)
+            row_type = ir.VectorType.get(
+                result_type.shape[1:], result_type.element_type
+            )
+            if cast.name == "vector.bitcast":
+                row = vector.BitCastOp(row_type, row).result
+            else:
+                row = _shape_cast(row, row_type)
+    rewriter.replace_op(extract, [row])
+
+
 @transform_op(modifies_payload=True)
 class ForwardRowsOp(HelionTransformDialect.Operation, name="forward_rows"):
     """Forward the rows of every ``vector.from_elements`` in the target built
     from whole rows and used only row by row (see the module docstring) to its
     users: casts of the rows, the rows themselves for row extracts, one write
-    per row for whole writes."""
+    per row for whole writes. Take every other row out before the casts that keep the
+    leading dim."""
 
     target: ext.Operand[transform.AnyOpType]
 
@@ -240,6 +284,8 @@ class ForwardRowsOp(HelionTransformDialect.Operation, name="forward_rows"):
     ) -> DiagnosedSilenceableFailure:
         for built in payload_ops(state, op.target, vector.FromElementsOp):
             _forward(built, rewriter)
+        for extract in payload_ops(state, op.target, vector.ExtractOp):
+            _extract_first(extract, rewriter)
         return DiagnosedSilenceableFailure.Success
 
 

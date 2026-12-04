@@ -244,13 +244,11 @@ def prefetch_large_gemm() -> ir.Module:
     return schedule
 
 
-def split_bf16_loads() -> ir.Module:
-    """Schedule: every LLVM load of a bf16 vector of 8k+1 elements (k > 0) as
-    loads of the first 8k and of the last."""
+def lower_bf16() -> ir.Module:
+    """Schedule: bf16 values are moved as i16 and computed with as f32."""
     ht.HelionTransformDialect.load()
     with schedule_boilerplate() as (schedule, named_seq):
-        ht.split_bf16_loads(named_seq.bodyTarget)
-
+        ht.lower_bf16(named_seq.bodyTarget)
         transform.yield_()
     return schedule
 

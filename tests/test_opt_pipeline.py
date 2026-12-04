@@ -35,7 +35,6 @@ from helion_mlir_backend._compiler.helion_transforms import linearize_vector_ops
 from helion_mlir_backend._compiler.helion_transforms import lower_transposes
 from helion_mlir_backend._compiler.helion_transforms import materialize_operand_pads
 from helion_mlir_backend._compiler.helion_transforms import schedule_amx_loads
-from helion_mlir_backend._compiler.helion_transforms import split_bf16_loads
 from helion_mlir_backend._compiler.helion_transforms import split_contraction_operands
 from helion_mlir_backend._compiler.helion_transforms import split_copies
 from helion_mlir_backend._compiler.helion_transforms import split_transfers
@@ -444,83 +443,6 @@ def test_partial_tile_copies_lower_by_rows(name: str, shape: tuple[int, int]) ->
     assert len(text) < 200_000
 
 
-# Loads of bf16 vectors: 33 elements (8k+1) and, left alone, 32 and 34.
-BF16_VECTOR_LOADS = """
-llvm.func @f(%p: !llvm.ptr) -> !llvm.struct<(vector<33xbf16>, vector<32xbf16>,
-                                             vector<34xbf16>)> {
-  %a = llvm.load %p <alignment = 2> : !llvm.ptr -> vector<33xbf16>
-  %b = llvm.load %p <alignment = 2> : !llvm.ptr -> vector<32xbf16>
-  %c = llvm.load %p <alignment = 2> : !llvm.ptr -> vector<34xbf16>
-  %0 = llvm.mlir.poison : !llvm.struct<(vector<33xbf16>, vector<32xbf16>,
-                                         vector<34xbf16>)>
-  %1 = llvm.insertvalue %a, %0[0] : !llvm.struct<(vector<33xbf16>, vector<32xbf16>,
-                                                    vector<34xbf16>)>
-  %2 = llvm.insertvalue %b, %1[1] : !llvm.struct<(vector<33xbf16>, vector<32xbf16>,
-                                                    vector<34xbf16>)>
-  %3 = llvm.insertvalue %c, %2[2] : !llvm.struct<(vector<33xbf16>, vector<32xbf16>,
-                                                    vector<34xbf16>)>
-  llvm.return %3 : !llvm.struct<(vector<33xbf16>, vector<32xbf16>, vector<34xbf16>)>
-}
-"""
-
-
-def test_split_bf16_loads_splits_the_last_element() -> None:
-    # A load of a bf16 vector of 8k+1 elements aborts x86 code generation.
-    text = _apply(split_bf16_loads, BF16_VECTOR_LOADS)
-    loads = re.findall(r"llvm\.load [^\n]*-> vector<(\d+)xbf16>", text)
-    assert sorted(loads) == ["1", "32", "32", "34"]
-    assert "llvm.getelementptr %arg0[32] : (!llvm.ptr) -> !llvm.ptr, bf16" in text
-    assert text.count("llvm.shufflevector") == 2
-
-
-def _masked_bf16_load(width: int, mask: list[bool], element: str = "bf16") -> str:
-    lanes = ", ".join("true" if lane else "false" for lane in mask)
-    vector = f"vector<{width}x{element}>"
-    return f"""
-llvm.func @f(%p: !llvm.ptr, %z: {vector}) -> {vector} {{
-  %m = llvm.mlir.constant(dense<[{lanes}]> : vector<{width}xi1>) : vector<{width}xi1>
-  %r = llvm.intr.masked.load(%p, %m, %z), alignment(2) : (!llvm.ptr, vector<{width}xi1>, {vector}) -> {vector}
-  llvm.return %r : {vector}
-}}
-"""
-
-
-@pytest.mark.parametrize(("width", "kept"), [(64, 33), (96, 65), (192, 161), (40, 33)])
-def test_split_bf16_loads_splits_a_masked_load_of_32k_plus_1(
-    width: int, kept: int
-) -> None:
-    # Aborts x86 code generation (LegalizeDAG, a v32bf16 BUILD_VECTOR).
-    mask = [lane < kept for lane in range(width)]
-    text = _apply(split_bf16_loads, _masked_bf16_load(width, mask))
-    assert f"llvm.getelementptr %arg0[{kept - 1}]" in text
-    assert re.search(r"llvm\.load [^\n]*-> vector<1xbf16>", text)
-    assert text.count("llvm.intr.masked.load") == 1
-    assert text.count("llvm.shufflevector") == 2
-
-
-@pytest.mark.parametrize(
-    ("width", "mask", "element"),
-    [
-        # Other prefixes: selected as they are.
-        (96, [lane < 64 for lane in range(96)], "bf16"),
-        (96, [lane < 66 for lane in range(96)], "bf16"),
-        (64, [lane < 17 for lane in range(64)], "bf16"),
-        # No split part of one lane past the first.
-        (32, [lane < 1 for lane in range(32)], "bf16"),
-        # Not a prefix.
-        (64, [lane != 0 and lane < 34 for lane in range(64)], "bf16"),
-        # Another element type.
-        (96, [lane < 65 for lane in range(96)], "f16"),
-    ],
-)
-def test_split_bf16_loads_leaves_other_masked_loads(
-    width: int, mask: list[bool], element: str
-) -> None:
-    text = _apply(split_bf16_loads, _masked_bf16_load(width, mask, element))
-    assert "llvm.getelementptr" not in text
-    assert text.count("llvm.intr.masked.load") == 1
-
-
 def _l2_normalize(x: torch.Tensor) -> torch.Tensor:
     """AI-bench's 39_L2Norm_ kernel: ``x / ||x||_2`` per row, in two passes over
     column chunks."""
@@ -787,6 +709,83 @@ def test_forward_rows_forwards_whole_rows_of_the_template() -> None:
 def test_forward_rows_leaves_others_alone(case: str) -> None:
     before, after = _apply_bare(forward_rows_op, _unchanged_case(*_UNCHANGED[case]))
     assert after == before
+
+
+# A row taken from casts of a vector that isn't built of rows here.
+_CAST_ROWS = """
+func.func @f(%v: {source}, %i: index) -> {row} {{
+  {casts}
+  %e = vector.extract %c[{position}] : {row} from {result}
+  return %e : {row}
+}}
+"""
+_VNNI_CASTS = (
+    "%b = vector.bitcast %v : vector<32x16xi32> to vector<32x32xbf16>\n"
+    "  %c = vector.shape_cast %b : vector<32x32xbf16> to vector<32x16x2xbf16>"
+)
+
+
+def _cast_rows(casts: str, position: str, source: str, result: str, row: str) -> str:
+    return _CAST_ROWS.format(
+        casts=casts, position=position, source=source, result=result, row=row
+    )
+
+
+def test_forward_rows_takes_a_row_out_before_its_casts() -> None:
+    types = ("vector<32x16xi32>", "vector<32x16x2xbf16>", "vector<16x2xbf16>")
+    before, after = _apply_bare(forward_rows_op, _cast_rows(_VNNI_CASTS, "5", *types))
+    assert "vector.extract %arg0[5] : vector<16xi32> from vector<32x16xi32>" in after
+    assert re.search(r"bitcast %\w+ : vector<16xi32> to vector<32xbf16>", after)
+    assert re.search(r"shape_cast %\w+ : vector<32xbf16> to vector<16x2xbf16>", after)
+    assert "vector.extract %arg0" not in before
+
+
+@pytest.mark.parametrize(
+    ("casts", "position", "types"),
+    [
+        # The cast changes the leading dim.
+        (
+            "%c = vector.shape_cast %v : vector<4x8xf32> to vector<8x4xf32>",
+            "1",
+            ("vector<4x8xf32>", "vector<8x4xf32>", "vector<4xf32>"),
+        ),
+        # A dynamic position; more than a row's position.
+        (
+            _VNNI_CASTS,
+            "%i",
+            ("vector<32x16xi32>", "vector<32x16x2xbf16>", "vector<16x2xbf16>"),
+        ),
+        (
+            _VNNI_CASTS,
+            "5, 3",
+            ("vector<32x16xi32>", "vector<32x16x2xbf16>", "vector<2xbf16>"),
+        ),
+        # A vector of rank 1.
+        (
+            "%c = vector.shape_cast %v : vector<32xf32> to vector<4x8xf32>",
+            "1",
+            ("vector<32xf32>", "vector<4x8xf32>", "vector<8xf32>"),
+        ),
+    ],
+    ids=["leading_dim", "dynamic", "part_of_a_row", "rank_1"],
+)
+def test_forward_rows_leaves_other_cast_rows(
+    casts: str, position: str, types: tuple[str, str, str]
+) -> None:
+    before, after = _apply_bare(forward_rows_op, _cast_rows(casts, position, *types))
+    assert after == before
+
+
+def test_transposed_vnni_pack_moves_no_pairs() -> None:
+    """Regression: the rows of the transposed A, packed as ``[rows, pairs, 2]``, were
+    rebuilt pair by pair, which LLVM undid for bf16 vectors but not for i16 ones."""
+    matmul = importlib.import_module("helion_mlir_utils.matmul")
+    consts = [hl.constexpr(v) for v in (512, 512, True, False)]
+    a, b = torch.randn(512, 256).bfloat16(), torch.randn(512, 128).bfloat16()
+    args = [a, b, None, None, None, matmul.identity_epilogue, *consts, None]
+    text = str(lower_mlir(matmul._matmul_fused_pack((256, 128, 512)), args))
+    assert "llvm.shufflevector" in text
+    assert not re.search(r"vector<2x(bf16|i16)>", text)
 
 
 RANK_1_ROWS = """
