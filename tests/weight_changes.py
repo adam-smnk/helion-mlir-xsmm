@@ -17,7 +17,7 @@ def _replace(layer: nn.Module) -> None:
     layer.bias = nn.Parameter(_new(layer.bias))
 
 
-def _at(address: int, like: torch.Tensor) -> torch.Tensor:
+def at_address(address: int, like: torch.Tensor) -> torch.Tensor:
     """A new tensor, at the freed ``address`` if the allocator gives it out again."""
     others = []
     for _ in range(200):
@@ -32,13 +32,13 @@ def _replace_twice(layer: nn.Module) -> None:
     """The second weight gets the address and the version of the packed one."""
     address = layer.weight.data_ptr()
     layer.weight = nn.Parameter(_new(layer.weight))
-    layer.weight = nn.Parameter(_at(address, layer.weight))
+    layer.weight = nn.Parameter(at_address(address, layer.weight))
 
 
 def _replace_data_twice(layer: nn.Module) -> None:
     address = layer.weight.data_ptr()
     layer.weight.data = _new(layer.weight)
-    layer.weight.data = _at(address, layer.weight)
+    layer.weight.data = at_address(address, layer.weight)
 
 
 def _copy(layer: nn.Module) -> None:

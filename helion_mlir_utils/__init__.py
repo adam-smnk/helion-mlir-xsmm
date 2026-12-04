@@ -6,6 +6,9 @@ from .conv import ConvCache
 from .conv import conv_layer
 from .conv import conv_nd
 from .conv import correlation
+from .conv_transposed import conv_transpose_nd
+from .conv_transposed import conv_transposed
+from .conv_transposed import supports_conv_transposed
 from .depthwise import depthwise_nd
 from .depthwise import supports_depthwise
 from .elementwise import leaky_relu
@@ -63,6 +66,8 @@ __all__ = [
     "column_sum",
     "conv_layer",
     "conv_nd",
+    "conv_transpose_nd",
+    "conv_transposed",
     "correlation",
     "cumprod",
     "cumsum",
@@ -95,6 +100,7 @@ __all__ = [
     "scalar_mul",
     "softmax",
     "supports",
+    "supports_conv_transposed",
     "supports_depthwise",
     "supports_matvec",
     "supports_pair_sum",
