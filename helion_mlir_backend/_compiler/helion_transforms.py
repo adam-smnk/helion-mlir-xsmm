@@ -39,6 +39,35 @@ def _suppressing(op: ir.Value) -> Iterator[ir.Value]:
         transform.yield_()
 
 
+def _tile_and_vectorize(root: ir.Value, target_op: str) -> None:
+    """Vectorize the ``target_op`` ops in ``root``, or the linalg ops in them, those of
+    runtime shape with masks. Runtime extents without an evident bound and ops of too
+    large vectors are first tiled. Ops that cannot be tiled or vectorized are left."""
+    to_tile = ht.partition_linalg(lh_transform.match_op(root, target_op))[-1]
+    with lh_transform.foreach(to_tile) as op:
+        sizes = ht.tile_sizes(op)
+        with _suppressing(op) as target:
+            structured.TileUsingForOp(target, sizes=sizes)
+        transform.yield_()
+    static, *dynamic, _ = ht.partition_linalg(lh_transform.match_op(root, target_op))
+    with lh_transform.foreach(static) as op:
+        with _suppressing(op) as target:
+            structured.structured_vectorize(target, [], create_named_contraction=True)
+        transform.yield_()
+    for loops, group in enumerate(dynamic, 1):
+        with lh_transform.foreach(group) as op:
+            with _suppressing(op) as target:
+                bounds = ht.loop_bounds(target, loops)
+                structured.structured_vectorize(
+                    target,
+                    bounds,
+                    static_vector_sizes=[ir.ShapedType.get_dynamic_size()] * loops,
+                    scalable_sizes=[False] * loops,
+                    create_named_contraction=True,
+                )
+            transform.yield_()
+
+
 def vectorize_linalg() -> ir.Module:
     """Schedule: lighthouse's ``vectorization.py[gen=vectorize_linalg]``, also
     vectorizing ops of runtime shape, with masks. Runtime extents without an
@@ -52,31 +81,7 @@ def vectorize_linalg() -> ir.Module:
         structured.structured_generalize(
             transform.AnyOpType.get(), ht.match_scalar_contractions(funcs)
         )
-        to_tile = ht.partition_linalg(funcs)[-1]
-        with lh_transform.foreach(to_tile) as op:
-            sizes = ht.tile_sizes(op)
-            with _suppressing(op) as target:
-                structured.TileUsingForOp(target, sizes=sizes)
-            transform.yield_()
-        static, *dynamic, _ = ht.partition_linalg(funcs)
-        with lh_transform.foreach(static) as op:
-            with _suppressing(op) as target:
-                structured.structured_vectorize(
-                    target, [], create_named_contraction=True
-                )
-            transform.yield_()
-        for loops, group in enumerate(dynamic, 1):
-            with lh_transform.foreach(group) as op:
-                with _suppressing(op) as target:
-                    bounds = ht.loop_bounds(target, loops)
-                    structured.structured_vectorize(
-                        target,
-                        bounds,
-                        static_vector_sizes=[ir.ShapedType.get_dynamic_size()] * loops,
-                        scalable_sizes=[False] * loops,
-                        create_named_contraction=True,
-                    )
-                transform.yield_()
+        _tile_and_vectorize(named_seq.bodyTarget, "func.func")
         with ir.InsertionPoint(
             transform.ApplyPatternsOp(named_seq.bodyTarget).patterns
         ):
@@ -346,6 +351,24 @@ def split_copies() -> ir.Module:
     return schedule
 
 
+def split_strided_copies() -> ir.Module:
+    """Schedule: every function's memref copies of strided buffers as vector copies of
+    their rows (a strided one is an element-wise library call)."""
+    ht.HelionTransformDialect.load()
+    with schedule_boilerplate() as (schedule, named_seq):
+        funcs = lh_transform.match_op(named_seq.bodyTarget, "func.func")
+        ht.strided_copies_to_linalg(funcs)
+        _tile_and_vectorize(named_seq.bodyTarget, "linalg.copy")
+        with ir.InsertionPoint(
+            transform.ApplyPatternsOp(named_seq.bodyTarget).patterns
+        ):
+            transform_vector.apply_patterns_vector_lower_masked_transfers()
+        lh_transform.cleanup(named_seq.bodyTarget)
+
+        transform.yield_()
+    return schedule
+
+
 def forward_rows() -> ir.Module:
     """Schedule: every function's vectors built from whole rows and used row by
     row forwarded as rows."""
@@ -521,6 +544,23 @@ def sink_copies_into_branches() -> ir.Module:
     with schedule_boilerplate() as (schedule, named_seq):
         funcs = lh_transform.match_op(named_seq.bodyTarget, "func.func")
         ht.sink_copies_into_branches(funcs)
+        transform.yield_()
+    return schedule
+
+
+def decompose_concats() -> ir.Module:
+    """Schedule: ``tensor.concat`` ops (``torch.stack``, ``hl.interleave``) as
+    chains of ``tensor.insert_slice``.
+
+    Upstream's patterns. Bufferized as a concat, every operand is computed into
+    a buffer of its own and moved by ``memref.copy``; an op inserted into a
+    slice of the result writes it in place.
+    """
+    with schedule_boilerplate() as (schedule, named_seq):
+        with ir.InsertionPoint(
+            transform.ApplyPatternsOp(named_seq.bodyTarget).patterns
+        ):
+            transform_tensor.apply_patterns_tensor_decompose_concat()
         transform.yield_()
     return schedule
 

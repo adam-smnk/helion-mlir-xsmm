@@ -174,23 +174,43 @@ def _uncast(value: ir.Value) -> ir.Value:
 
 
 def _same_view(first: ir.Value, second: ir.Value) -> bool:
-    """Whether ``first`` and ``second`` are the same buffer: the same value, or
-    ``memref.subview``s of the same operands and static offsets, sizes and
-    strides (not yet merged by CSE)."""
+    """Whether ``first`` and ``second``, the two sides of a copy, are the same
+    buffer: the same value, or ``memref.subview``s of one buffer at the same
+    offsets and strides. Their sizes are equal as a copy's sides are, but may be
+    written differently: the full version of a tile has a static region, the copy
+    after the ``if`` the one of runtime size."""
     if first == second:
         return True
     views = [
-        value.owner
+        value.owner.opview
         for value in (first, second)
         if isinstance(value, ir.OpResult) and value.owner.name == "memref.subview"
     ]
     if len(views) != 2:
         return False
     a, b = views
-    if list(a.operands) != list(b.operands) or a.results[0].type != b.results[0].type:
+    if a.source != b.source or list(a.offsets) != list(b.offsets):
         return False
-    names = ("static_offsets", "static_sizes", "static_strides")
-    return all(str(a.attributes[name]) == str(b.attributes[name]) for name in names)
+    if list(a.strides) != list(b.strides):
+        return False
+    if any(
+        str(a.operation.attributes[name]) != str(b.operation.attributes[name])
+        for name in ("static_offsets", "static_strides")
+    ):
+        return False
+    # The same source dims kept: their strides tell them apart, runtime ones only if
+    # the views drop the same unit dims.
+    strides = [
+        ir.MemRefType(view.result.type).get_strides_and_offset()[0] for view in views
+    ]
+    if strides[0] != strides[1]:
+        return False
+    units = [
+        [size == 1 for size in ir.DenseI64ArrayAttr(view.static_sizes)]
+        for view in views
+    ]
+    unknown = ir.ShapedType.get_dynamic_stride_or_offset()
+    return unknown not in strides[0] or units[0] == units[1]
 
 
 def _sink(copy: ir.Operation, if_op: ir.Operation, index: int) -> None:

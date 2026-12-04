@@ -47,6 +47,7 @@ from .split_contraction_operands import split_contraction_operands
 from .split_copies import split_copies
 from .split_large_moves import split_large_moves
 from .split_transfers import split_transfers
+from .strided_copies_to_linalg import strided_copies_to_linalg
 from .subset_hoist_loops import subset_hoist_loops
 from .tile_sizes import tile_sizes
 from .unmask_contractions import unmask_contractions
@@ -101,6 +102,7 @@ __all__ = [
     "split_copies",
     "split_large_moves",
     "split_transfers",
+    "strided_copies_to_linalg",
     "subset_hoist_loops",
     "tile_sizes",
     "unmask_contractions",

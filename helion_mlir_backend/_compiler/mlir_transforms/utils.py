@@ -9,6 +9,7 @@ from mlir import ir
 from mlir.dialects import affine
 from mlir.dialects import arith
 from mlir.dialects import linalg
+from mlir.dialects import memref
 from mlir.dialects import scf
 from mlir.dialects import tensor
 from mlir.dialects import vector
@@ -262,7 +263,8 @@ def _pad_amount_bound(
 
 
 def dim_bound(value: ir.Value, dim: int, depth: int = 0) -> int | None:
-    """A constant upper bound of ``dim`` of the tensor ``value``, if one is evident."""
+    """A constant upper bound of ``dim`` of the tensor or buffer ``value``, if one is
+    evident."""
     shaped = ir.ShapedType(value.type)
     if not shaped.is_dynamic_dim(dim):
         return shaped.get_dim_size(dim)
@@ -277,13 +279,17 @@ def dim_bound(value: ir.Value, dim: int, depth: int = 0) -> int | None:
             return dim_bound(owner.outputs[value.arg_number - ivs], dim, depth + 1)
         return None
     op = value.owner.opview
-    if isinstance(op, tensor.ExtractSliceOp | tensor.EmptyOp | tensor.GenerateOp):
+    if isinstance(
+        op,
+        tensor.ExtractSliceOp | tensor.EmptyOp | tensor.GenerateOp | memref.SubViewOp,
+    ):
         sizes = {
             tensor.ExtractSliceOp: lambda: op.sizes,
+            memref.SubViewOp: lambda: op.sizes,
             tensor.EmptyOp: lambda: op.dynamicSizes,
             tensor.GenerateOp: lambda: op.dynamicExtents,
         }[type(op)]()
-        # Dims an extract_slice drops are unit dims, so dynamic sizes stay in order.
+        # Dims a slice drops are unit dims, so dynamic sizes stay in order.
         return _size_bound(_dynamic_size(list(sizes), shaped, dim), depth + 1)
     if isinstance(op, tensor.CastOp):
         return dim_bound(op.source, dim, depth + 1)
@@ -341,10 +347,13 @@ def linalg_tile_sizes(op: ir.OpView) -> list[int] | None:
     """Tile sizes making a linalg op's loop ranges bounded and its vectors at most
     ``MAX_VECTOR_ELEMENTS``, those of an op of runtime shape multiples of
     ``_TILE``, and those of a transpose 1 on all but the inner dims of its source
-    and result (0: untiled)."""
+    and result (0: untiled). Copies of buffers have their own
+    (``_buffer_copy_tile_sizes``)."""
     bounds = linalg_loop_bounds(op)
     if bounds is None:
         return None
+    if isinstance(op, linalg.CopyOp) and not op.results:
+        return _buffer_copy_tile_sizes(op)
     too_large = None not in bounds and math.prod(bounds) > MAX_VECTOR_ELEMENTS
     static = has_static_shape(op)
     sizes = [
@@ -363,6 +372,28 @@ def linalg_tile_sizes(op: ir.OpView) -> list[int] | None:
             size = tiles.get(dim, 1)
             sizes[dim] = size if bound > size else 0
     return sizes
+
+
+def _buffer_copy_tile_sizes(op: linalg.CopyOp) -> list[int]:
+    """Tile sizes making a copy of buffers move one row at a time: the innermost dim,
+    a register at a time if it's wide or of runtime size (only the last is masked then),
+    with outer dims of static size as long as the row is at most a register."""
+    types = [ir.MemRefType(operand.type) for operand in op.operands]
+    run = _VECTOR_BYTES * 8 // bits(types[0].element_type)
+    sizes: list[int] = []
+    elements: int | None = 1  # of the row, None past its end
+    for dim, bound in reversed(list(enumerate(linalg_loop_bounds(op)))):
+        static = not any(side.is_dynamic_dim(dim) for side in types)
+        innermost = dim == types[0].rank - 1
+        if elements is not None and static:
+            elements *= bound
+            if elements <= (MAX_ROW_ELEMENTS if innermost else run):
+                sizes.append(0)
+                continue
+        elements = None
+        size = run if innermost else 1
+        sizes.append(0 if bound is not None and bound <= size else size)
+    return sizes[::-1]
 
 
 def transpose_tiles(op: ir.OpView) -> dict[int, int]:

@@ -95,13 +95,17 @@ def _copy_of_if(
     extra_use: bool = False,
     target_after: bool = True,
     then_row: str = "%i",
+    then_rows: str = "%n",
     between: str = "",
+    then_col: int = 0,
+    then_step: int = 1,
 ) -> str:
     use = (
         "memref.copy %s, %buf : memref<?x128xf32, strided<[?, ?], offset: ?>> to memref<?x128xf32, strided<[?, ?], offset: ?>>"
         if extra_use
         else ""
     )
+    region = f"memref<{'?' if then_rows == '%n' else then_rows}x128xf32, strided<[256, {then_step}], offset: ?>>"
     target = "%v = memref.subview %out[%i, 0] [%n, 128] [1, 1] : memref<64x256xf32> to memref<?x128xf32, strided<[256, 1], offset: ?>>"
     before, after = ("", target) if target_after else (target, "")
     return f"""
@@ -109,8 +113,8 @@ func.func @f(%out: memref<64x256xf32>, %tmp: memref<64x128xf32>,
              %buf: memref<?x128xf32, strided<[?, ?], offset: ?>>, %c: i1, %i: index, %n: index) {{
   {before}
   %s = scf.if %c -> (memref<?x128xf32, strided<[?, ?], offset: ?>>) {{
-    %w = memref.subview %out[{then_row}, 0] [%n, 128] [1, 1] : memref<64x256xf32> to memref<?x128xf32, strided<[256, 1], offset: ?>>
-    %wc = memref.cast %w : memref<?x128xf32, strided<[256, 1], offset: ?>> to memref<?x128xf32, strided<[?, ?], offset: ?>>
+    %w = memref.subview %out[{then_row}, {then_col}] [{then_rows}, 128] [1, {then_step}] : memref<64x256xf32> to {region}
+    %wc = memref.cast %w : {region} to memref<?x128xf32, strided<[?, ?], offset: ?>>
     scf.yield %wc : memref<?x128xf32, strided<[?, ?], offset: ?>>
   }} else {{
     %p = memref.subview %tmp[0, 0] [%n, 128] [1, 1] : memref<64x128xf32> to memref<?x128xf32, strided<[128, 1]>>
@@ -126,13 +130,16 @@ func.func @f(%out: memref<64x256xf32>, %tmp: memref<64x128xf32>,
 """
 
 
+@pytest.mark.parametrize("then_rows", ["%n", "32"], ids=["runtime", "static"])
 @pytest.mark.parametrize(
     "target_after", [True, False], ids=["subview_after", "target_before"]
 )
-def test_sink_copies_into_branches(target_after: bool) -> None:
-    """The full branch wrote the target in place (an identical subview): no
-    copy; the partial branch copies its temporary."""
-    text = _apply(_copy_of_if(target_after=target_after), sink_copies_into_branches)
+def test_sink_copies_into_branches(target_after: bool, then_rows: str) -> None:
+    """The full branch wrote the target in place (the same region, its size
+    written as the target's or as a constant): no copy; the partial branch copies
+    its temporary."""
+    source = _copy_of_if(target_after=target_after, then_rows=then_rows)
+    text = _apply(source, sink_copies_into_branches)
     then, _, rest = text.partition("} else {")
     els, _, tail = rest.partition("}\n")
     assert "memref.copy" not in then
@@ -142,10 +149,63 @@ def test_sink_copies_into_branches(target_after: bool) -> None:
     assert text.index("memref.subview %arg0") < text.index("scf.if")
 
 
-def test_sink_copies_into_branches_other_region() -> None:
-    """A branch yielding another region of the output (other offsets) keeps
-    its copy."""
-    text = _apply(_copy_of_if(then_row="%n"), sink_copies_into_branches)
+_OTHER_DIM = """
+func.func @f(%out: memref<64x8x8xf32>, %tmp: memref<64x8xf32>, %c: i1, %i: index) {
+  %s = scf.if %c -> (memref<4x8xf32, strided<[?, ?], offset: ?>>) {
+    %w = memref.subview %out[%i, 0, 0] [4, 8, 1] [1, 1, 1] : memref<64x8x8xf32> to memref<4x8xf32, strided<[64, 8], offset: ?>>
+    %wc = memref.cast %w : memref<4x8xf32, strided<[64, 8], offset: ?>> to memref<4x8xf32, strided<[?, ?], offset: ?>>
+    scf.yield %wc : memref<4x8xf32, strided<[?, ?], offset: ?>>
+  } else {
+    %p = memref.subview %tmp[0, 0] [4, 8] [1, 1] : memref<64x8xf32> to memref<4x8xf32, strided<[8, 1]>>
+    %pc = memref.cast %p : memref<4x8xf32, strided<[8, 1]>> to memref<4x8xf32, strided<[?, ?], offset: ?>>
+    scf.yield %pc : memref<4x8xf32, strided<[?, ?], offset: ?>>
+  }
+  %v = memref.subview %out[%i, 0, 0] [4, 1, 8] [1, 1, 1] : memref<64x8x8xf32> to memref<4x8xf32, strided<[64, 1], offset: ?>>
+  memref.copy %s, %v : memref<4x8xf32, strided<[?, ?], offset: ?>> to memref<4x8xf32, strided<[64, 1], offset: ?>>
+  return
+}
+"""
+
+_OTHER_DIM_RUNTIME_STRIDES = """
+func.func @f(%out: memref<?x?x?xf32>, %tmp: memref<4x?xf32, strided<[?, 1], offset: ?>>,
+             %c: i1, %i: index, %j: index, %k: index) {
+  %s = scf.if %c -> (memref<4x?xf32, strided<[?, 1], offset: ?>>) {
+    %w = memref.subview %out[%i, %j, 0] [4, 1, %k] [1, 1, 1] : memref<?x?x?xf32> to memref<4x?xf32, strided<[?, 1], offset: ?>>
+    scf.yield %w : memref<4x?xf32, strided<[?, 1], offset: ?>>
+  } else {
+    scf.yield %tmp : memref<4x?xf32, strided<[?, 1], offset: ?>>
+  }
+  %v = memref.subview %out[%i, %j, 0] [1, 4, %k] [1, 1, 1] : memref<?x?x?xf32> to memref<4x?xf32, strided<[?, 1], offset: ?>>
+  memref.copy %s, %v : memref<4x?xf32, strided<[?, 1], offset: ?>> to memref<4x?xf32, strided<[?, 1], offset: ?>>
+  return
+}
+"""
+
+
+def test_sink_copies_into_branches_same_region_runtime_strides() -> None:
+    """The same region, whose outer stride is only known at run time: no copy."""
+    source = _OTHER_DIM_RUNTIME_STRIDES.replace("[4, 1, %k]", "[1, 4, %k]")
+    text = _apply(source, sink_copies_into_branches)
+    then, _, rest = text.partition("} else {")
+    assert "memref.copy" not in then
+    assert rest.count("memref.copy") == 1
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        _copy_of_if(then_row="%n"),
+        _copy_of_if(then_col=5),
+        _copy_of_if(then_step=2),
+        _OTHER_DIM,
+        _OTHER_DIM_RUNTIME_STRIDES,
+    ],
+    ids=["row", "constant_column", "step", "other_dim_kept", "runtime_strides"],
+)
+def test_sink_copies_into_branches_other_region(source: str) -> None:
+    """A branch yielding another region of the output (other offsets or strides, or
+    another dim of it) keeps its copy."""
+    text = _apply(source, sink_copies_into_branches)
     then, _, rest = text.partition("} else {")
     assert then.count("memref.copy") == 1
     assert rest.count("memref.copy") == 1
@@ -271,13 +331,26 @@ def test_ragged_grid_tiles_write_in_place() -> None:
     assert lowered is not None
     after = str(lowered[1])
     assert "memref.alloc(%" not in after
-    # The one copy is the partial version's, made in its branch: none after
-    # the ``if`` (``sink_copies_into_branches``), none in the full branch.
-    copies = _ops_named(lowered[1].operation, "memref.copy")
+    # The one copy of a tile is the partial version's, made in its branch row by
+    # row (the rest pack operands): none after the ``if``
+    # (``sink_copies_into_branches``), none in the full branch.
+    lowered = lower_opt_with_amx(
+        generate_mlir(_ragged_matmul, (a, b)),
+        "_ragged_matmul",
+        lambda stage, _: "strided_copies_to_linalg" in stage,
+    )
+    assert lowered is not None
+    copies = [
+        write
+        for write in _ops_named(lowered[1].operation, "vector.transfer_write")
+        if str(write.operands[0].type) == "vector<1x128xbf16>"
+    ]
     assert len(copies) == 1
-    branch = copies[0].parent
+    rows = copies[0].parent
+    assert rows.name == "scf.for"
+    branch = rows.parent
     assert branch.name == "scf.if"
-    assert copies[0].operation.block == branch.regions[1].blocks[0]
+    assert rows.block == branch.regions[1].blocks[0]
     out = _ragged_matmul(a, b)
     expected = a.float() @ b.float()
     assert ((out.float() - expected).abs().max() / expected.abs().max()).item() < 1e-2

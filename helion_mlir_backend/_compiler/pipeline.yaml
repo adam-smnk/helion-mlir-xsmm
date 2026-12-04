@@ -8,6 +8,9 @@ Pipeline:
   - pass: symbol-dce
   - pass: cse
   - pass: canonicalize
+  # Concatenated tiles (torch.stack) as slices inserted into one tensor, which the
+  # ops computing them write in place.
+  - schedule: "helion_transforms.py[gen=decompose_concats]"
   # A partial grid tile's store overwrites its whole region, which has a
   # dynamic size: the stored tile replaces the region (upstream folds this only
   # for static sizes), else bufferization copies the region into a heap buffer
@@ -140,6 +143,9 @@ Pipeline:
   - pass: canonicalize
   - pass: cse
   - pass: canonicalize
+  ## The copies left (partial tiles into their output region) row by row: between
+  ## strided buffers, they are calls copying one element at a time.
+  - schedule: "helion_transforms.py[gen=split_strided_copies]"
   ## Out-of-bounds n-D copies (pads, packs of partial tiles) row by row: split as
   ## lone reads, their n-D vectors are rebuilt element by element.
   - schedule: "helion_transforms.py[gen=split_copies]"
