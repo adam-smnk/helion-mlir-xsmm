@@ -6,8 +6,10 @@ from __future__ import annotations
 import os
 
 from helion_mlir_utils import column_sum
+from helion_mlir_utils import matmul
 from helion_mlir_utils import row_dot
 from helion_mlir_utils import row_sum
+from helion_mlir_utils import softmax
 import pytest
 import torch
 
@@ -83,3 +85,26 @@ def test_row_dot_rejects_bad_operands() -> None:
         row_dot(torch.ones(4, 8), torch.ones(4))
     with pytest.raises(ValueError, match="f32 vector"):
         row_dot(torch.ones(4, 8), torch.ones(8, dtype=torch.bfloat16))
+
+
+_OF_THE_THREAD_COUNT = {
+    "row_sum": (lambda x: row_sum(x), lambda x: x.sum(1, keepdim=True)),
+    "row_dot": (lambda x: row_dot(x, x[0]), lambda x: x @ x[0, :, None]),
+    "column_sum": (lambda x: column_sum(x), lambda x: x.sum(0)),
+    "softmax": (lambda x: softmax(x), lambda x: x.softmax(1)),
+    "matmul": (lambda x: matmul(x, x.T.contiguous()), lambda x: x @ x.T),
+}
+
+
+@pytest.mark.parametrize("name", list(_OF_THE_THREAD_COUNT))
+def test_helpers_take_a_list_of_thread_counts(
+    name: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``OMP_NUM_THREADS=4,2`` sets nested levels; it was no number for most helpers."""
+    monkeypatch.setenv("OMP_NUM_THREADS", "4,2")
+    helper, reference = _OF_THE_THREAD_COUNT[name]
+    torch.manual_seed(0)
+    x = torch.rand(64, 64).to(torch.bfloat16 if name == "matmul" else torch.float32)
+    expected = reference(x.double()).float()
+    tolerance = 2.0**-8 if name == "matmul" else 1e-6
+    torch.testing.assert_close(helper(x).float(), expected, rtol=tolerance, atol=0)

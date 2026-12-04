@@ -510,10 +510,11 @@ def test_vnni_panel_tile_per_thread_counts_threads(
 
 
 def test_vnni_panel_invalid_thread_count(monkeypatch: pytest.MonkeyPatch) -> None:
-    """``OMP_NUM_THREADS=0`` takes the cost rule, as it did before the
-    one-tile rule, instead of dividing by zero."""
+    """``OMP_NUM_THREADS=0`` is as if it weren't set, instead of a division by zero."""
+    monkeypatch.delenv("OMP_NUM_THREADS", raising=False)
+    panel = mm.vnni_panel(128, 32768, 32768)
     monkeypatch.setenv("OMP_NUM_THREADS", "0")
-    assert mm.vnni_panel(128, 32768, 32768) == 64
+    assert mm.vnni_panel(128, 32768, 32768) == panel
 
 
 @pytest.mark.parametrize(
