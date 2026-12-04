@@ -549,6 +549,79 @@ def test_guard_widens_misread_rhs() -> None:
     assert text.count("arith.extf") == 2
 
 
+def _pairs(base: str, row_dims: str, between: str) -> str:
+    """A 16x16x32 contraction in pairs of K, its LHS read from ``base`` with a unit dim
+    between the rows and K (``row_dims``) or outside the rows."""
+    maps = f"({row_dims}, k, v)", "(t, k, n, v)", "(m, n)"
+    maps = ", ".join(f"affine_map<(m, n, t, k, v) -> {dims}>" for dims in maps)
+    return f"""
+func.func @f(%a: memref<{base}>, %b: memref<1x16x16x2xbf16>, %c: memref<16x16xf32>) {{
+  %c0 = arith.constant 0 : index
+  %pb = arith.constant 0.0 : bf16
+  %pf = arith.constant 0.0 : f32
+  %l = vector.transfer_read %a[%c0, %c0, %c0, %c0], %pb
+      {{in_bounds = [true, true, true, true]}} : memref<{base}>, vector<{between}x16x2xbf16>
+  %r = vector.transfer_read %b[%c0, %c0, %c0, %c0], %pb
+      {{in_bounds = [true, true, true, true]}}
+      : memref<1x16x16x2xbf16>, vector<1x16x16x2xbf16>
+  %v = vector.transfer_read %c[%c0, %c0], %pf {{in_bounds = [true, true]}}
+      : memref<16x16xf32>, vector<16x16xf32>
+  %y = vector.contract {{indexing_maps = [{maps}], iterator_types =
+      ["parallel", "parallel", "reduction", "reduction", "reduction"],
+      kind = #vector.kind<add>}} %l, %r, %v
+      : vector<{between}x16x2xbf16>, vector<1x16x16x2xbf16> into vector<16x16xf32>
+  vector.transfer_write %y, %c[%c0, %c0] {{in_bounds = [true, true]}}
+      : vector<16x16xf32>, memref<16x16xf32>
+  return
+}}
+"""
+
+
+@pytest.mark.parametrize(
+    ("base", "row_dims", "between", "known"),
+    [
+        ("16x3x16x2xbf16", "m, t", "16x1", False),
+        # One of three, as a view: the memref's dim has one element, but another stride.
+        ("16x1x16x2xbf16, strided<[96, 32, 2, 1]>", "m, t", "16x1", False),
+        ("16x1x16x2xbf16, strided<[?, ?, 2, 1]>", "m, t", "16x1", False),
+        ("16x1x16x2xbf16", "m, t", "16x1", True),
+        ("3x16x16x2xbf16", "t, m", "1x16", True),
+    ],
+    ids=["between", "view", "runtime_strides", "one", "outside"],
+)
+def test_rows_apart_from_their_pairs(
+    base: str, row_dims: str, between: str, known: bool
+) -> None:
+    """The rewrite loads the rows of a tile with the stride of the dim next to K."""
+    text = _apply_guard(_pairs(base, row_dims, between), rewrite=True)
+    assert text.count("arith.extf") == (0 if known else 2)
+    assert ("x86.amx.tile_mulf" in text) == known
+
+
+def _blocks_of_pairs(a: Tensor, b: Tensor) -> Tensor:
+    """``a`` is ``[M, T, C, 2]``: blocks of K between the rows and the pairs."""
+    out = torch.empty([a.size(0), b.size(2)], dtype=torch.float32)
+    for m, n in hl.tile([a.size(0), b.size(2)]):
+        out[m, n] = torch.einsum("mtcv,tcnv->mn", a[m, :, :, :], b[:, :, n, :])
+    return out
+
+
+@amx_host_only
+@pytest.mark.isolated
+def test_product_of_blocks_of_pairs() -> None:
+    torch.manual_seed(0)
+    a = torch.randint(-3, 4, (16, 2, 16, 2)).bfloat16()
+    b = torch.randint(-3, 4, (2, 16, 16, 2)).bfloat16()
+    kernel = helion.kernel(
+        _blocks_of_pairs,
+        backend="mlir",
+        static_shapes=True,
+        config=helion.Config(block_sizes=[16, 16]),
+    )
+    expected = torch.einsum("mtcv,tcnv->mn", a.float(), b.float())
+    assert torch.equal(kernel(a, b), expected)
+
+
 _F32_CONTRACTION = f"""
 func.func @f(%x: vector<16x32xf32>, %r: vector<32x16xf32>,
              %v: vector<16x16xf32>) -> vector<16x16xf32> {{

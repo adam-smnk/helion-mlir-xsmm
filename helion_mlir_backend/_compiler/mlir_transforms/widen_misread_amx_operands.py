@@ -20,7 +20,9 @@ right; every other contraction is matched:
 - **Product:** a 16x16 block with the maps ``(m, k)``, ``(k, n)`` and ``(m, n)``, or
   ``(m, k, v)``, ``(k, n, v)`` and ``(m, n)`` with pairs ``v``, unit dims aside. The
   rewrite tells the dims by their sizes: it takes a right operand ``[n, k]`` of
-  ``16x32`` for ``32 x 16`` rows of K.
+  ``16x32`` for ``32 x 16`` rows of K. Unit dims between the others are of memref dims
+  with the same stride: a tile of ``[m, t, k, v]`` at one ``t`` is loaded with the
+  stride of ``t`` from row to row.
 - **Tile of a K loop:** 2x2 blocks, unless the rewrite needs no loop over the tile's
   rows after the K loop, which it bounds by the columns (for a flat right operand of
   1x2 blocks ``clamp_loops_to_buffers`` stops that loop at the last row). If the
@@ -344,6 +346,22 @@ def _is_tile_product(op: vector.ContractionOp) -> bool:
     )
 
 
+def _has_inner_strides(value: ir.Value) -> bool:
+    """Whether the dims longer than 1 of the plain read ``value`` have the strides of as
+    many innermost dims, which the rewrite loads a tile with."""
+    read = opview(value.owner)
+    shape = ir.VectorType(value.type).shape
+    strides, _ = ir.MemRefType(read.base.type).get_strides_and_offset()
+    strides = strides[-len(shape) :]
+    longer = [dim for dim, size in enumerate(shape) if size != 1]
+    inner = range(len(shape) - len(longer), len(shape))
+    unknown = ir.ShapedType.get_dynamic_stride_or_offset()
+    return all(
+        dim == taken or strides[dim] == strides[taken] != unknown
+        for dim, taken in zip(longer, inner, strict=True)
+    )
+
+
 def _reads_tile(start: ir.Value, tile: AmxTile) -> bool:
     """Whether the memref of the accumulator read ``start`` is the tile, which the
     rewrite takes it for. True for an accumulator that isn't read."""
@@ -393,7 +411,10 @@ def _is_known(op: vector.ContractionOp) -> bool:
     return (
         all(map(is_plain_read, reads))
         and not any(is_stale_read(value, op) for value in (op.lhs, op.rhs, start))
-        and (_is_tile_product(op) or not _is_taken(op))
+        and (
+            not _is_taken(op)
+            or (_is_tile_product(op) and all(map(_has_inner_strides, reads)))
+        )
         and not _leaves_tile(op)
         and _is_known_nest(op)
     )
