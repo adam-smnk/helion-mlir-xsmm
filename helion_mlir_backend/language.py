@@ -35,9 +35,23 @@ def inline_mlir(
     The function is cloned into the kernel's module and inlined into it before
     bufferization, so the lighthouse pipeline lowers it with the rest of the kernel.
 
+    Write the body with tensors: ``linalg`` ops, or ``tensor`` and ``vector`` ops. To
+    update an argument, such as an accumulator, write to it as a tensor (``outs(%acc)``,
+    ``vector.transfer_write``) and return the result. That happens in place, with a copy
+    only if the old value is still needed.
+
     Past the end of a partial tile, the arguments hold padding: 0 in a loaded tile, any
     value in a computed one. A result with the tile's dim has to keep lane ``i`` at
     position ``i``, as a reduction in the kernel leaves out the lanes past the end.
+
+    Use memrefs only for ops that take nothing else, such as loads of AMX tiles. Then:
+
+    - Read the buffer of an argument with ``bufferization.to_buffer ... read_only``.
+      Two calls may share such a buffer: read a value that the kernel computes, and may
+      update between them, as a tensor.
+    - Write only to memory that the body allocates, and return it with ``to_tensor ...
+      restrict writable``. Never write to or return the buffer of an argument: other
+      values may be in the same memory. Returning it is an error.
 
     Args:
         source: MLIR text, or an ``mlir.ir.Module``, with ``func.func`` ops only;

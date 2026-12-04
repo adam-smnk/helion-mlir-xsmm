@@ -161,6 +161,8 @@ def signature(text: str) -> Signature:
             raise exc.InvalidAPIUsage(
                 f"inline_mlir: @{name} must return one or more ranked tensors"
             )
+        for function in functions:
+            _refuse_returned_buffers(function)
         hints = [hint for function in functions for hint in _layout_hints(function)]
         return Signature(name, params, results, tuple(hints[:1]))
 
@@ -205,6 +207,41 @@ def _check(entry: str, what: str, param: Param, value: object) -> None:
     raise exc.InvalidAPIUsage(
         f"inline_mlir {what}: @{entry} declares {param.type}, the kernel passes {passed}"
     )
+
+
+def _refuse_returned_buffers(function: ir.Operation) -> None:
+    """Raise if ``function`` has a ``to_tensor`` of a buffer taken from a tensor: that
+    tensor has the same memory, where ``restrict`` promises that no other one has."""
+    returned: list[ir.Operation] = []
+
+    def visit(op: ir.Operation) -> ir.WalkResult:
+        if op.name == "bufferization.to_tensor" and _is_taken(op.operands[0]):
+            returned.append(op)
+        return ir.WalkResult.ADVANCE
+
+    function.walk(visit)
+    if returned:
+        raise exc.InvalidAPIUsage(
+            f"inline_mlir: @{_symbol(function)} returns a buffer that to_buffer took "
+            f"from a tensor ({returned[0].location}). Other values may be written to "
+            "that memory. Update the tensor itself and return the result: linalg ops "
+            "with outs(%acc), tensor.insert or vector.transfer_write. Bufferization "
+            "does that in place"
+        )
+
+
+def _is_taken(buffer: ir.Value) -> bool:
+    """Whether ``buffer`` is one ``to_buffer`` took, or a cast or view of one."""
+    while isinstance(buffer, ir.OpResult) and isinstance(
+        buffer.type, (ir.MemRefType, ir.UnrankedMemRefType)
+    ):
+        if buffer.owner.name == "bufferization.to_buffer":
+            return True
+        if not len(buffer.owner.operands):
+            return False
+        # Casts and views have their source first.
+        buffer = buffer.owner.operands[0]
+    return False
 
 
 def _layout_hints(function: ir.Operation) -> list[str]:

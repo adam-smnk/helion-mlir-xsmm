@@ -107,15 +107,15 @@ func.func @add_column_sums(%table: tensor<?x?xf32>, %x: tensor<?x?xf32>) -> tens
 
 _ANY = "memref<?x?xf32, strided<[?, ?], offset: ?>>"
 
-# 3 * x through memrefs: a read-only view of x, results in a new buffer.
+# 3 * x through memrefs: a read-only view of x, results in a buffer of its own.
 SCALE_ALLOC = f"""
 func.func @scale(%x: tensor<?x?xf32>) -> tensor<?x?xf32> {{
   %c0 = arith.constant 0 : index
   %c1 = arith.constant 1 : index
   %three = arith.constant 3.0 : f32
-  %d0 = tensor.dim %x, %c0 : tensor<?x?xf32>
-  %d1 = tensor.dim %x, %c1 : tensor<?x?xf32>
   %xb = bufferization.to_buffer %x read_only : tensor<?x?xf32> to {_ANY}
+  %d0 = memref.dim %xb, %c0 : {_ANY}
+  %d1 = memref.dim %xb, %c1 : {_ANY}
   %ob = memref.alloc(%d0, %d1) : memref<?x?xf32>
   scf.for %i = %c0 to %d0 step %c1 {{
     scf.for %j = %c0 to %d1 step %c1 {{
@@ -132,35 +132,34 @@ func.func @scale(%x: tensor<?x?xf32>) -> tensor<?x?xf32> {{
 # 3 * x written into a destination argument, returned as the result.
 SCALE_INTO = f"""
 func.func @scale_into(%x: tensor<?x?xf32>, %dest: tensor<?x?xf32>) -> tensor<?x?xf32> {{
-  %c0 = arith.constant 0 : index
-  %c1 = arith.constant 1 : index
-  %three = arith.constant 3.0 : f32
-  %d0 = tensor.dim %x, %c0 : tensor<?x?xf32>
-  %d1 = tensor.dim %x, %c1 : tensor<?x?xf32>
-  %xb = bufferization.to_buffer %x read_only : tensor<?x?xf32> to {_ANY}
-  %ob = bufferization.to_buffer %dest : tensor<?x?xf32> to {_ANY}
-  scf.for %i = %c0 to %d0 step %c1 {{
-    scf.for %j = %c0 to %d1 step %c1 {{
-      %v = memref.load %xb[%i, %j] : {_ANY}
-      %w = arith.mulf %v, %three : f32
-      memref.store %w, %ob[%i, %j] : {_ANY}
-    }}
-  }}
-  %r = bufferization.to_tensor %ob restrict writable : {_ANY} to tensor<?x?xf32>
+  %r = linalg.generic {{indexing_maps = [{_ID2}, {_ID2}], iterator_types = ["parallel", "parallel"]}}
+      ins(%x : tensor<?x?xf32>) outs(%dest : tensor<?x?xf32>) {{
+  ^bb0(%a: f32, %o: f32):
+    %three = arith.constant 3.0 : f32
+    %v = arith.mulf %a, %three : f32
+    linalg.yield %v : f32
+  }} -> tensor<?x?xf32>
   return %r : tensor<?x?xf32>
 }}
 """
 
-# acc += a @ b in place on the accumulator's buffer.
-MATMUL_ACC = f"""
-func.func @matmul_acc(%acc: tensor<?x?xf32>, %a: tensor<?x?xf32>, %b: tensor<?x?xf32>) -> tensor<?x?xf32> {{
-  %accb = bufferization.to_buffer %acc : tensor<?x?xf32> to {_ANY}
-  %ab = bufferization.to_buffer %a read_only : tensor<?x?xf32> to {_ANY}
-  %bb = bufferization.to_buffer %b read_only : tensor<?x?xf32> to {_ANY}
-  linalg.matmul ins(%ab, %bb : {_ANY}, {_ANY}) outs(%accb : {_ANY})
-  %r = bufferization.to_tensor %accb restrict writable : {_ANY} to tensor<?x?xf32>
+# acc + x, and acc + a @ b: updates of the accumulator.
+ADD_ACC = f"""
+func.func @add_acc(%acc: tensor<?x?xf32>, %x: tensor<?x?xf32>) -> tensor<?x?xf32> {{
+  %r = linalg.generic {{indexing_maps = [{_ID2}, {_ID2}], iterator_types = ["parallel", "parallel"]}}
+      ins(%x : tensor<?x?xf32>) outs(%acc : tensor<?x?xf32>) {{
+  ^bb0(%a: f32, %o: f32):
+    %v = arith.addf %o, %a : f32
+    linalg.yield %v : f32
+  }} -> tensor<?x?xf32>
   return %r : tensor<?x?xf32>
 }}
+"""
+MATMUL_ACC = """
+func.func @matmul_acc(%acc: tensor<?x?xf32>, %a: tensor<?x?xf32>, %b: tensor<?x?xf32>) -> tensor<?x?xf32> {
+  %r = linalg.matmul ins(%a, %b : tensor<?x?xf32>, tensor<?x?xf32>) outs(%acc : tensor<?x?xf32>) -> tensor<?x?xf32>
+  return %r : tensor<?x?xf32>
+}
 """
 
 STATIC_DOUBLE = f"""
@@ -332,9 +331,14 @@ def matmul_acc_kernel(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
 
 
 @pytest.mark.parametrize("shape", [(16, 32), (13, 21)], ids=["full", "partial"])
-def test_memref_bodies(shape: tuple[int, int]) -> None:
+def test_memref_body(shape: tuple[int, int]) -> None:
     x = torch.randn(shape)
     torch.testing.assert_close(run_direct(scale_alloc_kernel, [x]), 3 * x)
+
+
+@pytest.mark.parametrize("shape", [(16, 32), (13, 21)], ids=["full", "partial"])
+def test_updated_arguments(shape: tuple[int, int]) -> None:
+    x = torch.randn(shape)
     out = torch.zeros_like(x)
     torch.testing.assert_close(run_direct(scale_into_out_kernel, [x, out]), 3 * x)
     torch.testing.assert_close(out, 3 * x)
@@ -350,6 +354,42 @@ def test_writing_an_input_tile_copies_it() -> None:
     before = x.clone()
     torch.testing.assert_close(run_direct(scale_into_input_kernel, [x]), 3 * before)
     torch.testing.assert_close(x, before)
+
+
+@helion.kernel(backend="mlir", static_shapes=True, config=_cfg(8, 4, 4))
+def updates_in_two_loops(x: torch.Tensor, out: torch.Tensor) -> torch.Tensor:
+    """The second loop's last tile is padded to the shape of ``acc``."""
+    for t in hl.tile(x.size(0)):
+        acc = hl.zeros([t, 4], dtype=x.dtype)
+        for k in hl.tile(0, 4):
+            acc = inline_mlir(ADD_ACC, [acc, x[t, k]], acc)
+        for k in hl.tile(4, x.size(1)):
+            acc = inline_mlir(ADD_ACC, [acc, x[t, k]], acc)
+        out[t, :] = acc
+    return out
+
+
+@helion.kernel(backend="mlir", static_shapes=True, config=_cfg(8))
+def updates_of_equal_values(x: torch.Tensor, out: torch.Tensor) -> torch.Tensor:
+    """Two accumulators that start from zeros, one value updated twice, and read."""
+    for t in hl.tile(x.size(0)):
+        v = x[t, :]
+        a = inline_mlir(ADD_ACC, [hl.zeros([t, x.size(1)], dtype=x.dtype), v], v)
+        b = inline_mlir(ADD_ACC, [hl.zeros([t, x.size(1)], dtype=x.dtype), a * 3], v)
+        c = inline_mlir(ADD_ACC, [v, a], v)
+        d = inline_mlir(ADD_ACC, [v, c], v)
+        out[t, :] = a + 10 * b + 100 * c + 1000 * d + 10000 * v
+    return out
+
+
+def test_updates_keep_other_values() -> None:
+    """Wrong when the snippet returned the buffer of its argument."""
+    x = (torch.arange(110) % 7 + 1.0).view(11, 10)
+    tiles = torch.nn.functional.pad(x, (0, 2)).view(11, 3, 4)
+    got = run_direct(updates_in_two_loops, [x, torch.zeros(11, 4)])
+    assert torch.equal(got, tiles.sum(1))
+    got = run_direct(updates_of_equal_values, [x, torch.zeros(11, 10)])
+    assert torch.equal(got, (1 + 30 + 200 + 3000 + 10000) * x)
 
 
 def _static_double_kernel(block_sizes: list[int], static_shapes: bool) -> helion.Kernel:
@@ -402,6 +442,19 @@ func.func @f({params}) -> {results} {{
 """
 
 
+# The rows of %x itself, through a cast and a view.
+_RETURNED_BUFFER = f"""%c0 = arith.constant 0 : index
+  %d0 = tensor.dim %x, %c0 : tensor<?x?xf32>
+  %b = bufferization.to_buffer %x : tensor<?x?xf32> to {_ANY}
+  %cast = memref.cast %b : {_ANY} to memref<?x16xf32, strided<[?, 1], offset: ?>>
+  %rows = memref.subview %cast[0, 0] [%d0, 16] [1, 1]
+      : memref<?x16xf32, strided<[?, 1], offset: ?>> to memref<?x16xf32, strided<[?, 1], offset: ?>>
+  %t = bufferization.to_tensor %rows restrict writable
+      : memref<?x16xf32, strided<[?, 1], offset: ?>> to tensor<?x16xf32>
+  %r = tensor.cast %t : tensor<?x16xf32> to tensor<?x?xf32>
+  return %r : tensor<?x?xf32>"""
+
+
 @pytest.mark.parametrize(
     ("source", "message"),
     [
@@ -435,6 +488,10 @@ func.func @f({params}) -> {results} {{
             _snippet("%x: tensor<?x?xf32>, %s: f32", "f32", "return %s : f32"),
             "must return one or more ranked tensors",
         ),
+        (
+            _snippet("%x: tensor<?x?xf32>, %s: f32", body=_RETURNED_BUFFER),
+            r"@f returns a buffer that to_buffer took from a tensor .*outs\(%acc\)",
+        ),
         (_snippet("%x: tensor<?x?xf32>"), "takes 1 arguments"),
         (
             _snippet(
@@ -467,6 +524,7 @@ func.func @f({params}) -> {results} {{
         "declaration_entry",
         "memref_signature",
         "scalar_result",
+        "returned_buffer",
         "arity",
         "dtype",
         "rank",
@@ -638,7 +696,9 @@ def test_opt_pipeline() -> None:
     with opt_pipeline():
         softplus = opt_softplus_kernel(x)
         product = opt_matmul_acc_kernel(x, y)
+        scaled = scale_alloc_kernel(x)
         packed = linalg_pack_kernel(b)
     torch.testing.assert_close(softplus, torch.nn.functional.softplus(x, 2.0))
     torch.testing.assert_close(product, x @ y, atol=1e-4, rtol=1e-4)
+    torch.testing.assert_close(scaled, 3 * x)
     torch.testing.assert_close(packed, _packed_blocks(b))
