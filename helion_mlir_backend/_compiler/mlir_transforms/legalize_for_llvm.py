@@ -3,7 +3,9 @@ wrong become per-element scalar loads and stores: 0-d transfers (lowered only on
 memrefs of unit inner stride) and i1 transfers (LLVM packs i1 vectors into bits,
 while a memref holds one byte per i1). Contractions with operands narrower than
 the accumulator (folded extensions, for x86 dot-product and AMX patterns) that
-no x86 pattern took get their operands extended again."""
+no x86 pattern took get their operands extended again. Gathers along a dim with
+a stride other than 1 (a column, ``w[idx[t], 1]``), which aren't lowered, become
+gathers of the contiguous memory with the stride in their positions."""
 
 import itertools
 
@@ -144,11 +146,63 @@ def _extend_contraction(
     rewriter.replace_op(contract, [result])
 
 
+def _gather_contiguous(
+    gather: vector.GatherOp, rewriter: transform.TransformRewriter
+) -> None:
+    base_type = gather.base.type
+    if not isinstance(base_type, ir.MemRefType) or base_type.rank == 0:
+        return
+    strides, _ = base_type.get_strides_and_offset()
+    if strides[-1] == 1:
+        return
+    index, dynamic = ir.IndexType.get(), ir.ShapedType.get_dynamic_size()
+    rank = base_type.rank
+    with ir.InsertionPoint(gather), gather.location:
+        metadata = memref.ExtractStridedMetadataOp(gather.base).results
+        buffer, origin = metadata[0], metadata[1]
+        sizes, steps = metadata[2 : 2 + rank], metadata[2 + rank :]
+        for position, step in zip(gather.offsets, steps, strict=True):
+            origin = arith.AddIOp(origin, arith.MulIOp(position, step)).result
+        view = memref.ReinterpretCastOp(
+            ir.MemRefType.get(
+                [dynamic],
+                base_type.element_type,
+                ir.StridedLayoutAttr.get(
+                    ir.ShapedType.get_dynamic_stride_or_offset(), [1]
+                ),
+                base_type.memory_space,
+            ),
+            buffer,
+            [origin],
+            [arith.MulIOp(sizes[-1], steps[-1]).result],
+            [],
+            [dynamic],
+            [dynamic],
+            [1],
+        ).result
+        # The products may not fit the type of the positions.
+        positions = gather.indices
+        wide = ir.VectorType.get(ir.VectorType(positions.type).shape, index)
+        if positions.type != wide:
+            positions = arith.IndexCastOp(wide, positions).result
+        step = vector.BroadcastOp(wide, steps[-1]).result
+        result = vector.GatherOp(
+            gather.result.type,
+            view,
+            [arith.ConstantOp(index, 0).result],
+            arith.MulIOp(positions, step).result,
+            gather.mask,
+            gather.pass_thru,
+        ).result
+    rewriter.replace_op(gather, [result])
+
+
 @transform_op(modifies_payload=True)
 class LegalizeForLLVMOp(HelionTransformDialect.Operation, name="legalize_for_llvm"):
     """Rewrite every 0-d or i1 minor-identity memref transfer in the target as
-    per-element scalar loads or stores, and every floating-point contraction with
-    operands narrower than its accumulator as one of extended operands."""
+    per-element scalar loads or stores, every floating-point contraction with
+    operands narrower than its accumulator as one of extended operands, and every
+    gather along a strided dim as one of contiguous memory."""
 
     target: ext.Operand[transform.AnyOpType]
 
@@ -164,6 +218,8 @@ class LegalizeForLLVMOp(HelionTransformDialect.Operation, name="legalize_for_llv
             _scalarize(transfer, rewriter)
         for contract in payload_ops(state, op.target, vector.ContractionOp):
             _extend_contraction(contract, rewriter)
+        for gather in payload_ops(state, op.target, vector.GatherOp):
+            _gather_contiguous(gather, rewriter)
         return DiagnosedSilenceableFailure.Success
 
 

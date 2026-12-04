@@ -396,6 +396,7 @@ def _packed_args(
     words: list[int] = []
     starts: list[int] = []
     scalars: dict[int, ctypes._SimpleCData] = {}
+    stand_ins: list[torch.Tensor] = []
     for index, (arg, value) in enumerate(zip(args, values, strict=True)):
         if arg.role == "scalar":
             c_type, python_type = _SCALAR_CTYPES[arg.dtype]
@@ -403,6 +404,11 @@ def _packed_args(
             continue
         starts.append(len(words))
         data = value.data_ptr()
+        if not value.numel():
+            # Not null: a gather reads position 0 in the lanes that its mask turns off.
+            stand_in = value.new_zeros([max(size, 1) for size in value.shape])
+            stand_ins.append(stand_in)
+            data = stand_in.data_ptr()
         words += (data, data, 0, *value.shape, *value.stride())
     pointers = len(words)
     buffer = (ctypes.c_int64 * (pointers + len(starts) + len(args)))()
@@ -416,7 +422,7 @@ def _packed_args(
         for index in range(len(args))
     ]
     buffer[:] = words
-    return base + _WORD * (pointers + len(starts)), (buffer, scalars)
+    return base + _WORD * (pointers + len(starts)), (buffer, scalars, *stand_ins)
 
 
 def entry_args(module: ir.Module, entry: str) -> tuple[EntryArg, ...]:

@@ -156,6 +156,11 @@ def test_gather_load(dtype: torch.dtype) -> None:
     check_kernel(embedding_kernel, lambda idx, w: w[idx], [idx, weight])
 
 
+def test_float_index_is_rejected() -> None:
+    with pytest.raises(UnsupportedOperationError, match="signed integers, not torch.f"):
+        generate_mlir(embedding_kernel, [torch.zeros(16), torch.randn(64, 32)])
+
+
 def test_scatter_store_is_rejected() -> None:
     idx = torch.arange(16)
     with pytest.raises(UnsupportedOperationError, match="scatter"):

@@ -14,6 +14,7 @@ from ..aten_bridge import call_helper
 from ..support import UnsupportedOperationError
 from ..support import ValueNotFoundError
 from . import emit
+from .gather_masks import safe_index
 from .registry import lowers
 from .view_ops import reshape
 
@@ -50,19 +51,7 @@ def lower_load(ctx: BuildContext, node: torch.fx.Node) -> ir.Value:
         name,
         masked=extra_mask is not None,
     )
-    loaded = load_tile(tensor_value, plan)
-    gathers = plan.gathers()
-    if gathers:
-        # Helion and torch agree on the result shape for one index tensor that
-        # is 1-D or indexes a 1-D tensor; they differ beyond that.
-        (dimension, index), *others = gathers
-        if others or (len(plan.dims) > 1 and ir.RankedTensorType(index.type).rank != 1):
-            raise UnsupportedOperationError(
-                "load", reason="only one 1-D index tensor per load is supported"
-            )
-        reduced = plan.reduced_dims()
-        position = dimension - sum(1 for dim in reduced if dim < dimension)
-        loaded = _gather(ctx, node, loaded, position, index)
+    loaded = _load_gathered(ctx, node, tensor_value, plan, extra_mask)
     if None in index_nodes:
         loaded = reshape(loaded, _with_new_axes(loaded, index_nodes, plan))
     if extra_mask is None:
@@ -70,6 +59,58 @@ def lower_load(ctx: BuildContext, node: torch.fx.Node) -> ir.Value:
     return call_helper(
         ctx, node, torch.ops.aten.where.ScalarOther, (extra_mask, loaded, 0), {}
     )
+
+
+def _load_gathered(
+    ctx: BuildContext,
+    node: torch.fx.Node,
+    tensor: ir.Value,
+    plan: SlicePlan,
+    extra_mask: object,
+) -> ir.Value:
+    """The tile ``plan`` selects, indexed by its index tensor, if any; lanes where
+    ``extra_mask`` is false read nothing at their position."""
+    gathers = plan.gathers()
+    if not gathers:
+        return load_tile(tensor, plan)
+    # Helion and torch agree on the result shape for one index tensor that
+    # is 1-D or indexes a 1-D tensor; they differ beyond that.
+    (dimension, index), *others = gathers
+    if others or (len(plan.dims) > 1 and ir.RankedTensorType(index.type).rank != 1):
+        raise UnsupportedOperationError(
+            "load", reason="only one 1-D index tensor per load is supported"
+        )
+    index_node = [item for item in node.args[1] if item is not None][dimension]
+    _require_integer_index(index_node)
+    position = dimension - sum(1 for dim in plan.reduced_dims() if dim < dimension)
+    if plan.dims[dimension].size == 0:
+        return _nothing_to_gather(tensor, plan, position, index)
+    bounds = _real_bounds(ctx, index_node)
+    index = safe_index(ctx, node, plan, dimension, extra_mask)
+    loaded = _gather(ctx, node, load_tile(tensor, plan), position, index)
+    if not bounds:
+        return loaded
+    # The index's padding is a position too: 0 there, as in other loads.
+    return emit.mask(loaded, {position + dim: at for dim, at in bounds.items()}, 0)
+
+
+def _require_integer_index(index: torch.fx.Node) -> None:
+    dtype = index.meta["val"].dtype
+    if dtype not in (torch.int8, torch.int16, torch.int32, torch.int64):
+        raise UnsupportedOperationError(
+            "a tensor index",
+            reason=f"positions must be signed integers, not {dtype}",
+            alternatives=["torch.where or hl.store(..., extra_mask=...) for a mask"],
+        )
+
+
+def _nothing_to_gather(
+    tensor: ir.Value, plan: SlicePlan, position: int, index: ir.Value
+) -> ir.Value:
+    """What a gather along a dim of size 0 gives: no lane can access anything."""
+    sizes = plan.value_tile_sizes()
+    sizes[position : position + 1] = emit.sizes(index)
+    return emit.filled(sizes, ir.RankedTensorType(tensor.type).element_type, 0)
 
 
 def _gather(
@@ -82,6 +123,16 @@ def _gather(
     wide = emit.cast_tensor(index, ir.IntegerType.get_signless(64))
     indices = [None] * dim + [wide]
     return call_helper(ctx, node, torch.ops.aten.index.Tensor, (loaded, indices), {})
+
+
+def _real_bounds(ctx: BuildContext, index_node: torch.fx.Node) -> dict[int, ir.Value]:
+    """The real sizes of the partial tiles that ``index_node`` is over, by its dims."""
+    bounds = {}
+    for dim, size in enumerate(index_node.meta["val"].shape):
+        valid = ctx.block_id_to_valid.get(ctx.env.resolve_block_id(size))
+        if valid is not None:
+            bounds[dim] = ctx.as_index(valid)
+    return bounds
 
 
 def _with_new_axes(
