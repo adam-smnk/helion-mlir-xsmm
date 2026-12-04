@@ -34,11 +34,11 @@ The product is also split off where a reduction loop reads one input only, as in
 doesn't verify.
 
 Operands: a chain the raised ``linalg.contract`` reproduces exactly is no op, or one
-cast it applies itself (``arith.extf``, ``extsi``, ``extui``, ``sitofp``,
-``uitofp``; of two kept casts of different signedness, upstream raises nothing). Any
-other chain moves to an elementwise generic over the operand's shape, of the type it
-computes; a trailing exact cast stays in the contraction (so a ``.to(bf16)``
-leaves a bf16 tensor, and a bf16 x bf16 contraction). Unless the two inputs
+cast it applies itself (``arith.extf``, ``extsi``, ``extui``; of two kept casts of
+different signedness, upstream raises nothing). Any other chain moves to an elementwise
+generic over the operand's shape, of the type it computes: also the cast of an integer
+to the float that is multiplied. A trailing exact cast stays in the contraction (so a
+``.to(bf16)`` leaves a bf16 tensor, and a bf16 x bf16 contraction). Unless the two inputs
 would then differ in element type (e.g. a widened bf16 times an f32): the
 vectorizer casts no float inputs of a ``linalg.contract`` and builds an invalid
 ``vector.contract``, so all casts move too and both inputs are of the
@@ -65,10 +65,9 @@ from .dialect import transform_op
 from .utils import payload_ops
 
 _PAIRS = {"arith.mulf": "arith.addf", "arith.muli": "arith.addi"}
-# Operand casts a linalg.contract applies itself (by its `cast` attribute).
-_EXACT_CASTS = frozenset(
-    ("arith.extf", "arith.extsi", "arith.extui", "arith.sitofp", "arith.uitofp")
-)
+# Operand casts a contraction applies itself. Not ``sitofp`` and ``uitofp``: upstream
+# builds a vector.contract of integers into floats, and lowers few of them.
+_EXACT_CASTS = frozenset(("arith.extf", "arith.extsi", "arith.extui"))
 _CHAIN_DIALECTS = ("arith.", "math.")
 # Casts: no generic with one on its product, accumulator or result is raised.
 _CASTS = _EXACT_CASTS | {
@@ -78,8 +77,10 @@ _CASTS = _EXACT_CASTS | {
     "arith.fptoui",
     "arith.index_cast",
     "arith.index_castui",
+    "arith.sitofp",
     "arith.truncf",
     "arith.trunci",
+    "arith.uitofp",
 }
 
 

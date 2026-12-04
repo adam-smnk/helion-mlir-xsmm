@@ -321,3 +321,65 @@ def test_sums_over_a_dim_of_one_operand(rows: int, dtype: torch.dtype) -> None:
     assert torch.equal(_column_sums(x, c), (x * c).sum(0))
     r = torch.randint(-2, 3, (rows,)).to(dtype)
     assert torch.equal(_scaled_row_sums(x, r), (x * r[:, None]).sum(1))
+
+
+def _dot_rows(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+    out = torch.empty([x.size(0)], dtype=torch.float32)
+    for t in hl.tile(x.size(0)):
+        acc = hl.zeros([t])
+        for k in hl.tile(x.size(1)):
+            acc = acc + (x[t, k].float() * y[t, k].float()).sum(1)
+        out[t] = acc
+    return out
+
+
+def _gemm_of_floats(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+    out = torch.empty([x.size(0), y.size(1)], dtype=torch.float32)
+    for tm, tn in hl.tile([x.size(0), y.size(1)]):
+        acc = hl.zeros([tm, tn])
+        for k in hl.tile(x.size(1)):
+            acc = acc + x[tm, k].float() @ y[k, tn].float()
+        out[tm, tn] = acc
+    return out
+
+
+def _integers(dtype: str, *shape: int) -> torch.Tensor:
+    if dtype == "bool":
+        return torch.randint(0, 2, shape).bool()
+    return torch.randint(-100, 100, shape, dtype=getattr(torch, dtype))
+
+
+@pytest.mark.parametrize("static", [True, False], ids=["static", "runtime"])
+@pytest.mark.parametrize(
+    "types",
+    [
+        ("int8", "int8"),
+        ("int16", "int16"),
+        ("int32", "int32"),
+        ("int64", "int64"),
+        ("bool", "bool"),
+        ("int8", "int32"),
+        ("bool", "int16"),
+        ("int32", "float32"),
+    ],
+    ids="_".join,
+)
+def test_products_of_integers_as_floats(types: tuple[str, str], static: bool) -> None:
+    """The casts went into the contraction, and the dot products of integers with a float
+    result failed to compile."""
+    torch.manual_seed(0)
+    x, y = _integers(types[0], 10, 37), _integers(types[1], 10, 37)
+    dots = helion.kernel(
+        _dot_rows,
+        backend="mlir",
+        static_shapes=static,
+        config=helion.Config(block_sizes=[4, 8]),
+    )
+    assert torch.equal(dots(x, y), (x.float() * y.float()).sum(1))
+    gemm = helion.kernel(
+        _gemm_of_floats,
+        backend="mlir",
+        static_shapes=static,
+        config=helion.Config(block_sizes=[4, 8, 16]),
+    )
+    assert torch.equal(gemm(x, y.T.contiguous()), x.float() @ y.T.float())
