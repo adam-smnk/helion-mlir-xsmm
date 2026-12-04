@@ -327,6 +327,34 @@ def normalize_amx_contractions() -> ir.Module:
     return schedule
 
 
+def split_amx_rests() -> ir.Module:
+    """Schedule: contractions of sizes that aren't whole AMX blocks (e.g. a head dim of
+    40) split into the whole ones and rests, which are padded with zeros to a whole
+    block (``match_partial_amx_tiles``)."""
+    ht.HelionTransformDialect.load()
+    with schedule_boilerplate() as (schedule, named_seq):
+        funcs = lh_transform.match_op(named_seq.bodyTarget, "func.func")
+        bf16 = ir.FloatAttr.get(ir.BF16Type.get(), 0.0)
+        f32 = ir.FloatAttr.get(ir.F32Type.get(), 0.0)
+        for pairs, k in ((1, 32), (2, 16)):
+            # Rows and columns: lighthouse's register tiles of 2x2 blocks, then a block.
+            for loop, tile in ((0, 32), (0, 16), (1, 32), (1, 16), (2, k)):
+                partial, whole = ht.match_partial_amx_tiles(
+                    funcs, pairs=pairs, loop=loop, tile=tile
+                )
+                structured.SplitOp(partial, dimension=loop, chunk_sizes=whole)
+            structured.PadOp(
+                ht.match_amx_rests(funcs, pairs=pairs),
+                padding_values=[bf16, bf16, f32],
+                padding_dimensions=[0, 1, 2],
+                pad_to_multiple_of=[16, 16, k],
+                copy_back_op="none",
+            )
+        lh_transform.cleanup(named_seq.bodyTarget)
+        transform.yield_()
+    return schedule
+
+
 def pin_amx_off_tile_sizes(strategy: str = "register_parallel") -> ir.Module:
     """Schedule: every function's contractions kept off AMX annotated with the
     ``strategy`` tile sizes of the host without AMX."""
@@ -423,6 +451,7 @@ def amx_move_offsets() -> ir.Module:
         transform.apply_cse(funcs)
         ht.fit_subviews_to_reads(funcs)
         ht.write_accumulator_results(funcs)
+        ht.write_chained_accumulators(funcs)
         transform.yield_()
     return schedule
 

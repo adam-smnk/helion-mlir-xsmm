@@ -64,6 +64,10 @@ Pipeline:
   - schedule: "helion_transforms.py[gen=pin_transposes]"
   - schedule: "helion_transforms.py[gen=isolate_operand_packs]"
 
+  ## Sizes that the AMX register tiles do not divide (e.g. a head dim of 40): the whole
+  ## blocks split off, the rests padded. Else every tile is masked and none goes to AMX.
+  - schedule: "helion_transforms.py[gen=split_amx_rests]"
+
   ## 2) CPU register-level tiling - ensure data fits in registers.
   ## Parallel register tiles: assign/propagate from contraction anchors and fuse.
   ## Contractions kept off AMX (normalize_amx_contractions) tiled as without AMX;

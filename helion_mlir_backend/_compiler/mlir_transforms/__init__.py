@@ -30,6 +30,8 @@ from .lower_bf16 import lower_bf16
 from .mark_operand_packs import OPERAND_PACK_ATTR_NAME
 from .mark_operand_packs import mark_operand_packs
 from .mark_partial_writes import mark_partial_writes
+from .match_partial_amx_tiles import match_amx_rests
+from .match_partial_amx_tiles import match_partial_amx_tiles
 from .match_scalar_contractions import match_scalar_contractions
 from .materialize_copies import materialize_copies
 from .materialize_operand_pads import materialize_operand_pads
@@ -60,6 +62,7 @@ from .version_padded_operands import version_padded_operands
 from .widen_misread_amx_operands import widen_misread_amx_operands
 from .widen_transposes import widen_transposes
 from .write_accumulator_results import write_accumulator_results
+from .write_chained_accumulators import write_chained_accumulators
 
 __all__ = [
     "AMX_OFF_ATTR_NAME",
@@ -89,6 +92,8 @@ __all__ = [
     "mark_operand_packs",
     "mark_overwritten_args",
     "mark_partial_writes",
+    "match_amx_rests",
+    "match_partial_amx_tiles",
     "match_scalar_contractions",
     "materialize_copies",
     "materialize_operand_pads",
@@ -118,4 +123,5 @@ __all__ = [
     "widen_misread_amx_operands",
     "widen_transposes",
     "write_accumulator_results",
+    "write_chained_accumulators",
 ]
