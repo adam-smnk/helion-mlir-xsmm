@@ -21,12 +21,6 @@ a NaN operand now gives NaN:
   ordered and unordered forms are swapped, so a NaN input is picked;
 - otherwise (two runtime values) a NaN of the other operand is selected
   after the pair: ``select(cmpf uno v, v, v, r)``.
-
-Minima and maxima with an index (:data:`INDEX_OPS`) keep the value with
-``arith.maximumf``, which propagates NaN, but take the index where
-``cmpf ogt x, best``, which is false for NaN: the index of the largest element
-before it. Torch returns the first NaN's. The index is now also taken where ``x``
-is NaN and ``best`` isn't (:func:`take_nan_index`).
 """
 
 from __future__ import annotations
@@ -53,14 +47,11 @@ NAN_PROPAGATING_OPS = frozenset(
 """ATen ops whose results are NaN-propagating minima/maxima of their operands
 (or of a value computed from them, e.g. ``hardsigmoid``'s ``x / 6 + 0.5``)."""
 
-INDEX_OPS = frozenset({_aten.argmax, _aten.argmin, _aten.max, _aten.min})
-"""ATen ops that return the position of an extremum (``max`` and ``min`` with a dim)."""
-
 # arith.cmpf predicates: the ordered forms ogt, oge, olt, ole are 2-5, their
 # unordered forms ugt, uge, ult, ule 9-12.
 _ORDERED = range(2, 6)
 _UNORDERED = range(9, 13)
-_OGT, _OLT, _ORD, _UNO = 2, 4, 7, 14
+_UNO = 14
 
 
 def _non_nan_constant(value: ir.Value) -> bool:
@@ -123,45 +114,3 @@ def propagate_nan(function: ir.Operation) -> None:
     function.walk(visit)
     for select in selects:
         _propagate(select)
-
-
-def take_nan_index(function: ir.Operation) -> None:
-    """Make the index reductions in ``function`` (a helper of one of
-    :data:`INDEX_OPS`) return the first NaN's position, as torch: in a
-    ``linalg.generic`` yielding a value and an index, the index's
-    ``select(cmpf ogt|olt x, best, i, best_i)`` gets the condition
-    ``... or (x is NaN and best isn't)``. Anything else is left alone."""
-    generics: list[ir.Operation] = []
-
-    def visit(op: ir.Operation) -> ir.WalkResult:
-        if op.name == "linalg.generic" and len(op.results) == 2:
-            generics.append(op)
-        return ir.WalkResult.ADVANCE
-
-    function.walk(visit)
-    for generic in generics:
-        _take_nan_index(generic)
-
-
-def _take_nan_index(generic: ir.Operation) -> None:
-    block = generic.regions[0].blocks[0]
-    best, best_index = list(block.arguments)[-2:]
-    _, index = list(block.operations)[-1].operands
-    if not isinstance(index, ir.OpResult) or index.owner.name != "arith.select":
-        return
-    select = index.owner
-    condition, _, kept = select.operands
-    if (
-        kept != best_index
-        or not isinstance(condition, ir.OpResult)
-        or condition.owner.name != "arith.cmpf"
-    ):
-        return
-    element, other = condition.owner.operands
-    predicate = ir.IntegerAttr(condition.owner.attributes["predicate"]).value
-    if other != best or predicate not in (_OGT, _OLT):
-        return
-    with ir.InsertionPoint(select), select.location:
-        is_nan = arith.CmpFOp(_UNO, element, element).result
-        first = arith.AndIOp(is_nan, arith.CmpFOp(_ORD, best, best)).result
-        select.operands[0] = arith.OrIOp(condition, first).result

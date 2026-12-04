@@ -19,7 +19,6 @@ from tests.inputs import boundary_tile
 
 from helion_mlir_backend import generate_mlir
 from helion_mlir_backend._compiler.mlir.aten_bridge.nan_minmax import propagate_nan
-from helion_mlir_backend._compiler.mlir.aten_bridge.nan_minmax import take_nan_index
 
 BF16 = torch.bfloat16
 TILE = helion.Config(block_sizes=[32, 256])
@@ -386,57 +385,3 @@ def test_integer_argmax_is_left_alone() -> None:
     x = torch.tensor([[3, 7, 7, 1], [2, 2, 2, 2]], dtype=torch.int32).repeat(2, 4)
     assert torch.equal(arg_row(x), x.argmax(-1))
     assert "arith.cmpf" not in str(generate_mlir(arg_row, [x]))
-
-
-def _index_generic(compare: str) -> str:
-    return f"""
-#id = affine_map<(d0) -> (d0)>
-#none = affine_map<(d0) -> ()>
-func.func @f(%x: tensor<8xf32>, %v: tensor<f32>, %i: tensor<i64>)
-    -> (tensor<f32>, tensor<i64>) {{
-  %r:2 = linalg.generic {{indexing_maps = [#id, #none, #none],
-      iterator_types = ["reduction"]}}
-      ins(%x : tensor<8xf32>) outs(%v, %i : tensor<f32>, tensor<i64>) {{
-    ^bb0(%in: f32, %best: f32, %at: i64):
-      %n = linalg.index 0 : index
-      %c = arith.index_cast %n : index to i64
-      %m = arith.maximumf %in, %best : f32
-      {compare}
-      linalg.yield %m, %s : f32, i64
-  }} -> (tensor<f32>, tensor<i64>)
-  return %r#0, %r#1 : tensor<f32>, tensor<i64>
-}}"""
-
-
-@pytest.mark.parametrize(
-    ("compare", "rewritten"),
-    [
-        (
-            "%p = arith.cmpf ogt, %in, %best : f32\n%s = arith.select %p, %c, %at : i64",
-            1,
-        ),
-        (
-            "%p = arith.cmpf olt, %in, %best : f32\n%s = arith.select %p, %c, %at : i64",
-            1,
-        ),
-        # The last of ties: already true for a NaN.
-        (
-            "%p = arith.cmpf uge, %in, %best : f32\n%s = arith.select %p, %c, %at : i64",
-            0,
-        ),
-        # Not against the running value.
-        ("%p = arith.cmpf ogt, %in, %m : f32\n%s = arith.select %p, %c, %at : i64", 0),
-        # The index isn't kept otherwise.
-        (
-            "%p = arith.cmpf ogt, %in, %best : f32\n%s = arith.select %p, %c, %c : i64",
-            0,
-        ),
-    ],
-    ids=["max", "min", "unordered", "other_value", "other_index"],
-)
-def test_index_reductions_rewritten(compare: str, rewritten: int) -> None:
-    with ir.Context(), ir.Location.unknown():
-        module = ir.Module.parse(_index_generic(compare))
-        take_nan_index(module.body.operations[0])
-        module.operation.verify()
-        assert str(module).count("arith.ori") == rewritten

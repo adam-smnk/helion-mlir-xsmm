@@ -21,10 +21,10 @@ import torch.fx
 from torch.fx.passes.shape_prop import TensorMetadata
 
 from ..support import UnsupportedOperationError
-from .nan_minmax import INDEX_OPS
+from .index_reductions import INDEX_OPS
+from .index_reductions import split_index_reductions
 from .nan_minmax import NAN_PROPAGATING_OPS
 from .nan_minmax import propagate_nan
-from .nan_minmax import take_nan_index
 from .narrow_floats import in_f32
 from .narrow_floats import rounds_steps
 from .narrow_floats import with_narrow_ends
@@ -136,7 +136,7 @@ class HelperCache:
             if request.target.overloadpacket in NAN_PROPAGATING_OPS:
                 propagate_nan(self._functions[request.name])
             if request.target.overloadpacket in INDEX_OPS:
-                take_nan_index(self._functions[request.name])
+                split_index_reductions(self._functions[request.name])
             # torch-mlir's compares with a number aren't in the tile's type: see there.
             if request.target in COMPARE_OPS:
                 compare_in_tile_type(

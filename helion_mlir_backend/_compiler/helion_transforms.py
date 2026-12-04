@@ -72,7 +72,7 @@ def vectorize_linalg() -> ir.Module:
     """Schedule: lighthouse's ``vectorization.py[gen=vectorize_linalg]``, also
     vectorizing ops of runtime shape, with masks. Runtime extents without an
     evident bound and ops of too large vectors are first tiled. Ops that cannot
-    be tiled or vectorized (e.g. argmax, gathers) are left to the loop lowering.
+    be tiled or vectorized (e.g. gathers) are left to the loop lowering.
     Dot products are generalized first: upstream vectorizes a named
     contraction into a rank-0 result to an invalid ``vector.contract``."""
     ht.HelionTransformDialect.load()
