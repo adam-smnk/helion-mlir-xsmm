@@ -101,7 +101,14 @@ class KernelGeometry:
                 continue
             # Helion makes a block size that comes from a dim of size 1 the constant 1.
             constant = _static_int_or_none(info.var)
-            configured = 1 if constant == 1 else info.from_config(config)
+            try:
+                configured = 1 if constant == 1 else info.from_config(config)
+            except IndexError:
+                raise UnsupportedOperationError(
+                    f"a config with {len(config.block_sizes)} block_sizes",
+                    reason=f"the kernel has {len(env.config_spec.block_sizes)} tiled dims",
+                    alternatives=["one block size per dim of each hl.tile"],
+                ) from None
             block_size = _static_int(
                 configured if configured is not None else info.size,
                 f"block size of block_id {info.block_id}",

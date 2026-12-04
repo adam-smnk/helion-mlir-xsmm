@@ -192,3 +192,18 @@ def test_while_with_invariant_input() -> None:
         reference,
         [torch.rand(24) + 0.1, torch.rand(24) + 0.5],
     )
+
+
+@_kernel(4)
+def two_loops(x: torch.Tensor) -> torch.Tensor:
+    out = torch.empty_like(x)
+    for r in hl.tile(x.size(0)):
+        for c in hl.tile(x.size(1)):
+            out[r, c] = x[r, c] + 1
+    return out
+
+
+def test_too_few_block_sizes() -> None:
+    with pytest.raises(UnsupportedOperationError, match="1 block_sizes") as error:
+        generate_mlir(two_loops, [torch.zeros(8, 8)])
+    assert "2 tiled dims" in str(error.value)
