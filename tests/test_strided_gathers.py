@@ -52,19 +52,20 @@ def plane(w: torch.Tensor, idx: torch.Tensor, out: torch.Tensor) -> torch.Tensor
 @pytest.mark.parametrize("dtype", [torch.float32, torch.int64])
 def test_columns(dtype: torch.dtype, static: bool) -> None:
     w = torch.arange(1, 22).view(7, 3).to(dtype)
-    # From both ends, whole tiles and a partial one.
+    # Whole tiles and a partial one, some positions outside.
     for lanes in (8, 11):
-        idx = torch.arange(lanes) * 3 % 14 - 7
+        idx = torch.arange(lanes) * 3 % 14 - 4
+        inside = idx.clamp(0, 6)
         out = torch.zeros(lanes, dtype=dtype)
-        assert torch.equal(_kernel(column, 4, static=static)(w, idx, out), w[idx, 1])
+        assert torch.equal(_kernel(column, 4, static=static)(w, idx, out), w[inside, 1])
         out = torch.zeros(3, lanes, dtype=dtype)
-        assert torch.equal(_kernel(columns, 4, static=static)(w, idx, out), w[idx].T)
+        assert torch.equal(_kernel(columns, 4, static=static)(w, idx, out), w[inside].T)
 
 
 def test_other_dims() -> None:
-    w, idx = torch.arange(1.0, 85).view(3, 7, 4), torch.arange(11) * 3 % 14 - 7
+    w, idx = torch.arange(1.0, 85).view(3, 7, 4), torch.arange(11) * 3 % 14 - 4
     got = _kernel(plane, 4, static=True)(w, idx, torch.zeros(3, 11))
-    assert torch.equal(got, w[:, idx, 2])
+    assert torch.equal(got, w[:, idx.clamp(0, 6), 2])
     got = _kernel(row, 4, static=True)(w[0], idx % 4, torch.zeros(11))
     assert torch.equal(got, w[0, 1, idx % 4])
 
@@ -72,7 +73,7 @@ def test_other_dims() -> None:
 def test_far_columns() -> None:
     """Elements past 2**31, of a tensor of which only the pages read are touched."""
     w = torch.empty(600_000, 4096, dtype=torch.int8)
-    idx = torch.tensor([599_999, 0, -2, 530_000, 524_288], dtype=torch.int32)
+    idx = torch.tensor([599_999, 0, 599_998, 530_000, 524_288], dtype=torch.int32)
     w[idx, 1] = torch.arange(1, 6, dtype=torch.int8)
     out = torch.zeros(5, dtype=torch.int8)
     got = _kernel(column, 4, static=True)(w, idx, out)

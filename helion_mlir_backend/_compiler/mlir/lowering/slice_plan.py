@@ -32,7 +32,7 @@ if TYPE_CHECKING:
 class DimSlice:
     """Descriptor of a single source/destination dimension slice."""
 
-    kind: Literal["scalar", "tile", "full", "gather"]
+    kind: Literal["scalar", "tile", "full", "lanes"]
     offset: ir.Value
     size: emit.Size
     """Elements taken from the tensor; fewer than ``tile`` at a boundary."""
@@ -42,7 +42,14 @@ class DimSlice:
     block_id: int | None = None
     reduces: bool = False
     index: ir.Value | None = None
-    """For ``gather``: the index tensor (the slice spans the whole dimension)."""
+    """For ``lanes``, the index tensor. A load picks from the slice, which spans the
+    whole dimension. A stored value has ``tile`` lanes, the first ``size`` of them real,
+    and each lane has its own offset."""
+    extent: emit.Size | None = None
+    """The dimension's, for a position or ``lanes`` read from a tensor."""
+    inside: ir.Value | None = None
+    """For a store or a masked load at a position read from a tensor: whether it's in
+    the dimension."""
 
 
 @dataclass(frozen=True)
@@ -91,11 +98,13 @@ class SlicePlan:
         """Dimension indices that are scalar-indexed and dropped from the result."""
         return [i for i, dim in enumerate(self.dims) if dim.reduces]
 
-    def gathers(self) -> list[tuple[int, ir.Value]]:
-        """``(dimension, index tensor)`` of each tensor-indexed dimension."""
-        return [
-            (i, dim.index) for i, dim in enumerate(self.dims) if dim.kind == "gather"
-        ]
+    def lanes(self) -> list[int]:
+        """The dimensions indexed by an index tensor."""
+        return [i for i, dim in enumerate(self.dims) if dim.kind == "lanes"]
+
+    def insides(self) -> list[ir.Value]:
+        """Whether the positions read from a tensor are in their dimensions."""
+        return [dim.inside for dim in self.dims if dim.inside is not None]
 
 
 def plan_slice(
@@ -116,9 +125,13 @@ def plan_slice(
     - Tile index (block_id) → tile: block_id from symbol, tile-extent wide.
     - Literal int → scalar constant offset, size 1, reduces.
     - Scalar computed at run time (``n - 1``) → scalar at that offset, reduces.
-    - Index tensor → gather: the whole dimension, gathered after slicing; of a
-      ``load``, one without dims → scalar, clamped to the dimension as in Helion's
-      reference mode.
+    - Position read from a tensor, i.e. an index tensor without dims → scalar.
+    - Index tensor → lanes, one position each.
+
+    What a position read from a tensor does outside of the dimension
+    (:mod:`.tensor_positions`) is the same for both, and for a position of a loop whose
+    range comes from a tensor: a ``load`` takes the nearest one inside, or gives 0 if it's
+    ``masked``, and a store is skipped.
 
     ``owned`` marks dims where ``base`` is only the current iteration's region
     of a larger tensor (see ``tensor_state``); those are indexed from its origin.
@@ -130,10 +143,12 @@ def plan_slice(
     Raises NodeLoweringError if a tile index cannot be resolved to a block id.
     """
     from ..analysis.signature import runtime_index_expr
+    from ..analysis.tensor_positions import position_blocks
     from ..support.errors import NodeLoweringError
+    from ..support.errors import UnsupportedOperationError
     from ..support.index_meta import resolve_index_descriptor
     from ..support.index_meta import specialized_blocks
-    from .load_slice_ops import require_integer_index
+    from . import tensor_positions
 
     owned = owned or {}
     base_shape = ir.RankedTensorType(base.type).shape
@@ -149,9 +164,11 @@ def plan_slice(
         start, stop = _static_slice_bounds(index, extent)
         return DimSlice("full", ctx.index_const(start), stop - start, stop - start)
 
+    if len(index_nodes) > base_rank:
+        raise UnsupportedOperationError(
+            f"{len(index_nodes)} indices", reason=f"the tensor has {base_rank} dims"
+        )
     for dimension, index_node in enumerate(index_nodes):
-        if dimension >= base_rank:
-            break
         extent = base_shape[dimension]
 
         if isinstance(index_node, slice):
@@ -206,6 +223,9 @@ def plan_slice(
                 )
             )
             continue
+        on_tensor_bounds = (
+            position_blocks(ctx.host_function, index_node) & ctx.tensor_bounds
+        )
         if not masked and not ctx.guard_depth:
             _reject_negative(ctx, index_node, dimension, base_shape[dimension])
 
@@ -220,25 +240,42 @@ def plan_slice(
                 if scalar_value is not None
                 else ctx.index_const(descriptor.bias)
             )
+            if on_tensor_bounds:
+                size = ctx.sizes.extent(base, dimension, name)
+                dims.append(_read_scalar(ctx, offset, size, load=load, masked=masked))
+                continue
             dims.append(DimSlice("scalar", offset, 1, 1, block_id, reduces=True))
             continue
 
         block_id, bias = descriptor.block_id, descriptor.bias
         index = ctx.get_value(index_node) if block_id is None else None
         if index is not None and isinstance(index.type, ir.RankedTensorType):
+            tensor_positions.require_integers(index_node)
             size = ctx.sizes.extent(base, dimension, name)
-            if load and index_node.meta["val"].dim() == 0 and size != 0:
-                require_integer_index(index_node)
-                offset = _clamped(ctx, index, size)
-                dims.append(DimSlice("scalar", offset, 1, 1, reduces=True))
-                continue
-            dims.append(
-                DimSlice("gather", ctx.index_const(0), size, extent, index=index)
-            )
+            if index_node.meta["val"].dim() == 0:
+                position = tensor_positions.scalar_of(ctx, index)
+                dims.append(_read_scalar(ctx, position, size, load=load, masked=masked))
+            elif load:
+                dims.append(
+                    DimSlice(
+                        "lanes",
+                        ctx.index_const(0),
+                        size,
+                        extent,
+                        index=index,
+                        extent=size,
+                    )
+                )
+            else:
+                dims.append(_stored_lanes(ctx, index_node, index, size))
             continue
         if index is not None:
             # A position computed from runtime sizes, e.g. ``n - 1``.
             offset = ctx.cast_to_index(index)
+            if on_tensor_bounds:
+                size = ctx.sizes.extent(base, dimension, name)
+                dims.append(_read_scalar(ctx, offset, size, load=load, masked=masked))
+                continue
             if (
                 ctx.signature is not None
                 and runtime_index_expr(ctx.signature, index_node) is not None
@@ -258,9 +295,11 @@ def plan_slice(
                 index_node,
                 reason=f"Tile index at dimension {dimension} names unknown block_id {block_id}",
             )
-        offset, size, tile = tile_window(
-            ctx, block_id, bias, ctx.sizes.extent(base, dimension, name)
-        )
+        extent_size = ctx.sizes.extent(base, dimension, name)
+        if on_tensor_bounds:
+            dims.append(_loop_tile(ctx, block_id, bias, extent_size))
+            continue
+        offset, size, tile = tile_window(ctx, block_id, bias, extent_size)
         dims.append(DimSlice("tile", offset, size, tile, block_id))
 
     while len(dims) < base_rank:
@@ -269,14 +308,106 @@ def plan_slice(
     return SlicePlan(dims)
 
 
-def _clamped(ctx: BuildContext, index: ir.Value, extent: emit.Size) -> ir.Value:
-    """The element of the one-element tile ``index`` as a position inside ``extent``."""
-    zero = ctx.index_const(0)
-    zeros = [zero] * ir.RankedTensorType(index.type).rank
-    element = tensor_d.ExtractOp(index, zeros).result
-    position = emit.cast_scalar(element, ir.IndexType.get())
-    last = arith_d.subi(ctx.as_index(extent), ctx.index_const(1))
-    return arith_d.maxsi(arith_d.minsi(position, last), zero)
+def _read_scalar(
+    ctx: BuildContext,
+    position: ir.Value,
+    extent: emit.Size,
+    *,
+    load: bool,
+    masked: bool,
+) -> DimSlice:
+    """A position read from a tensor, or of a loop whose range comes from one."""
+    from . import tensor_positions
+
+    offset = emit.cast_scalar(position, ir.IndexType.get())
+    limit = ctx.as_index(extent)
+    inside = None
+    if masked or not load:
+        inside = tensor_positions.is_inside(offset, limit)
+    if load:
+        offset = tensor_positions.nearest_inside(offset, limit)
+    return DimSlice("scalar", offset, 1, 1, reduces=True, extent=extent, inside=inside)
+
+
+def _loop_tile(
+    ctx: BuildContext, block_id: int, bias: int, extent: emit.Size
+) -> DimSlice:
+    """The current tile of a loop whose range comes from a tensor, shifted by ``bias``:
+    its elements in the dimension, none if it begins before it."""
+    from ..support.errors import UnsupportedOperationError
+    from . import tensor_positions
+
+    begin = ctx.block_id_to_iv.get(block_id)
+    if begin is None:
+        raise UnsupportedOperationError(
+            "tile index", reason=f"block_id {block_id} is used outside its loop"
+        )
+    if bias:
+        begin = arith_d.addi(begin, ctx.index_const(bias))
+    tile = ctx.geometry.tile_extent(block_id)
+    count = ctx.as_index(ctx.block_id_to_valid.get(block_id, tile))
+    offset, size = tensor_positions.window(begin, count, ctx.as_index(extent), tile)
+    return DimSlice("tile", offset, size, tile, block_id)
+
+
+def _stored_lanes(
+    ctx: BuildContext, index_node: torch.fx.Node, index: ir.Value, extent: emit.Size
+) -> DimSlice:
+    from ..support.errors import UnsupportedOperationError
+
+    if not ctx.loops_over_lanes:
+        raise UnsupportedOperationError(
+            "store",
+            reason="stores indexed by a tensor (scatter) are not supported on this target",
+        )
+    rank = index_node.meta["val"].dim()
+    if rank > 1:
+        raise UnsupportedOperationError(
+            "a tensor index", reason=f"it has {rank} dims; only 0 or 1 is supported"
+        )
+    (lanes,) = ir.RankedTensorType(index.type).shape
+    real = _real_lanes(ctx, index_node, index)
+    return DimSlice(
+        "lanes", ctx.index_const(0), real, lanes, index=index, extent=extent
+    )
+
+
+def _real_lanes(
+    ctx: BuildContext, index_node: torch.fx.Node, index: ir.Value
+) -> emit.Size:
+    """The lanes of ``index`` inside their loop: a partial tile's others hold
+    padding, or what was computed from it, and must not access anything."""
+    from ..support.errors import UnsupportedOperationError
+    from .padding import is_partial
+
+    (lanes,) = ir.RankedTensorType(index.type).shape
+    block_id = ctx.env.resolve_block_id(index_node.meta["val"].shape[0])
+    if block_id is not None and block_id in ctx.block_id_to_valid:
+        return ctx.block_id_to_valid[block_id]
+    if block_id is None and any(
+        ctx.geometry.tile_extent(partial) == lanes for partial in ctx.block_id_to_valid
+    ):
+        raise UnsupportedOperationError(
+            "a tensor index sized by a number over a partial tile",
+            reason=(
+                f"its {lanes} lanes aren't tied to the loop's tile, so the tile's "
+                "padding can't be kept from accessing the tensor"
+            ),
+            alternatives=[
+                "the size from hl.register_block_size",
+                "block sizes that divide the sizes they tile, with static_shapes=True",
+            ],
+        )
+    if is_partial(ctx, index_node, 0):
+        raise UnsupportedOperationError(
+            "a tensor index reshaped from a partial tile",
+            reason="its padding is among the positions, not behind them",
+            alternatives=[
+                "an index tensor that is one dim's tile",
+                "block sizes that divide the sizes they tile, with static_shapes=True",
+            ],
+        )
+    return emit.sizes(index)[0]
 
 
 def _block_over(

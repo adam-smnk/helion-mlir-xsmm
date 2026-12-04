@@ -181,6 +181,8 @@ def scalar_tile_value(ctx: BuildContext, block_id: int, kind: str) -> ir.Value |
         if bounds is None:
             return None
         extent = arith_d.SubIOp(ctx.as_index(bounds[1]), ctx.as_index(bounds[0])).result
+        if block_id in ctx.tensor_bounds:  # It may end before it begins.
+            extent = arith_d.maxsi(extent, ctx.index_const(0))
         return arith_d.CeilDivUIOp(extent, ctx.index_const(block_size)).result
 
     offset = ctx.block_id_to_iv.get(block_id)

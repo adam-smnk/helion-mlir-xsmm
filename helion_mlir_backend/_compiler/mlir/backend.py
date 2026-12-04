@@ -38,6 +38,8 @@ if TYPE_CHECKING:
     from helion.runtime.config import Config
     from helion.runtime.kernel import BoundKernel
 
+    from ..targets import MLIRTarget
+
 _CONFIG_KEYS = frozenset({"block_sizes", PIPELINE_CONFIG_KEY})
 
 
@@ -186,6 +188,7 @@ class MLIRBackend(Backend):
         host_function: HostFunction,
         config: object,
         env: CompileEnvironment,
+        target: MLIRTarget | None = None,
     ) -> object:
         """Build and return an ``mlir.ir.Module`` for the compiled kernel.
 
@@ -200,6 +203,8 @@ class MLIRBackend(Backend):
         env:
             The :class:`~helion._compiler.compile_environment.CompileEnvironment`
             that was active during compilation.
+        target:
+            The device target (default: the one for ``env.device``).
 
         Returns
         -------
@@ -209,7 +214,7 @@ class MLIRBackend(Backend):
         """
         from .codegen import MLIRModuleBuilder
 
-        builder = MLIRModuleBuilder(host_function, config, env)
+        builder = MLIRModuleBuilder(host_function, config, env, target)
         return builder.build()
 
     # ------------------------------------------------------------------

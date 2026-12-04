@@ -113,7 +113,7 @@ def compile_kernel(
     if pipeline is None:
         pipeline = config.get(PIPELINE_CONFIG_KEY)
     with compile_lock(), env:
-        builder = MLIRModuleBuilder(hf, config, env)
+        builder = MLIRModuleBuilder(hf, config, env, mlir_target)
         module = builder.build()
         host_function = build_host_function(
             hf, builder.context.geometry.block_size, config

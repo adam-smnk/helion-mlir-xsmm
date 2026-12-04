@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING
 import helion.language._tracing_ops as tracing_ops
 import helion.language.memory_ops as memory_ops
 from mlir.dialects import linalg as linalg_d
+from mlir.dialects import tensor as tensor_d
 import mlir.ir as ir
 import torch
 
@@ -17,11 +18,15 @@ from ..support import NodeLoweringError
 from ..support import UnsupportedOperationError
 from ..support import ValueNotFoundError
 from . import emit
+from . import indexed_access
+from .broadcast import broadcast
+from .broadcast import mask_tile
 from .load_slice_ops import load_tile
 from .padding import refuse_masked_running
 from .registry import lowers
 from .slice_plan import SlicePlan
 from .slice_plan import plan_slice
+from .tensor_positions import scalar_of
 from .view_ops import reshape
 
 if TYPE_CHECKING:
@@ -87,19 +92,38 @@ def lower_store(ctx: BuildContext, node: torch.fx.Node) -> None:
         name,
         masked=extra_mask is not None,
     )
-    if plan.gathers():
-        raise UnsupportedOperationError(
-            "store", reason="stores indexed by a tensor (scatter) are not supported"
-        )
     element_type = ir.RankedTensorType(state.type).element_type
-    value = ctx.get_value(value_node)
+    if isinstance(value_node, (int, float)):
+        number = bool(value_node) if emit.is_bool(element_type) else value_node
+        value = emit.constant(element_type, number)
+    else:
+        value = ctx.get_value(value_node)
     if value is None:
         raise ValueNotFoundError(value_node, context="stored value")
+    if plan.lanes() or plan.insides():
+        if (
+            isinstance(value_node, torch.fx.Node)
+            and isinstance(value_node.meta.get("val"), torch.Tensor)
+            and value_node.meta["val"].dim() == 0
+        ):
+            value = scalar_of(ctx, value)
+        value = (
+            _store_value(value, element_type, plan)
+            if plan.value_shape()
+            else emit.cast_scalar(scalar_of(ctx, value), element_type)
+        )
+        if plan.value_shape():
+            value = reshape(value, plan.value_shape())
+        mask = (
+            None if extra_mask is None else mask_tile(ctx.get_value(extra_mask), plan)
+        )
+        ctx.tensors.rebind(name, indexed_access.store(ctx, state, plan, value, mask))
+        return
     if extra_mask is None and _broadcasts(value, plan):
         # Broadcast straight into the destination slice, never as its own tile.
         kept = [i for i, dim in enumerate(plan.dims) if not dim.reduces]
         dest = emit.extract_slice(state, plan.offsets(), plan.sizes())
-        stored = _broadcast(_real_part(value, plan), dest, kept)
+        stored = broadcast(_real_part(value, plan), dest, kept)
         ctx.tensors.rebind(
             name, emit.insert_slice(stored, state, plan.offsets(), plan.sizes())
         )
@@ -139,13 +163,15 @@ def _store_value(value: ir.Value, element_type: ir.Type, plan: SlicePlan) -> ir.
     """The stored value as a tile of the plan's shape (with or without the reduced
     dims) and the destination dtype."""
     shape = plan.value_shape()
+    if shape and isinstance(value.type, ir.RankedTensorType) and not value.type.rank:
+        value = tensor_d.ExtractOp(value, []).result
     if not isinstance(value.type, ir.RankedTensorType):
         scalar = emit.cast_scalar(value, element_type)
         return linalg_d.fill(
             scalar, outs=[emit.empty(plan.value_tile_sizes(), element_type)]
         )
     if _broadcasts(value, plan):
-        return _broadcast(
+        return broadcast(
             value,
             emit.empty(plan.value_tile_sizes(), element_type),
             list(range(len(shape))),
@@ -178,40 +204,3 @@ def _broadcasts(value: ir.Value, plan: SlicePlan) -> bool:
         and shape != target
         and all(size in (1, extent) for size, extent in zip(shape, target, strict=True))
     )
-
-
-def _broadcast(value: ir.Value, dest: ir.Value, dest_dims: list[int]) -> ir.Value:
-    """``dest`` overwritten by ``value`` broadcast along its size-1 dims and cast to
-    ``dest``'s dtype; value dim ``j`` is ``dest`` dim ``dest_dims[j]``."""
-    dest_type = ir.RankedTensorType(dest.type)
-    rank = dest_type.rank
-    value_map = ir.AffineMap.get(
-        rank,
-        0,
-        [
-            ir.AffineConstantExpr.get(0) if size == 1 else ir.AffineDimExpr.get(dim)
-            for size, dim in zip(
-                ir.RankedTensorType(value.type).shape, dest_dims, strict=True
-            )
-        ],
-    )
-    parallel = ir.Attribute.parse("#linalg.iterator_type<parallel>")
-    generic = linalg_d.GenericOp(
-        [dest_type],
-        [value],
-        [dest],
-        ir.ArrayAttr.get(
-            [
-                ir.AffineMapAttr.get(value_map),
-                ir.AffineMapAttr.get(ir.AffineMap.get_identity(rank)),
-            ]
-        ),
-        ir.ArrayAttr.get([parallel] * rank),
-    )
-    element_type = dest_type.element_type
-    body = generic.regions[0].blocks.append(
-        ir.RankedTensorType(value.type).element_type, element_type
-    )
-    with ir.InsertionPoint(body):
-        linalg_d.YieldOp([emit.cast_scalar(body.arguments[0], element_type)])
-    return generic.result

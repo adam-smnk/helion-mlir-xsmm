@@ -148,6 +148,126 @@ def test_if_carried_through_loop() -> None:
     )
 
 
+@_kernel()
+def element_if_kernel(x: torch.Tensor, n: torch.Tensor) -> torch.Tensor:
+    """The condition on the grid index."""
+    out = torch.zeros_like(x)
+    for r in hl.grid(x.size(0)):
+        first = hl.zeros([], dtype=x.dtype)
+        if r > 0:
+            first = x[r - 1]
+        out[r] = first
+    return out
+
+
+@_kernel()
+def element_if_else_kernel(x: torch.Tensor, n: torch.Tensor) -> torch.Tensor:
+    """The condition on a loaded value, an element from each branch."""
+    out = torch.zeros_like(x)
+    for r in hl.grid(x.size(0)):
+        if n[r] > 4:
+            v = x[r]
+        else:
+            v = x[n[r]]
+        out[r] = v
+    return out
+
+
+@_kernel()
+def ignored_label_kernel(x: torch.Tensor, n: torch.Tensor) -> torch.Tensor:
+    """The position is only valid where the condition holds."""
+    out = torch.empty(x.size(0), dtype=x.dtype)
+    for r in hl.grid(x.size(0)):
+        at = n[r]
+        v = hl.zeros([], dtype=x.dtype)
+        if at != 7:
+            v = x[at]
+        out[r] = v
+    return out
+
+
+@_kernel()
+def last_element_kernel(x: torch.Tensor, n: torch.Tensor) -> torch.Tensor:
+    """A loop carries the loaded element."""
+    out = torch.empty(n.size(0), dtype=x.dtype)
+    for r in hl.grid(n.size(0)):
+        v = hl.zeros([], dtype=x.dtype)
+        for i in hl.grid(x.size(0)):
+            v = x[i]
+        out[r] = v
+    return out
+
+
+@pytest.mark.parametrize("static", [True, False])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.int32, torch.bfloat16])
+def test_a_loaded_element_as_a_variable(dtype: torch.dtype, static: bool) -> None:
+    """Regression: the branches of the ``if`` disagreed on its shape."""
+    x = torch.arange(1, 6).to(dtype)
+    n = torch.tensor([3, 7, 0, 5, 4])
+    expected = {
+        element_if_kernel: [0, 1, 2, 3, 4],
+        element_if_else_kernel: [4, 2, 1, 4, 5],
+        ignored_label_kernel: [4, 0, 1, 5, 5],
+        last_element_kernel: [5] * 5,
+    }
+    for fn, values in expected.items():
+        kernel = helion.kernel(
+            fn.fn, backend="mlir", static_shapes=static, config=helion.Config()
+        )
+        assert kernel(x, n).tolist() == values, fn.name
+
+
+@_kernel(8)
+def fill_tiles_kernel(x: torch.Tensor, n: torch.Tensor) -> torch.Tensor:
+    """One value for every element of a tile: loaded, or computed."""
+    out = torch.empty([3, *x.shape], dtype=x.dtype)
+    for r in hl.grid(x.size(0)):
+        first = x[r, 0]
+        total = hl.zeros([], dtype=x.dtype)
+        for i in hl.grid(x.size(1)):
+            total = total + x[r, i]
+        mean = x[r, :].mean()
+        for t in hl.tile(x.size(1)):
+            out[0, r, t] = first
+            out[1, r, t] = total
+            out[2, r, t] = mean
+    return out
+
+
+@_kernel()
+def fill_rows_kernel(x: torch.Tensor, n: torch.Tensor) -> torch.Tensor:
+    out = torch.empty([3, *x.shape], dtype=x.dtype)
+    for r in hl.grid(x.size(0)):
+        total = hl.zeros([], dtype=x.dtype)
+        for i in hl.grid(x.size(1)):
+            total = total + x[r, i]
+        out[0, r, :] = x[r, 0]
+        out[1, r, :] = total
+        out[2, r, :] = x[r, :].mean()
+    return out
+
+
+@pytest.mark.parametrize("static", [True, False])
+@pytest.mark.parametrize("columns", [16, 12])
+@pytest.mark.parametrize(
+    ("fn", "blocks"), [(fill_tiles_kernel, [8]), (fill_rows_kernel, [])]
+)
+def test_one_value_fills_a_tile(
+    fn: helion.Kernel, blocks: list[int], columns: int, static: bool
+) -> None:
+    x = torch.arange(4.0 * columns).view(4, columns)
+    values = torch.stack([x[:, 0], x.sum(1), x.mean(1)])
+    kernel = helion.kernel(
+        fn.fn,
+        backend="mlir",
+        static_shapes=static,
+        config=helion.Config(block_sizes=blocks),
+    )
+    assert torch.equal(
+        kernel(x, torch.empty(0)), values[:, :, None].expand(3, 4, columns)
+    )
+
+
 def test_one_element_tensor_condition() -> None:
     torch.manual_seed(0)
 

@@ -25,6 +25,7 @@ from ..analysis.geometry import LOOP_TARGETS
 from ..analysis.geometry import LoopBounds
 from ..analysis.geometry import loop_block_ids
 from ..analysis.tensor_effects import accessed_tensor
+from ..analysis.tensor_positions import is_tensor_position
 from ..support import NodeLoweringError
 from ..support import UnsupportedOperationError
 from . import emit
@@ -38,6 +39,8 @@ from .padding import zero_in_padding
 from .registry import COUNTING_REDUCTIONS
 from .registry import lowers
 from .slice_plan import tile_window
+from .tensor_positions import require_integers
+from .tensor_positions import scalar_of
 from .tensor_state import OwnedDim
 from .tensor_state import owned_dims
 from .tile_index_ops import scalar_tile_value
@@ -775,6 +778,8 @@ def _resolve_loop_bound(
         ):
             return ctx.sizes.value(meta_val)
         value = ctx.get_value(source)
+        if is_tensor_position(source) and value is not None:
+            return _tensor_bound(ctx, source, value)
     if value is None:
         raise NodeLoweringError(
             node,
@@ -782,3 +787,22 @@ def _resolve_loop_bound(
             recovery_hint="Ensure loop bounds are integer constants or scalar tensor values",
         )
     return ctx.cast_to_index(value)
+
+
+def _tensor_bound(
+    ctx: BuildContext, source: torch.fx.Node, value: ir.Value
+) -> ir.Value:
+    """A bound read from a tensor, or computed from one. Accesses in the loop stay
+    inside of their tensors (:mod:`.tensor_positions`); a range that ends before it
+    begins has no iteration."""
+    if not ctx.loops_over_lanes:
+        raise UnsupportedOperationError(
+            "a loop bound read from a tensor",
+            reason="this target has no loops over single lanes",
+        )
+    if source.meta["val"].numel() != 1:
+        raise UnsupportedOperationError(
+            "a loop bound read from a tensor", reason="it has more than one element"
+        )
+    require_integers(source)
+    return emit.cast_scalar(scalar_of(ctx, value), ir.IndexType.get())

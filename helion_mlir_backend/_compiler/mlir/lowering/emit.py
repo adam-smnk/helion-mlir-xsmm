@@ -66,7 +66,7 @@ def cast_scalar(value: ir.Value, target: ir.Type) -> ir.Value | None:
     source = value.type
     if source == target:
         return value
-    if _is_bool(target) and isinstance(source, (ir.IntegerType, ir.FloatType)):
+    if is_bool(target) and isinstance(source, (ir.IntegerType, ir.FloatType)):
         zero = constant(source, 0)
         if isinstance(source, ir.FloatType):
             return arith_d.CmpFOp(arith_d.CmpFPredicate.UNE, value, zero).result
@@ -79,7 +79,7 @@ def cast_scalar(value: ir.Value, target: ir.Type) -> ir.Value | None:
             return arith_d.SIToFPOp(target, integer.result).result
         return None
     if isinstance(source, ir.IntegerType):
-        unsigned = _is_bool(source)
+        unsigned = is_bool(source)
         if isinstance(target, ir.IndexType):
             return arith_d.IndexCastOp(target, value).result
         if isinstance(target, ir.IntegerType):
@@ -105,7 +105,7 @@ def cast_scalar(value: ir.Value, target: ir.Type) -> ir.Value | None:
     return None
 
 
-def _is_bool(element_type: ir.Type) -> bool:
+def is_bool(element_type: ir.Type) -> bool:
     return isinstance(element_type, ir.IntegerType) and element_type.width == 1
 
 

@@ -72,6 +72,11 @@ class BuildContext:
     # accesses there run only where their condition holds.
     guard_depth: int = 0
 
+    loops_over_lanes: bool = True
+    """``MLIRTarget.loops_over_lanes``."""
+    tensor_bounds: frozenset[int] = frozenset()
+    """Block ids of the loops with a bound read from a tensor."""
+
     mlir_module: ir.Module | None = None
     mlir_context: ir.Context | None = None
     aten_helpers: AtenHelperTable | None = None

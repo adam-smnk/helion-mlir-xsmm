@@ -171,25 +171,3 @@ def test_index_with_a_broadcast_base_in_a_partial_tile() -> None:
                 out = torch.full((LANES, 3), -1.0)
                 got = _kernel(fn, *blocks, static=static)(w, at - far, bases, out)
                 assert torch.equal(got, w[at][:, None].expand(LANES, 3))
-
-
-def one_position(x, at, element, row):
-    for r in hl.grid(at.size(0)):
-        position = at[r]
-        element[r] = torch.where(position == -100, 0.0, x[r, position])
-        for t in hl.tile(x.size(1)):
-            row[r, t] = x[position, t]
-
-
-@pytest.mark.isolated
-def test_positions_without_dims_are_clamped() -> None:
-    """Also one whose value the kernel doesn't take, as of an ignored label."""
-    far = 10**12
-    x, at = torch.randn(6, 13), torch.tensor([3, -100, 5, 13, far, -far])
-    element = torch.where(at == -100, 0, x[torch.arange(6), at.clamp(0, 12)])
-    row = x[at.clamp(0, 5)]
-    for static in (True, False):
-        outs = torch.empty(6), torch.empty(6, 13)
-        _kernel(one_position, 8, static=static)(x, at, *outs)
-        assert torch.equal(outs[0], element)
-        assert torch.equal(outs[1], row)

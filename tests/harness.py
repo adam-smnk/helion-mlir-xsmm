@@ -156,6 +156,41 @@ def check_kernel(
             torch.testing.assert_close(actual, expected, atol=atol, rtol=rtol, msg=path)
 
 
+_GUARD = 64
+
+
+def guarded(tensor: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """A copy of ``tensor`` between two zones of a value that no test uses, and the
+    allocation."""
+    base = torch.full((tensor.numel() + 2 * _GUARD,), 111, dtype=tensor.dtype)
+    return base[_GUARD:-_GUARD].view(tensor.shape).copy_(tensor), base
+
+
+def assert_untouched(base: torch.Tensor) -> None:
+    """The zones of :func:`guarded`."""
+    zones = torch.cat([base[:_GUARD], base[-_GUARD:]])
+    assert torch.equal(zones, torch.full_like(zones, 111))
+
+
+def assert_as_reference(kernel: helion.Kernel, *args: object) -> None:
+    """``kernel`` gives what Helion's reference mode does, for its result and every
+    argument, and touches nothing around its arguments: an element read from there would
+    be in the result."""
+    (config,) = kernel.configs
+    reference = helion.kernel(kernel.fn, config=config, ref_mode=helion.RefMode.EAGER)
+    wanted = _clone_args(list(args))
+    expected = reference(*wanted)
+    tensors = {
+        i: guarded(arg) for i, arg in enumerate(args) if isinstance(arg, torch.Tensor)
+    }
+    got = kernel(*(tensors[i][0] if i in tensors else a for i, a in enumerate(args)))
+    if isinstance(expected, torch.Tensor):
+        assert torch.equal(got, expected)
+    for i, (arg, base) in tensors.items():
+        assert torch.equal(arg, wanted[i]), f"argument {i}"
+        assert_untouched(base)
+
+
 def _clone_args(args: list[object]) -> list[object]:
     return [arg.clone() if isinstance(arg, torch.Tensor) else arg for arg in args]
 

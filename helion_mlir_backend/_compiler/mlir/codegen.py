@@ -50,6 +50,7 @@ from mlir.dialects import bufferization as bufferization_d
 from mlir.dialects import func as func_d
 import mlir.ir as ir
 
+from ..targets import resolve_target
 from .analysis.signature import KernelSignature
 from .aten_bridge import AtenHelperTable
 from .build_context import BuildContext
@@ -65,6 +66,7 @@ if TYPE_CHECKING:
     from helion._compiler.host_function import HostFunction
     import torch
 
+    from ..targets import MLIRTarget
     from .analysis.signature import PhaseSignature
     from .analysis.signature import ScalarArg
     from .analysis.signature import TensorRef
@@ -106,6 +108,9 @@ class MLIRModuleBuilder:
         Helion Config with concrete block sizes.
     env:
         Active CompileEnvironment.
+    target:
+        The device target, which decides whether tiles may be loaded and stored lane by
+        lane (default: the one for ``env.device``). Nothing else depends on it.
     """
 
     def __init__(
@@ -113,11 +118,14 @@ class MLIRModuleBuilder:
         host_function: HostFunction,
         config: object,
         env: CompileEnvironment,
+        target: MLIRTarget | None = None,
     ) -> None:
         self.hf = host_function
         self.config = config
         self.env = env
         self.context = BuildContext(host_function, config, env)
+        target = target if target is not None else resolve_target(env.device)
+        self.context.loops_over_lanes = target.loops_over_lanes
         self.context.lower_node_callback = functools.partial(lower_node, self.context)
 
     def build(self) -> ir.Module:
@@ -247,7 +255,9 @@ class MLIRModuleBuilder:
         from .analysis.contractions import ContractionPlan
         from .analysis.geometry import KernelGeometry
         from .analysis.tensor_effects import TensorEffects
+        from .analysis.tensor_positions import tensor_bound_blocks
 
+        self.context.tensor_bounds = tensor_bound_blocks(self.hf)
         self.context.effects = TensorEffects.from_host_function(self.hf)
         self.context.signature = KernelSignature.from_host_function(
             self.hf, self.context.effects

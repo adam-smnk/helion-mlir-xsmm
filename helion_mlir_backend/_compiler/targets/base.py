@@ -189,6 +189,10 @@ class MLIRTarget(abc.ABC):
     :meth:`passes_in_place`; any other tensor takes the Python paths
     (default: no native paths)."""
 
+    loops_over_lanes: bool = False
+    """Whether a tile may be loaded or stored one lane after the other, at positions
+    read from a tensor, and loops may take their bounds from one. Other targets refuse
+    such stores and loops, and gather all elements at once."""
     phases_see_aliases: bool = False
     """Whether a kernel's loops read what earlier loops stored through an input
     sharing their elements, passed as it is: each launch takes device pointers. Other

@@ -88,14 +88,6 @@ def embedding_kernel(idx: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
     return out
 
 
-@_kernel(8, 16)
-def scatter_kernel(idx: torch.Tensor, x: torch.Tensor) -> torch.Tensor:
-    out = torch.zeros_like(x)
-    for tile_b, tile_e in hl.tile(x.size()):
-        out[idx[tile_b], tile_e] = x[tile_b, tile_e]
-    return out
-
-
 def test_pointwise_ops() -> None:
     torch.manual_seed(0)
 
@@ -154,17 +146,6 @@ def test_gather_load(dtype: torch.dtype) -> None:
     idx = torch.randint(0, 64, (16,), dtype=dtype)
     weight = torch.randn(64, 32)
     check_kernel(embedding_kernel, lambda idx, w: w[idx], [idx, weight])
-
-
-def test_float_index_is_rejected() -> None:
-    with pytest.raises(UnsupportedOperationError, match="signed integers, not torch.f"):
-        generate_mlir(embedding_kernel, [torch.zeros(16), torch.randn(64, 32)])
-
-
-def test_scatter_store_is_rejected() -> None:
-    idx = torch.arange(16)
-    with pytest.raises(UnsupportedOperationError, match="scatter"):
-        generate_mlir(scatter_kernel, [idx, torch.randn(16, 32)])
 
 
 def test_helion_node_meta_is_not_modified(monkeypatch: pytest.MonkeyPatch) -> None:

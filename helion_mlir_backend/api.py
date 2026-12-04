@@ -32,10 +32,10 @@ def generate_mlir(
     from helion_mlir_backend._compiler.targets import resolve_target
 
     hf, config, env = _compile(kernel, args, config)
-    # Codegen is target-neutral; the target is only checked to exist.
-    resolve_target(env.device, target)
+    # Codegen asks the target only whether tiles may be accessed lane by lane.
+    mlir_target = resolve_target(env.device, target)
     with env:
-        return get_backend_class("mlir")().generate_mlir(hf, config, env)
+        return get_backend_class("mlir")().generate_mlir(hf, config, env, mlir_target)
 
 
 def compile_mlir(
@@ -89,7 +89,7 @@ def lower_mlir(
     if pipeline is None:
         pipeline = config.get(PIPELINE_CONFIG_KEY)
     with env:
-        module = get_backend_class("mlir")().generate_mlir(hf, config, env)
+        module = get_backend_class("mlir")().generate_mlir(hf, config, env, mlir_target)
     mlir_target.configure(module, config)
     return lower_entry(
         module, hf.name, target=mlir_target, pipeline=pipeline, stop_at=stop_at
