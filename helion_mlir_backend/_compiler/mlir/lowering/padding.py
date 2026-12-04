@@ -1,16 +1,22 @@
-"""What the padding of a partial tile holds, and the neutral element in it where a
-reduction or a contraction would count it.
+"""What a partial tile's padding is, and how it's kept out of what a kernel computes.
 
-The lanes of a tile past its loop's end are computed like the others. A sum over them
-is right only if they hold 0, a maximum if they hold the least value, and so on. Loads
-put 0 there. Helion masks what a reduction reads, but drops the mask if it finds the
-value there neutral, and doesn't look at which dims the operands have: ``x[t] + c[g]``
-is 0 for it, as ``c[g]`` is a load as well, though it's broadcast into the padding with
-its value. So the question is decided here, per dim (:func:`zero_in_padding`), and what
-isn't proven is masked where it's consumed (:func:`masked`).
+The lanes of a tile past its loop's end are computed like the others, and hold anything.
+Where they'd count, :func:`without_padding` puts the neutral element in them: for a
+reduction over the tile's dim and the factors of a contraction (0). A load has 0 there
+already (:func:`is_zero`). A reduction without a neutral element, as a mean, takes the
+tile's real part. Helion masks tiles as well, but drops a mask if it finds the value
+neutral, without looking at which dims its operands have: its masks are for ops that
+don't leave the padding out (:func:`masks_itself`).
 
-A view may merge or regroup a partial dim. Its padding then is no range of one dim
-(:func:`_layout`) and can only be masked before the view.
+A dim of the tile's size needn't have padding (:func:`is_padded`): the tile's loop puts it
+there, so what comes into the loop from outside has none. Past the end of the last tile, a
+running value has elements of earlier ones, and the loop's new value of it keeps them
+(:func:`keep_elements`).
+
+The padding is the end of the tile's dim, unless a view merged or regrouped the dim
+(:func:`_is_moved`). Then it's where the view takes the lanes of the tile before it. An op
+that moves elements along a dim (``flip``) would need the same: none is lowered in front
+of a reduction.
 """
 
 from __future__ import annotations
@@ -20,13 +26,10 @@ import math
 import operator
 from typing import TYPE_CHECKING
 
-from helion.language import _gelu_tanh_approx as gelu_ops
 from helion.language import _tracing_ops as tracing_ops
 from helion.language import creation_ops
-from helion.language import matmul_ops
 from helion.language import memory_ops as hl_memory
 from helion.language import reduce_ops
-from helion.language import scan_ops
 from helion.language import view_ops as hl_views
 import mlir.ir as ir
 import sympy
@@ -36,12 +39,11 @@ from ..analysis.geometry import is_loop_node
 from ..analysis.geometry import loop_block_ids
 from ..aten_bridge import original_args
 from ..support import UnsupportedOperationError
-from ..trace_mode import einsum_op_target
 from . import emit
-from .control_flow import carried_positions
-from helion_mlir_backend.language import _inline_mlir
 
 if TYPE_CHECKING:
+    from collections.abc import Collection
+    from collections.abc import Iterable
     from collections.abc import Iterator
 
     from ..build_context import BuildContext
@@ -66,62 +68,8 @@ _MOVES = (
     tracing_ops._new_var,
 )
 """Ops of one input whose result has its elements, cast or not."""
-_IN_PLACE = (
-    *_MOVES,
-    operator.getitem,
-    hl_memory.load,
-    hl_views.split,
-    hl_views.join,
-    reduce_ops._reduce,
-    scan_ops._associative_scan,
-    matmul_ops.dot,
-    einsum_op_target(),
-    # The results of a snippet are tiles like its arguments.
-    _inline_mlir,
-    gelu_ops._gelu_erf,
-    gelu_ops._gelu_tanh_approx,
-    tracing_ops._mask_to,
-    tracing_ops._phi,
-    aten.alias.default,
-    aten.detach.default,
-    aten._to_copy.default,
-    aten.where.ScalarOther,
-    aten.where.ScalarSelf,
-    aten.where.Scalar,
-    aten.masked_fill.Tensor,
-    aten.floor_divide.default,
-    aten.hardswish.default,
-    aten.stack.default,
-    aten.cat.default,
-    aten.repeat.default,
-    aten.glu.default,
-    tracing_ops._inductor_lowering_extra,
-    aten.select.int,
-    aten.slice.Tensor,
-    aten.cumsum.default,
-    aten.gather.default,
-    aten.sum.dim_IntList,
-    aten.argmax.default,
-    aten.argmin.default,
-    aten.mm.default,
-    aten.bmm.default,
-    aten.matmul.default,
-    aten.addmm.default,
-    aten.baddbmm.default,
-)
-"""Ops whose result has lane ``i`` of a tile at position ``i`` of the tile's dim, if it
-still has that dim, next to the elementwise ones and the reductions."""
 PRODUCTS = (aten.mul.Tensor, aten.mul.Scalar)
 _SUMS = (aten.sum.dim_IntList, aten.sum.default)
-
-CLEAN = "clean"
-"""The padding is the end of each dim of the tile's size."""
-MERGED = "merged"
-"""The padding is inside larger dims, behind the elements."""
-MIXED = "mixed"
-"""The padding is between the elements: where those are depends on the tile's size."""
-UNKNOWN = "unknown"
-"""An op that isn't known to leave the lanes where they are (:func:`stays_in_place`)."""
 
 
 def _shape(node: object) -> tuple:
@@ -136,6 +84,18 @@ def tile_dims(ctx: BuildContext, node: object, block_id: int) -> list[int]:
         for dim, size in enumerate(_shape(node))
         if ctx.env.resolve_block_id(size) == block_id
     ]
+
+
+def may_be_partial(ctx: BuildContext, size: object) -> bool:
+    """Whether ``size`` is, or is computed from, the size of a tile that is partial
+    here."""
+    if isinstance(size, int):
+        return False
+    symbols = [size, *size.node.expr.free_symbols]
+    return any(
+        ctx.block_id_to_valid.get(ctx.env.resolve_block_id(symbol)) is not None
+        for symbol in symbols
+    )
 
 
 def _symbols(ctx: BuildContext, size: object) -> set[int]:
@@ -156,93 +116,138 @@ def _padded_dims(ctx: BuildContext, node: object, block_id: int) -> list[int]:
     ]
 
 
-def _reshaped(ctx: BuildContext, node: torch.fx.Node, block_id: int) -> str:
-    """The layout after the reshape ``node`` of a clean value."""
-
-    def positions(value: object, dims: list[int]) -> list[sympy.Expr]:
-        sizes = [ctx.sizes.expr(size) for size in _shape(value)]
-        return [sympy.simplify(sympy.prod(sizes[:dim])) for dim in dims]
-
-    source = node.args[0]
-    tiles, padded = (
-        tile_dims(ctx, node, block_id),
-        _padded_dims(ctx, node, block_id),
-    )
-    before = positions(source, tile_dims(ctx, source, block_id))
-    if before != positions(node, padded):
-        return MIXED
-    return CLEAN if tiles == padded else MERGED
-
-
-def is_partial(ctx: BuildContext, node: object, dim: int) -> bool:
-    """Whether ``node``'s dim ``dim`` has padding here."""
-    return any(
-        dim % len(_shape(node)) in _padded_dims(ctx, node, block_id)
-        for block_id in ctx.block_id_to_valid
-    )
-
-
-def _layout(
+def _is_moved(
     ctx: BuildContext,
     node: object,
     block_id: int,
-    known: dict[torch.fx.Node, str | None] | None = None,
-) -> str | None:
-    """Where ``node``'s padding is, or ``None`` if it has none. What's computed from a
-    value whose padding isn't at the end of a dim has it where that has it."""
-    if not isinstance(node, torch.fx.Node):
-        return None
-    if not _padded_dims(ctx, node, block_id):
-        return None
+    known: dict[torch.fx.Node, bool] | None = None,
+) -> bool:
+    """Whether a view put the padding elsewhere than at the end of a dim of the tile's
+    size, where it is else."""
+    padded = _padded_dims(ctx, node, block_id)
+    if not padded:
+        return False
     known = {} if known is None else known
-    if node in known:
-        return known[node]
-
-    def layout(operand: object) -> str | None:
-        return _layout(ctx, operand, block_id, known)
-
-    tiles = tile_dims(ctx, node, block_id) == _padded_dims(ctx, node, block_id)
-    known[node] = CLEAN if tiles else MIXED
-    if node.op == "placeholder":
-        _, value = _passed(ctx, node) or (None, None)
-        known[node] = layout(value) or known[node]
-        return known[node]
-    if node.target in _RESHAPES and layout(node.args[0]) == CLEAN:
-        known[node] = _reshaped(ctx, node, block_id)
-        return known[node]
-    computed = node
-    inputs = _results(ctx, node)
-    if inputs is None:
-        # One result of an op with several. A load's inputs are its index tensors.
-        if node.target is operator.getitem:
-            computed = node.args[0]
-        inputs = computed.all_input_nodes
-        if node.target is aten.gather.default:
-            # Lane i is what lane i of the index picks, wherever that is.
-            inputs = [node.args[2]]
-    found = [layout(operand) for operand in inputs]
-    if any(found) and not stays_in_place(computed):
-        found.append(UNKNOWN)
-    for moved in (MERGED, MIXED, UNKNOWN):
-        if moved in found:
-            known[node] = moved
+    if node not in known:
+        known[node] = padded != tile_dims(ctx, node, block_id)
+        # A loop's body may use what it assigns: ``known`` ends that.
+        known[node] = known[node] or any(
+            _is_moved(ctx, source, block_id, known) for source in _sources(ctx, node)
+        )
+        if not known[node] and node.target in _RESHAPES:
+            known[node] = _steps(ctx, node, block_id) != _steps(
+                ctx, node.args[0], block_id
+            )
     return known[node]
 
 
-def stays_in_place(node: torch.fx.Node) -> bool:
-    """Whether the lanes of a tile are where they are in ``node``'s operands."""
-    from helion._compiler.inductor_lowering import ReductionLowering
-
-    if node.target is aten.constant_pad_nd.default:
-        # A pad of the tile's dim that only grows it isn't of the tile's size any more.
-        return all(isinstance(amount, int) and amount >= 0 for amount in node.args[1])
-    return (
-        node.target in _IN_PLACE
-        or not {torch.Tag.pointwise, torch.Tag.reduction}.isdisjoint(
-            getattr(node.target, "tags", ())
+def is_padded(
+    ctx: BuildContext,
+    node: torch.fx.Node,
+    block_id: int,
+    known: dict[torch.fx.Node, bool] | None = None,
+) -> bool:
+    """Whether ``node`` has padding of ``block_id``'s current tile. What comes into the
+    tile's loop from outside has none: all its lanes count, in every tile. A constant
+    counts as the tile's, as it does for Helion."""
+    if not _padded_dims(ctx, node, block_id):
+        return False
+    known = {} if known is None else known
+    if node not in known:
+        known[node] = False  # A loop may compute it from itself.
+        if node.op == "placeholder" and _binds(ctx, node, block_id):
+            return False
+        if node in ctx.running:
+            sources = [ctx.running[node]]
+        elif node.target is hl_memory.load:  # By a tile, or at positions.
+            sources = [x for x in node.args[1] if isinstance(x, torch.fx.Node)]
+        else:
+            sources = _sources(ctx, node)
+        tiled = [x for x in sources if _padded_dims(ctx, x, block_id)]
+        known[node] = not tiled or any(
+            is_padded(ctx, x, block_id, known) for x in tiled
         )
-        or isinstance(node.meta.get("lowering"), ReductionLowering)
+    return known[node]
+
+
+def _binds(ctx: BuildContext, placeholder: torch.fx.Node, block_id: int) -> bool:
+    """Whether ``placeholder`` is in the body of the loop over ``block_id``'s tiles."""
+    within, _ = _passed(ctx, placeholder) or (None, None)
+    return is_loop_node(within) and block_id in loop_block_ids(
+        ctx.host_function, within
     )
+
+
+def _reads_running(
+    ctx: BuildContext, node: torch.fx.Node, block_id: int, seen: set[torch.fx.Node]
+) -> bool:
+    """Whether a running value's elements of earlier tiles are in ``node``'s padding."""
+    if node in seen or not _padded_dims(ctx, node, block_id):
+        return False
+    seen.add(node)
+    if node in ctx.running.values() and _binds(ctx, node, block_id):
+        return True
+    return any(_reads_running(ctx, x, block_id, seen) for x in _sources(ctx, node))
+
+
+def keep_elements(
+    ctx: BuildContext, node: torch.fx.Node, value: ir.Value | None
+) -> ir.Value | None:
+    """``value`` of ``node``. If that is what a loop makes of a running value, with the
+    elements that this has past the end of a partial tile: the tile has none there."""
+    old = ctx.running.get(node)
+    if old is None or value is None:
+        return value
+    complete = [b for b in ctx.block_id_to_valid if not is_padded(ctx, old, b)]
+    bounds = {
+        dim: ctx.as_index(ctx.block_id_to_valid[block_id])
+        for block_id in complete
+        for dim in tile_dims(ctx, old, block_id)
+    }
+    return emit.keep_past(value, ctx.get_value(old), bounds) if bounds else value
+
+
+def _steps(ctx: BuildContext, node: object, block_id: int) -> list[sympy.Expr]:
+    """How many steps of each of ``node``'s dims that is a tile are in the whole tile."""
+    sizes = [ctx.sizes.expr(size) for size in _shape(node)]
+    dims = tile_dims(ctx, node, block_id)
+    return [sympy.simplify(sympy.prod(sizes[:dim])) for dim in dims]
+
+
+def _sources(ctx: BuildContext, node: torch.fx.Node) -> list[torch.fx.Node]:
+    """What ``node``'s elements come from. Of a variable that a loop or an ``if``
+    assigns, first what it was before."""
+    if node.op == "placeholder":
+        within, before = _passed(ctx, node) or (None, None)
+        if within is None or within.target is tracing_ops._if:
+            return [] if within is None else [before]
+        phis = [x for x in before.users if x.target is tracing_ops._phi]
+        return [before, *(x.args[1] for x in phis if x.args[1].args[0] is within)]
+    if (
+        node.target is operator.getitem
+        and (assigned := _assigned(ctx, *node.args)) is not None
+    ):
+        return [assigned]
+    return node.all_input_nodes
+
+
+def _assigned(
+    ctx: BuildContext, node: torch.fx.Node, index: int
+) -> torch.fx.Node | None:
+    """What the body of the loop or ``if`` ``node`` assigns its result ``index``."""
+    graphs = ctx.host_function.device_ir.graphs
+    if is_loop_node(node):
+        graph_id = node.args[0]
+    elif node.target is tracing_ops._while_loop:
+        graph_id = node.args[1]
+    elif node.target is tracing_ops._if:
+        picks = graphs[node.args[1]].branches_outputs
+        side, index = divmod(index, len(picks))
+        graph_id, index = node.args[1 + side], picks[index][side]
+    else:
+        return None
+    (outputs,) = next(iter(graphs[graph_id].graph.find_nodes(op="output"))).args
+    return outputs[index]
 
 
 def _passed(
@@ -266,280 +271,210 @@ def _passed(
     return None
 
 
-def _results(ctx: BuildContext, node: torch.fx.Node) -> list | None:
-    """What ``node`` may be if it's a result of a loop or an ``if``: the value that a
-    body assigns, or the one from before that a branch leaves alone."""
-    if node.target is not operator.getitem:
-        return None
-    source, index = node.args
-    if is_loop_node(source):
-        return [_loop_outputs(ctx, source)[index]]
-    if source.target is tracing_ops._while_loop:
-        return [_outputs(ctx, source.args[1])[index]]
-    if source.target is not tracing_ops._if:
-        return None
-    _, if_id, else_id, if_args, else_args = source.args
-    info = ctx.host_function.device_ir.graphs[if_id]
-    before = dict(zip(info.if_arg_names, if_args, strict=True))
-    before.update(zip(info.else_arg_names, else_args, strict=True))
-    picks = info.branches_outputs[index % len(info.branches_outputs)]
-    return [
-        _outputs(ctx, graph_id)[pick] if isinstance(pick, int) else before[pick]
-        for graph_id, pick in zip((if_id, else_id), picks, strict=True)
-    ]
-
-
-def _loop_outputs(ctx: BuildContext, loop: torch.fx.Node) -> list:
-    return _outputs(ctx, loop.args[0])
-
-
-def _outputs(ctx: BuildContext, graph_id: int) -> list:
-    inner = ctx.host_function.device_ir.graphs[graph_id].graph
-    (outputs,) = next(iter(inner.find_nodes(op="output"))).args
-    return list(outputs) if isinstance(outputs, (list, tuple)) else [outputs]
-
-
-def enclosing_loop(ctx: BuildContext, body: torch.fx.Graph) -> torch.fx.Node | None:
-    """The loop whose body is ``body``."""
-    graphs = ctx.host_function.device_ir.graphs
-    for info in graphs.values() if isinstance(graphs, dict) else graphs:
-        for node in info.graph.nodes:
-            if is_loop_node(node) and graphs[node.args[0]].graph is body:
-                return node
-    return None
-
-
-def zero_in_padding(
+def is_zero(
     ctx: BuildContext,
     node: object,
     block_id: int,
-    carried: frozenset[torch.fx.Node] = frozenset(),
+    known: dict[torch.fx.Node, bool] | None = None,
 ) -> bool:
-    """Whether ``node`` provably is 0 in the padding of ``block_id``'s tiles. False for
-    a value without such a dim: broadcast, it has its values there. ``carried``: the
-    running values taken for 0 there, as their loops' bodies are being shown to keep
-    them so."""
-    if not isinstance(node, torch.fx.Node) or not _padded_dims(ctx, node, block_id):
+    """Whether ``node`` is 0 in the padding of ``block_id``'s tiles: a load or zeros,
+    moved, cast, scaled by constants or added up."""
+    if not _padded_dims(ctx, node, block_id):
         return False
-
-    def zero(operand: object, *more: torch.fx.Node) -> bool:
-        return zero_in_padding(ctx, operand, block_id, carried.union(more))
-
-    target = node.target
-    if target is hl_memory.load:
-        # An index whose tile a view merged is 0 in the padding: an element is read.
-        return _layout(ctx, node, block_id) == CLEAN
-    if target is creation_ops.full:
-        return node.args[1] == 0
-    if node.op == "placeholder":
-        loop = enclosing_loop(ctx, node.graph)
-        if loop is None:
-            return False
-        position = list(node.graph.find_nodes(op="placeholder")).index(node)
-        if node in carried:
-            return True
-        positions = carried_positions(loop, loop.args[3], node.graph)
-        return zero(loop.args[3][position]) and (
-            position not in positions
-            or zero(_loop_outputs(ctx, loop)[positions.index(position)], node)
-        )
-    if target is tracing_ops._mask_to:
-        source, other = node.args
-        if _layout(ctx, source, block_id) == CLEAN:
-            return other == 0
-        return zero(source)
-    if target is tracing_ops._phi:
-        return zero(node.args[0]) and zero(node.args[1])
-    if target is operator.getitem and is_loop_node(node.args[0]):
-        return zero(_loop_outputs(ctx, node.args[0])[node.args[1]])
-    args, kwargs = original_args(node)
-    if target in _MOVES:
-        return zero(args[0])
-    if target in _SUMS:
-        return zero(args[0])
-    if target is aten.neg.default:
-        return zero(args[0])
-    if target in PRODUCTS:
-        return any(zero(arg) for arg in args) and stays_zero_in_product(
-            ctx, node, block_id, carried
-        )
-    if target in (aten.add.Tensor, aten.sub.Tensor):
-        alpha = kwargs.get("alpha", 1)
-        return isinstance(alpha, (int, float)) and all(
-            zero(arg) or (isinstance(arg, (int, float)) and arg == 0) for arg in args
-        )
-    return False
+    known = {} if known is None else known
+    if node not in known:
+        known[node] = _is_zero(ctx, node, block_id, known)
+    return known[node]
 
 
-def stays_zero_in_product(
+def _is_zero(
     ctx: BuildContext,
     node: torch.fx.Node,
     block_id: int,
-    carried: frozenset[torch.fx.Node] = frozenset(),
-    zero: torch.fx.Node | None = None,
+    known: dict[torch.fx.Node, bool],
 ) -> bool:
-    """Whether 0 times the other factors of ``node`` is 0 in the padding of
-    ``block_id``. It isn't if one is inf or nan there, so each must be 0 or a finite
-    constant. The elements of a load may be inf, but its padding holds 0, not elements:
-    a product of two loads is 0 * 0 there. ``zero``: a factor that is known to be 0."""
-    args, _ = original_args(node)
-    return not node.meta["val"].dtype.is_floating_point or all(
-        arg is zero
-        or (isinstance(arg, (int, float)) and math.isfinite(arg))
-        or zero_in_padding(ctx, arg, block_id, carried)
-        for arg in args
-    )
-
-
-def _holds(
-    ctx: BuildContext, node: torch.fx.Node, block_id: int, neutral: float
-) -> bool:
-    """Whether ``node`` provably is ``neutral`` in the padding of ``block_id``."""
-    if node.target is tracing_ops._mask_to and node.args[1] == neutral:
-        return _layout(ctx, node.args[0], block_id) == CLEAN
-    return neutral == 0 and zero_in_padding(ctx, node, block_id)
-
-
-def masked(
-    ctx: BuildContext, node: torch.fx.Node, dims: list[int], neutral: float
-) -> ir.Value | None:
-    """``node``'s value, to be reduced over ``dims``, with ``neutral`` in the padding of
-    the tiles that are partial here. ``None`` if it's there already."""
-    missing = [
-        block_id
-        for block_id in ctx.block_id_to_valid
-        if dims
-        and not _holds(ctx, node, block_id, neutral)
-        and _is_reduced(ctx, node, dims, block_id)
-    ]
-    for block_id in missing:
-        refuse_masked_running(ctx, node, block_id)
-    return _mask(ctx, node, missing, neutral) if missing else None
-
-
-def refuse_masked_running(
-    ctx: BuildContext, node: torch.fx.Node, block_id: int
-) -> None:
-    """Refuse to mask ``node`` if it's computed from a running value of the tile's
-    loop: past a partial tile, that holds earlier tiles' elements, not padding."""
-    seen: set[torch.fx.Node] = set()
-    stack = [node]
-    while stack:
-        current = stack.pop()
-        if current in seen or not _padded_dims(ctx, current, block_id):
-            continue
-        seen.add(current)
-        source = current
-        if current.target is operator.getitem:
-            source = current.args[0]
-        stack.extend(_results(ctx, current) or source.all_input_nodes)
-        if current.op != "placeholder" or (passed := _passed(ctx, current)) is None:
-            continue
-        body, value = passed
-        stack.append(value)
-        if not is_loop_node(body):
-            continue
-        position = list(current.graph.find_nodes(op="placeholder")).index(current)
-        carried = carried_positions(body, body.args[3], current.graph)
-        if position in carried and block_id in loop_block_ids(ctx.host_function, body):
-            raise UnsupportedOperationError(
-                "a running value reduced inside a loop with a partial tile",
-                reason="its elements past the partial tile are earlier tiles' values",
-                alternatives=[
-                    "the reduction after the loop",
-                    "block sizes that divide the sizes they tile, with static_shapes=True",
-                ],
+    if node.target is hl_memory.load:
+        # An index whose tile a view merged is 0 in the padding: an element is read.
+        return not _is_moved(ctx, node, block_id)
+    if node.target is creation_ops.full:
+        return node.args[1] == 0
+    if node.op == "placeholder":
+        within, before = _passed(ctx, node) or (None, None)
+        assigned = within is not None and (
+            within.target is tracing_ops._while_loop
+            or any(
+                user.target is tracing_ops._phi and user.args[0] is before
+                for user in before.users
             )
+        )
+        return not assigned and is_zero(ctx, before, block_id, known)
+    args, kwargs = original_args(node)
+    if node.target is tracing_ops._mask_to:
+        return args[1] == 0 and is_zero(ctx, args[0], block_id, known)
+    if node.target in _SUMS and _is_moved(ctx, args[0], block_id):
+        return True  # Each sum has zeros there.
+    if node.target in (*_MOVES, *_SUMS, aten.neg.default):
+        return is_zero(ctx, args[0], block_id, known)
+    tiles = [arg for arg in args if isinstance(arg, torch.fx.Node)]
+    numbers = [arg for arg in args if arg not in tiles]
+    zeros = [is_zero(ctx, tile, block_id, known) for tile in tiles]
+    if node.target in PRODUCTS:
+        # 0 times inf or nan isn't 0. An element may be that, but the padding is 0.
+        if not node.meta["val"].dtype.is_floating_point:
+            return any(zeros)
+        return all(zeros) and all(map(math.isfinite, numbers))
+    if node.target in (aten.add.Tensor, aten.sub.Tensor):
+        scaled = isinstance(kwargs.get("alpha", 1), (int, float))
+        return scaled and all(zeros) and not any(numbers)
+    return False
 
 
-def _is_reduced(
-    ctx: BuildContext, node: torch.fx.Node, dims: list[int], block_id: int
-) -> bool:
-    """Whether a reduction of ``node`` over ``dims`` counts padding of ``block_id``."""
-    layout = _layout(ctx, node, block_id)
-    if layout == UNKNOWN:
-        if not set(dims) & set(_padded_dims(ctx, node, block_id)):
-            return False
-        raise UnsupportedOperationError(
-            f"a reduction of '{node.name}' over a partial tile",
-            reason="it's computed by an op that may move elements along the tile",
-            alternatives=[
-                "the reduction before that op",
-                "block sizes that divide the sizes they tile, with static_shapes=True",
-            ],
-        )
-    if layout == MIXED and len(set(dims)) < len(_shape(node)):
-        raise UnsupportedOperationError(
-            f"a reduction of some dims of '{node.name}' over a partial tile",
-            reason=(
-                f"{tuple(_shape(node))} comes from a reshape that puts elements at "
-                "places that depend on the tile's size, padding included"
-            ),
-            alternatives=[
-                "the reduction before the reshape",
-                "a reshape that leaves the tile's dim alone",
-                "block sizes that divide the sizes they tile, with static_shapes=True",
-            ],
-        )
-    return layout in (MERGED, MIXED) or bool(
-        set(dims) & set(tile_dims(ctx, node, block_id))
+def without_padding(
+    ctx: BuildContext,
+    node: torch.fx.Node,
+    dims: Collection[int],
+    neutral: float | None,
+) -> ir.Value:
+    """``node``'s value, to be reduced over ``dims`` without the padding of the tiles that
+    are partial here: that is ``neutral``, or cut off if there's no neutral element."""
+    ends: dict[int, emit.Size] = {}
+    moved = []
+    for block_id in ctx.block_id_to_valid if dims else ():
+        if not is_padded(ctx, node, block_id):
+            continue
+        if neutral == 0 and is_zero(ctx, node, block_id):
+            continue
+        is_moved = _is_moved(ctx, node, block_id)
+        if not is_moved and not set(dims) & set(tile_dims(ctx, node, block_id)):
+            continue
+        if _reads_running(ctx, node, block_id, set()):
+            raise UnsupportedOperationError(
+                f"a reduction of '{node.name}' over a partial tile",
+                reason=(
+                    "it's computed from a running value, which has elements of earlier "
+                    "tiles past the end of this one, but isn't the loop's new value of it"
+                ),
+                alternatives=["the reduction after the last assignment or the loop"],
+            )
+        if is_moved:
+            moved.append(block_id)
+        else:
+            ends.update(tile_bounds(ctx, node, [block_id]))
+    value = ctx.get_value(node)
+    if neutral is None:
+        if moved:
+            raise UnsupportedOperationError(
+                f"a reduction of '{node.name}' over a partial tile that a view merged",
+                reason="it has no neutral element to put in the tile's padding",
+                alternatives=["the reduction before the view"],
+            )
+        sizes = [
+            ends.get(dim, size) if dim in dims else size
+            for dim, size in enumerate(emit.sizes(value))
+        ]
+        starts = [ctx.index_const(0)] * len(sizes)
+        return emit.extract_slice(value, starts, sizes) if ends else value
+    if ends:
+        value = emit.mask(value, ends, neutral)
+    if moved:
+        value = emit.select_nonzero(_lanes(ctx, node, moved), value, neutral)
+    return value
+
+
+def masks_itself(ctx: BuildContext, node: torch.fx.Node) -> bool:
+    """Whether ``node`` doesn't rely on a mask of what it takes: a reduction or a
+    contraction. Not a scan or any other op, whose lowering may read the padding."""
+    return (
+        node.target is tracing_ops._inductor_lowering_extra
+        or node.target is reduce_ops._reduce
+        or node in ctx.contractions.roots
+        or node in ctx.contractions.absorbed
+        or reduced(node) is not None
     )
 
 
-def _mask(
-    ctx: BuildContext, node: torch.fx.Node, block_ids: list[int], neutral: float
-) -> ir.Value:
-    """``node``'s value with ``neutral`` in the padding of ``block_ids``."""
-    clean = [b for b in block_ids if _layout(ctx, node, b) == CLEAN]
-    value = ctx.get_value(node)
-    if clean:
-        bounds = {
-            dim: ctx.as_index(ctx.block_id_to_valid[block_id])
-            for block_id in clean
-            for dim in tile_dims(ctx, node, block_id)
-        }
-        value = emit.mask(value, bounds, neutral)
-    moved = [block_id for block_id in block_ids if block_id not in clean]
-    if not moved:
-        return value
-    return emit.select_nonzero(_lanes(ctx, node, moved), value, neutral)
+def tile_bounds(
+    ctx: BuildContext, node: torch.fx.Node, block_ids: Iterable[int]
+) -> dict[int, ir.Value]:
+    """The real sizes of ``node``'s dims that are tiles of ``block_ids`` with padding."""
+    return {
+        dim: ctx.as_index(ctx.block_id_to_valid[block_id])
+        for block_id in block_ids
+        if is_padded(ctx, node, block_id)
+        for dim in tile_dims(ctx, node, block_id)
+    }
 
 
 def _lanes(ctx: BuildContext, node: torch.fx.Node, block_ids: list[int]) -> ir.Value:
     """A tile like ``node``, 0 in the padding of ``block_ids`` and 1 elsewhere: made
     where each tile still has its dim, and taken through the same views."""
-    value_type = ir.RankedTensorType(ctx.get_value(node).type)
-    if all(_layout(ctx, node, b) in (CLEAN, None) for b in block_ids):
-        ones = emit.filled(emit.sizes(ctx.get_value(node)), value_type.element_type, 1)
-        bounds = {
-            dim: ctx.as_index(ctx.block_id_to_valid[block_id])
-            for block_id in block_ids
-            for dim in tile_dims(ctx, node, block_id)
-        }
+    if not any(_is_moved(ctx, node, b) for b in block_ids):
+        value = ctx.get_value(node)
+        element_type = ir.RankedTensorType(value.type).element_type
+        ones = emit.filled(emit.sizes(value), element_type, 1)
+        bounds = tile_bounds(ctx, node, block_ids)
         return emit.mask(ones, bounds, 0) if bounds else ones
+    sources = _sources(ctx, node)
     if node.target in _MOVES:
         from .registry import lower_node
 
-        source = node.args[0]
-        with _value(ctx, source, _lanes(ctx, source, block_ids)):
+        with _value(ctx, sources[0], _lanes(ctx, sources[0], block_ids)):
             return lower_node(ctx, node)
-    for operand in node.all_input_nodes:
-        # An elementwise op: its lanes are those of an operand of its shape.
-        if _shape(operand) == _shape(node) and all(
-            _layout(ctx, operand, b) == _layout(ctx, node, b) for b in block_ids
-        ):
-            return _lanes(ctx, operand, block_ids)
+    # A variable, or an elementwise op: its lanes are those of its operands.
+    tiled = _tiled(ctx, node, block_ids)
+    if len({_views(ctx, source, block_ids, {}) for source in tiled}) == 1:
+        for source in tiled:
+            # What a body assigns isn't there outside of it.
+            inside = node.target is operator.getitem and source.graph is not node.graph
+            if _shape(source) == _shape(node) and not inside:
+                return _lanes(ctx, source, block_ids)
     raise UnsupportedOperationError(
         f"a reduction of '{node.name}' over a partial tile",
         reason=(
             f"'{getattr(node.target, '__name__', node.target)}' is neither a view nor "
-            "elementwise, so it isn't known where the tile's padding is after it"
+            "an elementwise op of operands with the tile's padding in the same places"
         ),
         alternatives=[
             "the reduction before it",
             "block sizes that divide the sizes they tile, with static_shapes=True",
         ],
     )
+
+
+def _views(
+    ctx: BuildContext, node: torch.fx.Node, block_ids: list[int], known: dict
+) -> tuple[str, ...]:
+    """The shapes that ``node``'s tiles went through since they had their dims, without
+    unit dims, and the transposes: what has the same ones has the padding in the same
+    places."""
+    shape = str([x for x in _shape(node) if not (isinstance(x, int) and x == 1)])
+    if not any(_is_moved(ctx, node, b) for b in block_ids):
+        return (shape,)
+    if node not in known:
+        found = set()
+        for source in _tiled(ctx, node, block_ids):
+            views = _views(ctx, source, block_ids, known)
+            found.add(views)
+            if node.op == "placeholder":  # What its loop assigns may come from it.
+                known.setdefault(node, views)
+        views = found.pop() if len(found) == 1 else (node.name,)
+        if node.target in (aten.permute.default, aten.transpose.int):
+            views += (str((_shape(node), node.args[1:])),)
+        known[node] = views if views[-1] == shape else (*views, shape)
+    return known[node]
+
+
+def _tiled(
+    ctx: BuildContext, node: torch.fx.Node, block_ids: list[int]
+) -> list[torch.fx.Node]:
+    """The sources of ``node`` that may have padding other than their elements."""
+    return [
+        source
+        for source in _sources(ctx, node)
+        if node.op == "placeholder"
+        or source.target is not creation_ops.full
+        and any(is_padded(ctx, source, block_id) for block_id in block_ids)
+    ]
 
 
 @contextmanager
@@ -553,39 +488,53 @@ def _value(ctx: BuildContext, node: torch.fx.Node, value: ir.Value) -> Iterator[
         ctx.set_value(node, saved)
 
 
-@contextmanager
-def neutral_padding(ctx: BuildContext, node: torch.fx.Node) -> Iterator[None]:
-    """Lower ``node`` with what it reduces neutral in the padding of partial tiles."""
+def reduced(node: torch.fx.Node) -> tuple[torch.fx.Node, list[int]] | None:
+    """What the ATen reduction ``node`` reduces, and over which dims, if it is one."""
+    from helion._compiler.inductor_lowering import ReductionLowering
+
+    if torch.Tag.reduction in getattr(node.target, "tags", ()) or isinstance(
+        node.meta.get("lowering"), ReductionLowering
+    ):
+        # A counting one (``mean``) has its source only in the original args.
+        args, kwargs = original_args(node)
+        source = args[0] if args else None
+        dims = args[1] if len(args) > 1 else kwargs.get("dim")
+    else:
+        return None
+    if not isinstance(source, torch.fx.Node):
+        return None
+    rank = len(_shape(source))
+    if isinstance(dims, int) and not isinstance(dims, bool):
+        dims = [dims]
+    if not isinstance(dims, (list, tuple)) or not dims:
+        dims = range(rank)
+    return source, [dim % rank for dim in dims]
+
+
+def neutral_of(node: torch.fx.Node) -> float | None:
+    """The neutral element of the reduction ``node``, if it's known to have one. A mean
+    or a variance, which Helion computes from several reductions, has none."""
     from helion._compiler.inductor_lowering import ReductionLowering
     from torch._inductor.ir import Reduction
 
     lowering = node.meta.get("lowering")
-    source = node.args[0] if node.args else None
-    if (
-        not ctx.block_id_to_valid
-        or not isinstance(lowering, ReductionLowering)
-        or not isinstance(source, torch.fx.Node)
-        or ctx.get_value(source) is None
+    if not isinstance(lowering, ReductionLowering) or not (
+        node.args and isinstance(node.args[0], torch.fx.Node)
     ):
+        return None
+    dtype = node.args[0].meta["val"].dtype
+    return Reduction.default_accumulator(lowering.reduction_type, dtype)
+
+
+@contextmanager
+def real_operands(ctx: BuildContext, node: torch.fx.Node) -> Iterator[None]:
+    """Lower ``node``, if it's an ATen reduction, without the padding of what it reduces."""
+    found = reduced(node) if ctx.block_id_to_valid else None
+    if found is None:
         yield
         return
-    neutral = Reduction.default_accumulator(
-        lowering.reduction_type, source.meta["val"].dtype
-    )
-    value = masked(ctx, source, reduced_dims(node, source), neutral)
-    if value is None:
-        yield
-        return
+    source, dims = found
+    if (value := ctx.get_value(source)) is not None:
+        value = without_padding(ctx, source, dims, neutral_of(node))
     with _value(ctx, source, value):
         yield
-
-
-def reduced_dims(node: torch.fx.Node, source: torch.fx.Node) -> list[int]:
-    """The dims of ``source`` that the ATen reduction ``node`` reduces."""
-    rank = len(_shape(source))
-    dims = node.args[1] if len(node.args) > 1 else node.kwargs.get("dim")
-    if isinstance(dims, int) and not isinstance(dims, bool):
-        dims = [dims]
-    if not isinstance(dims, (list, tuple)) or not dims:
-        return list(range(rank))
-    return [dim % rank for dim in dims]

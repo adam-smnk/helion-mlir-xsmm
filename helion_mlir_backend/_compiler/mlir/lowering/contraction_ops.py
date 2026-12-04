@@ -24,7 +24,7 @@ from ..support.einsum_spec import EinsumNotContractible
 from ..support.einsum_spec import build_contract_spec
 from ..trace_mode import einsum_op_target
 from . import emit
-from .padding import masked
+from .padding import without_padding
 from .registry import NOT_APPLICABLE
 from .registry import lowers
 
@@ -103,8 +103,8 @@ def emit_contraction(ctx: BuildContext, contraction: Contraction) -> ir.Value:
             f"contraction '{contraction.equation}'", reason=str(error)
         ) from error
 
-    lhs = _neutral_padding(ctx, contraction.lhs, lhs, spec.lhs, spec.rhs, spec.out)
-    rhs = _neutral_padding(ctx, contraction.rhs, rhs, spec.rhs, spec.lhs, spec.out)
+    lhs = _neutral_padding(ctx, contraction.lhs, spec.lhs, spec.rhs, spec.out)
+    rhs = _neutral_padding(ctx, contraction.rhs, spec.rhs, spec.lhs, spec.out)
     operand_type = lhs_type.element_type
     result_type = _result_element_type(contraction.root, operand_type)
     if contraction.acc is None:
@@ -123,7 +123,6 @@ def emit_contraction(ctx: BuildContext, contraction: Contraction) -> ir.Value:
 def _neutral_padding(
     ctx: BuildContext,
     node: torch.fx.Node,
-    value: ir.Value,
     own: list[int],
     other: list[int],
     out: list[int],
@@ -132,8 +131,7 @@ def _neutral_padding(
     contracted = [
         dim for dim, index in enumerate(own) if index in other and index not in out
     ]
-    kept = masked(ctx, node, contracted, 0)
-    return value if kept is None else kept
+    return without_padding(ctx, node, contracted, 0)
 
 
 def _operand(ctx: BuildContext, node: torch.fx.Node) -> ir.Value:

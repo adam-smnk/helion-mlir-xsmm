@@ -22,7 +22,8 @@ from . import indexed_access
 from .broadcast import broadcast
 from .broadcast import mask_tile
 from .load_slice_ops import load_tile
-from .padding import refuse_masked_running
+from .padding import masks_itself
+from .padding import tile_bounds
 from .registry import lowers
 from .slice_plan import SlicePlan
 from .slice_plan import plan_slice
@@ -46,23 +47,16 @@ def lower_getitem(ctx: BuildContext, node: torch.fx.Node) -> ir.Value | None:
 
 @lowers(tracing_ops._mask_to)
 def lower_mask_to(ctx: BuildContext, node: torch.fx.Node) -> ir.Value | None:
-    """``_mask_to(x, other)``: ``other`` outside the loop along each tile dim of ``x``.
-
-    A dim belongs to a tile through its size's symbol; only loops with a partial
-    last tile need a mask.
-    """
+    """``_mask_to(x, other)``: ``other`` outside the loop along each tile dim of ``x``,
+    unless all that use it leave out or mask the padding themselves."""
     source, other = node.args
     value = ctx.get_value(source)
     if value is None:
         # A mask of an Inductor-internal buffer (``_inductor_lowering_extra``).
         return None
-    bounds = {}
-    for dim, size in enumerate(source.meta["val"].shape):
-        block_id = ctx.env.resolve_block_id(size)
-        valid = ctx.block_id_to_valid.get(block_id)
-        if valid is not None:
-            refuse_masked_running(ctx, source, block_id)
-            bounds[dim] = ctx.as_index(valid)
+    if all(masks_itself(ctx, user) for user in node.users):
+        return value
+    bounds = tile_bounds(ctx, source, ctx.block_id_to_valid)
     return emit.mask(value, bounds, other) if bounds else value
 
 

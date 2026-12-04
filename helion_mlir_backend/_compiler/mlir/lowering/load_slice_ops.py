@@ -18,6 +18,7 @@ from ..support import ValueNotFoundError
 from . import emit
 from . import indexed_access
 from . import tensor_positions
+from .padding import tile_bounds
 from .registry import lowers
 from .view_ops import reshape
 
@@ -207,12 +208,7 @@ def _gather(
 
 def _real_bounds(ctx: BuildContext, index_node: torch.fx.Node) -> dict[int, ir.Value]:
     """The real sizes of the partial tiles that ``index_node`` is over, by its dims."""
-    bounds = {}
-    for dim, size in enumerate(index_node.meta["val"].shape):
-        valid = ctx.block_id_to_valid.get(ctx.env.resolve_block_id(size))
-        if valid is not None:
-            bounds[dim] = ctx.as_index(valid)
-    return bounds
+    return tile_bounds(ctx, index_node, ctx.block_id_to_valid)
 
 
 def _with_new_axes(

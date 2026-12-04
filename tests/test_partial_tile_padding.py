@@ -4,6 +4,7 @@ broadcast into them, ``x + 1`` is 1, and ``x * log(x)`` is nan."""
 
 from __future__ import annotations
 
+from types import SimpleNamespace
 from typing import TYPE_CHECKING
 
 import helion
@@ -12,7 +13,6 @@ import pytest
 import torch
 
 from helion_mlir_backend import generate_mlir
-from helion_mlir_backend import inline_mlir
 from helion_mlir_backend._compiler.mlir.lowering import padding
 from helion_mlir_backend._compiler.mlir.support.errors import UnsupportedOperationError
 
@@ -52,10 +52,12 @@ _SUMS: dict[str, Callable[[torch.Tensor, torch.Tensor], torch.Tensor]] = {
     "gated": lambda x, c: (
         torch.nn.functional.glu(x * 0 + c[None, :], 1).sum(0).repeat(2)
     ),
+    "addmm": lambda x, c: torch.addmm(x.T @ x, (x + c[None, :]).T, x + 1.0).sum(0),
     "any": lambda x, c: ((x + c[None, :]) == c[None, :]).any(0).to(torch.float32),
 }
 _EXTREMES: dict[str, Callable[[torch.Tensor, torch.Tensor], torch.Tensor]] = {
     "amax": lambda x, c: (c[None, :] - x * x - 50.0).amax(0),
+    "max_dim": lambda x, c: (-x * x - c[None, :]).max(0).values,
     "amax_merged": lambda x, c: (-(x * x)).reshape(-1, 4).amax(0).repeat(2),
     "amax_of_one_column": lambda x, c: (
         (x.sum(1, keepdim=True) - 500.0).amax(1).amax(0) + c * 0
@@ -132,15 +134,148 @@ def _reduce(x: torch.Tensor, c: torch.Tensor) -> torch.Tensor:
 
 
 def _reverse_scan(x: torch.Tensor, c: torch.Tensor) -> torch.Tensor:
-    """The largest partial sum from the tile's end."""
+    """The largest partial sum from a tile's end is the tile's sum."""
     out = torch.empty([1, x.size(1)])
     for g in hl.grid(1):
-        acc = hl.full([x.size(1)], -1e9)
+        acc = hl.zeros([x.size(1)])
         for t in hl.tile(x.size(0)):
-            sums = hl.associative_scan(_add, x[t, :] + c[None, :], dim=0, reverse=True)
-            acc = torch.maximum(acc, sums.amax(0))
+            sums = hl.associative_scan(
+                _add, x[t, :].abs() + c[None, :], dim=0, reverse=True
+            )
+            acc = acc + sums.amax(0)
         out[g, :] = acc
     return out
+
+
+def _sum_and_product(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+    return a + b + a * b
+
+
+def _unknown_combiner(x: torch.Tensor, c: torch.Tensor) -> torch.Tensor:
+    """``(1 + x).prod(0) - 1``"""
+    out = torch.empty([1, x.size(1)])
+    for g in hl.grid(1):
+        acc = hl.zeros([x.size(1)])
+        for t in hl.tile(x.size(0)):
+            tile = hl.reduce(_sum_and_product, x[t, :] + c[None, :], dim=0)
+            acc = acc + tile + acc * tile
+        out[g, :] = acc
+    return out
+
+
+def _minimum(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+    return torch.minimum(a, b)
+
+
+def _min_with_default(x: torch.Tensor, c: torch.Tensor) -> torch.Tensor:
+    out = torch.empty([1, x.size(1)])
+    for g in hl.grid(1):
+        acc = hl.full([x.size(1)], float("inf"))
+        for t in hl.tile(x.size(0)):
+            tile = hl.reduce(_minimum, x[t, :].abs() + c[None, :], dim=0)
+            acc = torch.minimum(acc, tile)
+        out[g, :] = acc
+    return out
+
+
+def _mean_times_size(x: torch.Tensor, c: torch.Tensor) -> torch.Tensor:
+    out = torch.empty([1, x.size(1)])
+    for g in hl.grid(1):
+        acc = hl.zeros([x.size(1)])
+        for t in hl.tile(x.size(0)):
+            acc = acc + (x[t, :] + c[None, :]).mean(0) * (t.end - t.begin)
+        out[g, :] = acc
+    return out
+
+
+def _merged_before_an_if(x: torch.Tensor, c: torch.Tensor) -> torch.Tensor:
+    out = torch.empty([1])
+    for g in hl.grid(1):
+        acc = hl.zeros([])
+        for t in hl.tile(x.size(0)):
+            merged = (x[t, :] + c[None, :]).reshape(-1)
+            if t.begin >= 0:
+                acc = acc + merged.sum()
+        out[g] = acc
+    return out
+
+
+def _halves(x: torch.Tensor, c: torch.Tensor) -> torch.Tensor:
+    """The padding is in both halves of a tile's columns."""
+    out = torch.empty([x.size(0)])
+    columns = hl.register_block_size(x.size(1))
+    for r in hl.tile(x.size(0)):
+        acc = hl.zeros([r])
+        for t in hl.tile(x.size(1), block_size=columns):
+            halves = (x[r, t] + c[t][None, :]).reshape(r, 2, columns // 2)
+            acc = acc + halves.sum(2).sum(1)
+        out[r] = acc
+    return out
+
+
+_LAYOUTS: dict[str, Callable[..., torch.Tensor]] = {
+    "sum": lambda moved, tile, ones: ((moved + 1.0) + (tile + 1.0)).sum(),
+    "amax": lambda moved, tile, ones: torch.maximum(moved - 9.0, tile - 9.0).amax(),
+    "loads": lambda moved, tile, ones: (moved + tile).sum(),
+    "alike": lambda moved, tile, ones: (torch.exp(moved) + (moved + 1.0) * 0.5).sum(),
+    "product": lambda moved, tile, ones: (
+        torch.exp(moved).reshape(1, -1) @ (moved + 1.0).reshape(-1, 1)
+    ).sum(),
+    "constant": lambda moved, tile, ones: (torch.exp(moved) + ones).sum(),
+}
+
+
+def _two_layouts(x: torch.Tensor, c: torch.Tensor, name: hl.constexpr) -> torch.Tensor:
+    """``x``'s first column with both halves of a tile interleaved, with the second."""
+    out = torch.empty([1])
+    rows = hl.register_block_size(x.size(0))
+    for g in hl.grid(1):
+        acc = hl.full([], -100.0)
+        for t in hl.tile(x.size(0), block_size=rows):
+            moved = x[t, 0].reshape(2, rows // 2).transpose(0, 1).reshape(rows)
+            value = _LAYOUTS[name](moved, x[t, 1], hl.full([rows], 1.0))
+            if name == "amax":
+                acc = torch.maximum(acc, value)
+            else:
+                acc = acc + value
+        out[g] = acc
+    return out
+
+
+@pytest.mark.parametrize("name", ["sum", "amax"])
+def test_padding_in_different_places_is_refused(name: str) -> None:
+    """One operand has an element where the other one has padding."""
+    with pytest.raises(UnsupportedOperationError, match="in the same places"):
+        _kernel(_two_layouts, TILE)(*_inputs(6), hl.constexpr(name))
+
+
+@pytest.mark.parametrize("name", ["loads", "alike", "product", "constant"])
+def test_padding_in_the_same_places_or_zero(name: str) -> None:
+    x, c = _inputs(6)
+    got = _kernel(_two_layouts, TILE)(x, c, hl.constexpr(name))
+    want = _LAYOUTS[name](x[:, 0], x[:, 1], torch.ones(6))[None] - 100.0
+    torch.testing.assert_close(got, want, rtol=1e-5, atol=0)
+
+
+def _regrouped_in_a_loop(x: torch.Tensor, c: torch.Tensor) -> torch.Tensor:
+    out = torch.empty([1])
+    rows = hl.register_block_size(x.size(0))
+    for g in hl.grid(1):
+        acc = hl.zeros([])
+        for t in hl.tile(x.size(0), block_size=rows):
+            value = torch.exp(x[t, 0])
+            for _k in hl.grid(2):
+                acc = acc + value.sum()
+                value = torch.exp(x[t, 1]).reshape(2, rows // 2).transpose(0, 1)
+                value = value.reshape(rows)
+        out[g] = acc
+    return out
+
+
+def test_regrouped_by_a_loop_is_refused() -> None:
+    """The padding is elsewhere after the first trip."""
+    with pytest.raises(UnsupportedOperationError, match="in the same places"):
+        _kernel(_regrouped_in_a_loop, TILE)(*_inputs(6))
 
 
 def _hl_dot(x: torch.Tensor, c: torch.Tensor) -> torch.Tensor:
@@ -190,22 +325,22 @@ def _changed_by_a_loop(x: torch.Tensor, c: torch.Tensor) -> torch.Tensor:
     return out
 
 
-def _suffixes(x: torch.Tensor, c: torch.Tensor) -> torch.Tensor:
-    tiles = [(p + c).flip(0).cumsum(0).amax(0) for p in x.split(TILE)]
-    return torch.stack(tiles).amax(0, keepdim=True)
-
-
 @pytest.mark.parametrize(
     ("fn", "block_sizes", "reference"),
     [
         (_reduce, (TILE,), lambda x, c: (x + c).sum(0, keepdim=True)),
-        (_reverse_scan, (TILE,), _suffixes),
+        (_reverse_scan, (TILE,), lambda x, c: (x.abs() + c).sum(0, keepdim=True)),
+        (_unknown_combiner, (TILE,), lambda x, c: (1 + x + c).prod(0, True) - 1),
+        (_min_with_default, (TILE,), lambda x, c: (x.abs() + c).amin(0, True)),
+        (_mean_times_size, (TILE,), lambda x, c: (x + c).sum(0, keepdim=True)),
+        (_merged_before_an_if, (TILE,), lambda x, c: (x + c).sum()[None]),
+        (_halves, (6, 2), lambda x, c: (x + c).sum(1)),
         (_hl_dot, (3, TILE), lambda x, c: (x + c).T @ (x + 1)),
         (_tiles_of_both, (3, TILE), lambda x, c: (x + c).sum(0)),
         (_scalar, (TILE,), lambda x, c: (x + c).sum(0)),
         (_changed_by_a_loop, (TILE,), lambda x, c: 4 * (x + c).sum(0)),
     ],
-    ids=["hl_reduce", "reverse_scan", "hl_dot", "two_tiles", "scalar", "while"],
+    ids=lambda v: getattr(v, "__name__", "").lstrip("_"),
 )
 def test_other_consumers(fn: Callable, block_sizes: tuple, reference: Callable) -> None:
     x, c = _inputs(5)
@@ -279,13 +414,6 @@ def test_sums_of_regrouped_tiles() -> None:
     assert torch.equal(_kernel(_regrouped, TILE)(x, c, hl.constexpr(False))[0], want)
 
 
-def test_regrouped_padding_that_counts_refused() -> None:
-    """Where the elements are after this reshape depends on the tile's size."""
-    x, c = _inputs(5)
-    with pytest.raises(UnsupportedOperationError, match="before the reshape"):
-        _kernel(_regrouped, TILE)(x, c, hl.constexpr(True))
-
-
 def _groups_of_k(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
     out = torch.empty([a.size(0), b.size(1)])
     block = hl.register_block_size(a.size(1))
@@ -303,90 +431,30 @@ def test_product_over_groups_of_a_partial_tile() -> None:
     assert torch.equal(_kernel(_groups_of_k, 2, 2, 4, static=False)(a, b), a @ b)
 
 
-_ABS_TWICE = """
-func.func @abs_twice(%a: tensor<2x4xf32>) -> (tensor<2x4xf32>, tensor<2x4xf32>) {
-  %empty = tensor.empty() : tensor<2x4xf32>
-  %abs = linalg.map { math.absf } ins(%a : tensor<2x4xf32>) outs(%empty : tensor<2x4xf32>)
-  return %abs, %abs : tensor<2x4xf32>, tensor<2x4xf32>
-}
-"""
-
-
-def _running(x: torch.Tensor, c: torch.Tensor, how: hl.constexpr) -> torch.Tensor:
-    """``x`` by rows and its tiled columns."""
-    out = torch.empty([x.size(0), x.size(0)])
-    tile = hl.register_block_size(x.size(1))
-    for g in hl.grid(1):
-        acc = hl.zeros([x.size(0), tile])
-        total = hl.zeros([x.size(0), x.size(0)])
-        for t in hl.tile(x.size(1), block_size=tile):
-            acc = acc + x[:, t] * c[g]
-            if how == "behind a loop":
-                for u in hl.tile(c.size(0)):
-                    acc = acc + c[u].sum()
-            if how == "matmul":
-                total = total + acc @ acc.T
-            elif how == "two results":
-                left, right = inline_mlir(_ABS_TWICE, [acc], (acc, acc))
-                total = total + torch.einsum("mt,nt->mn", left, right)
-            elif how == "in a branch":
-                if t.begin >= 0:
-                    total = total + acc.sum(1)
-            elif how == "masked in a branch":
-                if t.begin >= 0:
-                    total = total + (acc + 1.0).sum(1)
-            elif how == "masked in a while":
-                i = hl.zeros([], dtype=torch.int32)
-                while i < 1:
-                    total = total + (acc + 1.0).sum(1)
-                    i = i + 1
-            else:
-                total = total + acc.sum(1)
-        out[:, :] = total
-    return out
-
-
 @pytest.mark.parametrize(
-    "how",
+    ("op", "args", "itself"),
     [
-        "sum",
-        "matmul",
-        "two results",
-        "behind a loop",
-        "in a branch",
-        # Helion's own mask is there.
-        "masked in a branch",
-        "masked in a while",
-    ],
-)
-def test_running_value_reduced_inside_its_loop_refused(how: str) -> None:
-    """Past the partial tile it holds earlier tiles' elements, which a mask hides."""
-    args = (torch.arange(1.0, 11).view(2, 5), torch.tensor([2.0, 3.0]))
-    kernel = _kernel(_running, 4, *([2] if how == "behind a loop" else []))
-    with pytest.raises(UnsupportedOperationError, match="after the loop"):
-        kernel(*args, hl.constexpr(how))
-
-
-@pytest.mark.parametrize(
-    ("op", "args", "stays"),
-    [
-        (torch.ops.aten.exp.default, (), True),
         (torch.ops.aten.sum.dim_IntList, ([0],), True),
-        (torch.ops.aten.flip.default, ([1],), False),
-        (torch.ops.aten.roll.default, ([1], [1]), False),
-        (torch.ops.aten.sort.default, (), False),
-        (torch.ops.aten.constant_pad_nd.default, ([1, 1],), True),
-        (torch.ops.aten.constant_pad_nd.default, ([0, 0, 1, -1],), False),
+        (torch.ops.aten.mean.dim, ([0],), True),
+        (torch.ops.aten.mm.default, (), False),
+        (torch.ops.aten.cumsum.default, (0,), False),
+        (torch.ops.aten.flip.default, ([0],), False),
     ],
     ids=str,
 )
-def test_only_known_ops_leave_the_lanes_in_place(
-    op: object, args: tuple, stays: bool
+def test_masks_in_front_of_other_ops_stay(
+    op: object, args: tuple, itself: bool
 ) -> None:
-    """Behind any other op, it isn't known which elements are padding."""
+    """Helion's mask is left out only for ops that leave the padding out themselves: of
+    products, for those that are lowered as contractions."""
     graph = torch.fx.Graph()
-    node = graph.call_function(op, (graph.placeholder("x"), *args))
-    assert padding.stays_in_place(node) == stays
+    source = graph.placeholder("x")
+    source.meta["val"] = torch.ones(4, 4)
+    contractions = SimpleNamespace(roots={}, absorbed=set())
+    node = graph.call_function(op, (source, *args))
+    assert (
+        padding.masks_itself(SimpleNamespace(contractions=contractions), node) == itself
+    )
 
 
 def _gathered_tile(x: torch.Tensor, index: torch.Tensor) -> torch.Tensor:
@@ -422,24 +490,6 @@ def test_gather_of_merged_partial_tiles() -> None:
         part = index[:rows, :columns].contiguous()
         got = _kernel(_gather_of_merged_tiles, 4, 4)(w, part)
         assert torch.equal(got, w[part].sum()[None])
-
-
-def _last_tile_scaled(x: torch.Tensor, c: torch.Tensor) -> torch.Tensor:
-    out = torch.empty([c.size(0)])
-    tile = hl.register_block_size(x.size(0))
-    for g in hl.grid(c.size(0)):
-        value = hl.zeros([tile])
-        for t in hl.tile(x.size(0), block_size=tile):
-            value = x[t]
-        out[g] = (value * c[g]).sum()
-    return out
-
-
-def test_scaled_after_the_loop_refused() -> None:
-    """A row's factor may be inf, which makes the padding's 0 nan."""
-    c = torch.tensor([1.0, torch.inf])
-    with pytest.raises(UnsupportedOperationError, match="inside the loop"):
-        _kernel(_last_tile_scaled, 4)(torch.ones(5), c)
 
 
 def _gemm(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:

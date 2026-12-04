@@ -10,7 +10,6 @@ in the terminator; an ``scf.for`` carries the tensors its body writes.
 from __future__ import annotations
 
 import logging
-import operator
 from typing import TYPE_CHECKING
 
 from helion.language import memory_ops as hl_memory
@@ -22,23 +21,19 @@ from mlir.dialects import tensor as tensor_d
 import mlir.ir as ir
 import torch
 
-from ..analysis.geometry import LOOP_TARGETS
 from ..analysis.geometry import LoopBounds
 from ..analysis.geometry import loop_block_ids
 from ..analysis.tensor_effects import accessed_tensor
 from ..analysis.tensor_positions import is_tensor_position
 from ..analysis.tensor_positions import stores_where_tensors_say
+from ..aten_bridge import original_args
 from ..support import NodeLoweringError
 from ..support import UnsupportedOperationError
 from . import emit
 from .control_flow import carried_positions
 from .control_flow import lower_subgraph
 from .control_flow import with_carried
-from .padding import PRODUCTS
-from .padding import enclosing_loop
-from .padding import stays_zero_in_product
-from .padding import zero_in_padding
-from .registry import COUNTING_REDUCTIONS
+from .padding import tile_dims
 from .registry import lowers
 from .slice_plan import tile_window
 from .tensor_positions import require_integers
@@ -50,6 +45,7 @@ from .tile_index_ops import scalar_tile_value
 if TYPE_CHECKING:
     from ..build_context import BuildContext
 
+aten = torch.ops.aten
 log = logging.getLogger(__name__)
 
 _GridLoop = tuple[int, LoopBounds, "int | ir.Value"]
@@ -71,16 +67,6 @@ def build_phase_body(
             ctx, device_ir.root_ids[position], list(device_ir.grid_block_ids[position])
         )
     return [ctx.tensors.value(name) for name in outputs]
-
-
-_SUMS = (torch.ops.aten.sum.dim_IntList, torch.ops.aten.sum.default)
-_KEEP_ZERO_AFTER = (
-    tracing_ops._phi,
-    operator.getitem,
-    tracing_ops._mask_to,
-    torch.ops.aten.neg.default,
-)
-"""Ops after a loop that leave a padded 0 at 0, as some products do."""
 
 
 def _lower_root(ctx: BuildContext, graph_id: int, grid_ids: list[int]) -> None:
@@ -466,7 +452,7 @@ def lower_nested_for_loop(ctx: BuildContext, node: torch.fx.Node) -> emit.Result
     inputs = [ctx.get_value(arg) for arg in args]
     positions = carried_positions(node, args, body)
     names = list(ctx.effects.writes(graph_id))
-    running = _running_nodes(ctx, args, positions, body)
+    running = _running_nodes(ctx, positions, body)
 
     def emit_loop(
         level: int,
@@ -499,14 +485,10 @@ def lower_nested_for_loop(ctx: BuildContext, node: torch.fx.Node) -> emit.Result
                 _enclosing_span(ctx, block_ids[level]),
             ),
         ):
-            _refuse_unmaskable_running(ctx, block_ids[level], running, body)
-            _refuse_reduced_after_loop(ctx, block_ids[level], node, running, body)
+            _refuse_sizes_by_number(ctx, block_ids[level], body)
             for name, arg in zip(names, block_args[count:], strict=True):
                 ctx.tensors.rebind(name, arg)
             yields = emit_level(level + 1, block_args[:count])
-            yields = _keep_past_tile(
-                ctx, block_ids[level], yields, block_args[:count], running
-            )
             scf_d.YieldOp([*yields, *(ctx.tensors.value(name) for name in names)])
         results = list(for_op.results)
         for name, result in zip(names, results[count:], strict=True):
@@ -523,7 +505,7 @@ def lower_nested_for_loop(ctx: BuildContext, node: torch.fx.Node) -> emit.Result
         # is updated in place; only the partial tile keeps elements of the old one.
         whole_end = (
             _whole_tiles_end(begin, end, step)
-            if _tile_dims(ctx, block_ids[level], running)
+            if any(tile_dims(ctx, old, block_ids[level]) for old in running)
             else end
         )
         if whole_end is not end:
@@ -535,90 +517,47 @@ def lower_nested_for_loop(ctx: BuildContext, node: torch.fx.Node) -> emit.Result
 
 
 def _running_nodes(
-    ctx: BuildContext,
-    args: list[torch.fx.Node],
-    positions: list[int],
-    body: torch.fx.Graph,
-) -> list[torch.fx.Node | None]:
-    """Per carried variable its arg, ``None`` if the body's new value doesn't read
-    the old one: that is the last tile's value, not a running one."""
+    ctx: BuildContext, positions: list[int], body: torch.fx.Graph
+) -> list[torch.fx.Node]:
+    """The placeholders of the running values: the body's new value reads the old one.
+    Their new values are in ``ctx.running``."""
     placeholders = list(body.find_nodes(op="placeholder"))
     (outputs,) = next(iter(body.find_nodes(op="output"))).args
     outputs = outputs if isinstance(outputs, (list, tuple)) else [outputs]
-    running: list[torch.fx.Node | None] = []
+    running: list[torch.fx.Node] = []
     for position, output in zip(positions, outputs, strict=True):
         seen: set[torch.fx.Node] = set()
-        stack = [output] if isinstance(output, torch.fx.Node) else []
+        stack = [output]
         while stack:
             current = stack.pop()
             # Only its sizes, as a load's tile extents, aren't the old value.
-            if (
-                current not in seen
-                and current.target is not torch.ops.aten.sym_size.int
-            ):
+            if current not in seen and current.target is not aten.sym_size.int:
                 seen.add(current)
-                stack.extend(_data_inputs(ctx, current))
-        running.append(args[position] if placeholders[position] in seen else None)
+                stack.extend(current.all_input_nodes)
+        if placeholders[position] in seen:
+            running.append(placeholders[position])
+            if output is not running[-1]:
+                ctx.running.setdefault(output, running[-1])
     return running
 
 
-def _is_loop(node: torch.fx.Node) -> bool:
-    return node.op == "call_function" and node.target in LOOP_TARGETS
-
-
-def _data_inputs(ctx: BuildContext, node: torch.fx.Node) -> list[torch.fx.Node]:
-    """``node``'s inputs, without a loop's args its body only takes the sizes of."""
-    if node.op == "call_function" and node.target is tracing_ops._phi:
-        before, after = node.args[0], node.args[1]
-        if isinstance(after, torch.fx.Node) and _is_loop(after.args[0]):
-            # The value a nested loop assigns: "before" only if it has no trip.
-            return [after]
-        return [before, after]
-    if not _is_loop(node):
-        return list(node.all_input_nodes)
-    inner = ctx.host_function.device_ir.graphs[node.args[0]].graph
-    placeholders = list(inner.find_nodes(op="placeholder"))
-    skipped = {
-        arg
-        for arg, placeholder in zip(node.args[3], placeholders, strict=False)
-        if not _reads_data(ctx, placeholder)
-    }
-    return [value for value in node.all_input_nodes if value not in skipped]
-
-
-def _reads_data(ctx: BuildContext, placeholder: torch.fx.Node) -> bool:
-    """A value of ``placeholder`` is read, not just its sizes."""
-    for user in placeholder.users:
-        if user.target is torch.ops.aten.sym_size.int:
-            continue
-        if not _is_loop(user):
-            return True
-        inner = ctx.host_function.device_ir.graphs[user.args[0]].graph
-        for arg, inner_placeholder in zip(
-            user.args[3], inner.find_nodes(op="placeholder"), strict=False
-        ):
-            if arg is placeholder and _reads_data(ctx, inner_placeholder):
-                return True
-    return False
-
-
-def _refuse_unmaskable_running(
-    ctx: BuildContext,
-    block_id: int,
-    running: list[torch.fx.Node | None],
-    body: torch.fx.Graph,
+def _refuse_sizes_by_number(
+    ctx: BuildContext, block_id: int, body: torch.fx.Graph
 ) -> None:
-    """Refuse a running value a partial tile leaves wrong, silently."""
-    if block_id not in ctx.block_id_to_valid:
+    """Refuse a running value of a partial tile that only a number ties to it: the trace
+    has put the number in place of the tile's symbol, so nothing tells its padding."""
+    if block_id not in ctx.block_id_to_valid or any(
+        tile_dims(ctx, node, block_id) for node in body.nodes
+    ):
         return
     tile = ctx.geometry.tile_extent(block_id)
-    for node in running:
-        if node is None or not isinstance(node.meta["val"], torch.Tensor):
-            continue
-        shape = node.meta["val"].shape
-        if any(
-            isinstance(size, int) and size == tile for size in shape
-        ) and not _tile_has_symbol(ctx, block_id, body):
+    for new, old in ctx.running.items():
+        if (
+            old.graph is body
+            and isinstance(old.meta["val"], torch.Tensor)
+            and any(isinstance(x, int) and x == tile for x in old.meta["val"].shape)
+            and not _adds_loads(new, old)
+        ):
             raise UnsupportedOperationError(
                 "a running value sized by a number over a partial tile",
                 reason=(
@@ -632,146 +571,24 @@ def _refuse_unmaskable_running(
             )
 
 
-def _refuse_reduced_after_loop(
-    ctx: BuildContext,
-    block_id: int,
-    loop: torch.fx.Node,
-    running: list[torch.fx.Node | None],
-    body: torch.fx.Graph,
-) -> None:
-    """Refuse a use, after a loop with a partial tile, of the value of its last tile
-    that reduces or stores it or that a sibling loop reads: nothing masks the padding
-    there. Only a direct sum or store of padding provably still 0 is allowed; others
-    that happen to be right (``x * exp(-x)``, a sum in a sibling loop) are refused."""
-    if block_id not in ctx.block_id_to_valid:
-        return
-    (outputs,) = next(iter(body.find_nodes(op="output"))).args
-    outputs = outputs if isinstance(outputs, (list, tuple)) else [outputs]
-    for index, (node, output) in enumerate(zip(running, outputs, strict=True)):
-        if node is None and not all(
-            kept and zero_in_padding(ctx, output, block_id)
-            for kept in _uses_after_loop(ctx, block_id, loop, index)
-        ):
-            raise UnsupportedOperationError(
-                "a use after a loop of its last partial tile's value",
-                reason="the loop's tile isn't active there, so its padding counts",
-                alternatives=[
-                    "the reduction or store inside the loop",
-                    (
-                        "block sizes that divide the sizes they tile, with "
-                        "static_shapes=True"
-                    ),
-                ],
-            )
-
-
-def _uses_after_loop(
-    ctx: BuildContext, block_id: int, loop: torch.fx.Node, index: int
-) -> list[bool]:
-    """For the uses that end the loop's result ``index`` (reductions over the tile's
-    dim, stores), through enclosing loops too: whether padding that was 0 still counts
-    as 0 there."""
-    uses: list[bool] = []
-    stack = [(user, True) for user in _result_users(loop, index)]
-    seen: set[tuple[torch.fx.Node, bool]] = set()
-    while stack:
-        current, clean = stack.pop()
-        if (current, clean) in seen:
-            continue
-        seen.add((current, clean))
-        for user in current.users:
-            if user.op == "output":
-                (outputs,) = user.args
-                outputs = outputs if isinstance(outputs, (list, tuple)) else [outputs]
-                enclosing = enclosing_loop(ctx, user.graph)
-                if enclosing is not None and current in outputs:
-                    stack.extend(
-                        (next_user, clean)
-                        for next_user in _result_users(
-                            enclosing, outputs.index(current)
-                        )
-                    )
-            elif user.target is torch.ops.aten.sym_size.int:
-                continue
-            elif _is_loop(user):
-                inner = ctx.host_function.device_ir.graphs[user.args[0]].graph
-                if any(
-                    arg is current and _reads_data(ctx, placeholder)
-                    for arg, placeholder in zip(
-                        user.args[3], inner.find_nodes(op="placeholder"), strict=False
-                    )
-                ):
-                    uses.append(False)
-            elif any(
-                reader.target in COUNTING_REDUCTIONS for reader in (user, *user.users)
-            ):
-                uses.append(False)
-            elif user.target is hl_memory.store:
-                uses.append(clean)
-            elif current.target is tracing_ops._mask_to:
-                kept = clean and current.args[1] == 0 and user.target in _SUMS
-                if _has_tile_dim(ctx, block_id, user):
-                    # It reduces another dim: the tile's is still there.
-                    stack.append((user, kept))
-                else:
-                    uses.append(kept)
-            elif user.target is tracing_ops._mask_to or (
-                _has_tile_dim(ctx, block_id, user)
-            ):
-                kept = user.target in (*_KEEP_ZERO_AFTER, *_SUMS) or (
-                    user.target in PRODUCTS
-                    and stays_zero_in_product(ctx, user, block_id, zero=current)
-                )
-                stack.append((user, clean and kept))
-            else:
-                uses.append(clean and user.target in _SUMS)
-    return uses
-
-
-def _result_users(loop: torch.fx.Node, index: int) -> list[torch.fx.Node]:
-    return [
-        user
-        for user in loop.users
-        if user.target is operator.getitem and user.args[1] == index
+def _adds_loads(new: torch.fx.Node, old: torch.fx.Node) -> bool:
+    """Whether ``new`` is ``old`` and a load or a product of two: its padding is 0."""
+    args, kwargs = original_args(new)
+    if new.target is not aten.add.Tensor or kwargs:
+        return False
+    terms = [
+        x.args[0] if getattr(x, "target", None) is tracing_ops._new_var else x
+        for x in args
     ]
-
-
-def _has_tile_dim(ctx: BuildContext, block_id: int, node: torch.fx.Node) -> bool:
-    value = node.meta.get("val")
-    return isinstance(value, torch.Tensor) and any(
-        ctx.env.resolve_block_id(size) == block_id for size in value.shape
+    term = terms[terms[0] is old]
+    if old not in terms or not isinstance(term, torch.fx.Node):
+        return False
+    factors = original_args(term)[0] if term.target is aten.mul.Tensor else (term,)
+    return all(
+        getattr(factor, "target", None) is hl_memory.load
+        and factor.meta["val"].shape == old.meta["val"].shape
+        for factor in factors
     )
-
-
-def _tile_has_symbol(ctx: BuildContext, block_id: int, body: torch.fx.Graph) -> bool:
-    """Some value in ``body`` has a dim of the loop's tile by its block size's symbol:
-    numbers equal to the tile are other dims (a head dim). A loop with a number as
-    its block size has no such value."""
-    for node in body.nodes:
-        value = node.meta.get("val")
-        if isinstance(value, torch.Tensor) and any(
-            ctx.env.resolve_block_id(size) == block_id for size in value.shape
-        ):
-            return True
-    return False
-
-
-def _tile_dims(
-    ctx: BuildContext, block_id: int, nodes: list[torch.fx.Node | None]
-) -> list[list[int]]:
-    """Per running value in ``nodes``, its dims in the loop's tile, where it has
-    any; nothing if the loop has no such value."""
-    dims = [
-        [
-            dim
-            for dim, size in enumerate(node.meta["val"].shape)
-            if ctx.env.resolve_block_id(size) == block_id
-        ]
-        if node is not None and isinstance(node.meta["val"], torch.Tensor)
-        else []
-        for node in nodes
-    ]
-    return dims if any(dims) else []
 
 
 def _whole_tiles_end(
@@ -784,30 +601,6 @@ def _whole_tiles_end(
         whole = begin + (end - begin) // step * step
         return end if whole == end else whole
     return end
-
-
-def _keep_past_tile(
-    ctx: BuildContext,
-    block_id: int,
-    yields: list[ir.Value],
-    carried: list[ir.Value],
-    nodes: list[torch.fx.Node | None],
-) -> list[ir.Value]:
-    """A running value (of the loop's body, reading its old value) with a dim of the
-    loop's tile keeps its elements past a partial tile's end: an iteration has no
-    elements there, so padding must not enter it (``top = maximum(top, x[tile])``).
-    Outside the loop nothing masks it, as the loop's tile isn't active there.
-    Without a partial tile there is no ``valid``, and nothing changes."""
-    valid = ctx.block_id_to_valid.get(block_id)
-    if valid is None:
-        return yields
-    dims = _tile_dims(ctx, block_id, nodes) or [[] for _ in nodes]
-    return [
-        emit.keep_past(value, old, dict.fromkeys(tile_dims, ctx.as_index(valid)))
-        if tile_dims
-        else value
-        for value, old, tile_dims in zip(yields, carried, dims, strict=True)
-    ]
 
 
 def _enclosing_span(ctx: BuildContext, block_id: int) -> int | None:

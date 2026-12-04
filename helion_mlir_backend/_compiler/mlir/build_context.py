@@ -61,6 +61,8 @@ class BuildContext:
     # Elements of the current tile inside its loop, for loops whose last tile is
     # partial (Helion's tile mask); absent when every tile is full.
     block_id_to_valid: dict[int, int | ir.Value] = field(default_factory=dict)
+    # What a loop's body makes of a running value -> its placeholder there, the old one.
+    running: dict[torch.fx.Node, torch.fx.Node] = field(default_factory=dict)
     # Normalized (unit-step) trip index of an outer forall dimension, when known.
     block_id_to_trip_iv: dict[int, ir.Value] = field(default_factory=dict)
     tensors: TensorState = field(default_factory=TensorState)

@@ -378,7 +378,7 @@ def _real_lanes(
     """The lanes of ``index`` inside their loop: a partial tile's others hold
     padding, or what was computed from it, and must not access anything."""
     from ..support.errors import UnsupportedOperationError
-    from .padding import is_partial
+    from .padding import may_be_partial
 
     (lanes,) = ir.RankedTensorType(index.type).shape
     block_id = ctx.env.resolve_block_id(index_node.meta["val"].shape[0])
@@ -398,7 +398,7 @@ def _real_lanes(
                 "block sizes that divide the sizes they tile, with static_shapes=True",
             ],
         )
-    if is_partial(ctx, index_node, 0):
+    if may_be_partial(ctx, index_node.meta["val"].shape[0]):
         raise UnsupportedOperationError(
             "a tensor index reshaped from a partial tile",
             reason="its padding is among the positions, not behind them",

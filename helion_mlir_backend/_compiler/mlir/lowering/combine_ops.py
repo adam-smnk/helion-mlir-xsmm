@@ -15,7 +15,6 @@ from __future__ import annotations
 import math
 from typing import TYPE_CHECKING
 
-from helion.language import _tracing_ops as tracing_ops
 from helion.language import reduce_ops
 from helion.language import scan_ops
 from mlir.dialects import affine as affine_d
@@ -29,8 +28,7 @@ from ..aten_bridge.narrow_floats import is_narrow
 from ..support import UnsupportedOperationError
 from . import emit
 from .control_flow import lower_subgraph
-from .padding import is_partial
-from .padding import masked
+from .padding import without_padding
 from .registry import lowers
 from .view_ops import put
 from .view_ops import reshape
@@ -57,42 +55,6 @@ _ARITH: dict[object, tuple[type | None, type | None, type | None]] = {
 _ROUNDING = (arith_d.AddFOp, arith_d.MulFOp)
 """Combiners of floats that round."""
 
-_ZERO_NEUTRAL = (arith_d.AddFOp, arith_d.AddIOp, arith_d.OrIOp)
-"""Combiners padding's 0 doesn't change."""
-
-
-def _refuse_partial_tile(ctx: BuildContext, source: torch.fx.Node, dim: int) -> None:
-    """A reverse scan starts in the partial tile's padding: wrong values, silently."""
-    if is_partial(ctx, source, dim):
-        raise UnsupportedOperationError(
-            "a reverse hl.associative_scan over a partial tile",
-            reason="the scan would start in the tile's padding",
-            alternatives=[
-                "block sizes that divide the sizes they tile, with static_shapes=True"
-            ],
-        )
-
-
-def _refuse_masked_with_zero(
-    ctx: BuildContext, graph_id: int, source: torch.fx.Node, dim: int
-) -> None:
-    """``hl.reduce``'s ``other`` is what padded lanes hold, 0 by default, and then
-    Helion leaves no mask: wrong for any combiner but a sum, silently."""
-    masked = source.op == "call_function" and source.target is tracing_ops._mask_to
-    if (masked and source.args[1] != 0) or not is_partial(ctx, source, dim):
-        return
-    known = _known_combiner(ctx, graph_id, source.meta["val"].dtype)
-    if known is None or known[0] not in _ZERO_NEUTRAL:
-        raise UnsupportedOperationError(
-            "hl.reduce over a partial tile with other=0",
-            reason="padded lanes hold 0, which only a sum or an OR ignores",
-            alternatives=[
-                "other= the combiner's identity",
-                "a sum",
-                "block sizes that divide the sizes they tile, with static_shapes=True",
-            ],
-        )
-
 
 @lowers(reduce_ops._reduce)
 def lower_reduce(ctx: BuildContext, node: torch.fx.Node) -> ir.Value:
@@ -100,10 +62,8 @@ def lower_reduce(ctx: BuildContext, node: torch.fx.Node) -> ir.Value:
     graph_id, source, dim, keep_dims, is_tuple = _operands(node, "hl.reduce")
     if dim is None:
         raise UnsupportedOperationError("hl.reduce", reason="dim=None")
-    _refuse_masked_with_zero(ctx, graph_id, source, dim)
-    other = source.args[1] if source.target is tracing_ops._mask_to else 0
-    value, dim, extent = _source(ctx, source, dim, other)
     known = _known_combiner(ctx, graph_id, source.meta["val"].dtype)
+    value, dim, extent = _source(ctx, source, dim, known)
     if known is not None:
         result = _linalg_reduce(value, dim, *known)
     else:
@@ -130,9 +90,8 @@ def lower_scan(ctx: BuildContext, node: torch.fx.Node) -> ir.Value:
     """``_associative_scan(combine_graph, x, dim, reverse, is_tuple_input)``."""
     graph_id, source, dim, reverse, _ = _operands(node, "hl.associative_scan")
     known = _known_combiner(ctx, graph_id, source.meta["val"].dtype)
-    if reverse and (known is None or known[0] not in _ZERO_NEUTRAL):
-        _refuse_partial_tile(ctx, source, dim)
-    value, dim, extent = _source(ctx, source, dim, 0 if reverse else None)
+    tile = ctx.get_value(source)
+    value, dim, extent = _source(ctx, source, dim, known, all_lanes=not reverse)
     combine = _combine(ctx, graph_id)
     element_type = ir.RankedTensorType(value.type).element_type
     # The whole tile, not each slice: that is faster to compile and to run.
@@ -168,7 +127,11 @@ def lower_scan(ctx: BuildContext, node: torch.fx.Node) -> ir.Value:
         item = take(ctx, value, dim, position)
         acc = combine(item, acc) if reverse else combine(acc, item)
         scf_d.YieldOp([acc, put(ctx, partial, acc, dim, position)])
-    return emit.cast_tensor(loop.results[1], element_type)
+    result = emit.cast_tensor(loop.results[1], element_type)
+    shape = list(ir.RankedTensorType(tile.type).shape)
+    if list(value_type.shape) == shape:
+        return result
+    return emit.pad_high(result, emit.sizes(result), shape)
 
 
 def _accumulation_type(
@@ -189,15 +152,20 @@ def _operands(node: torch.fx.Node, name: str) -> tuple:
 
 
 def _source(
-    ctx: BuildContext, source: torch.fx.Node, dim: int, other: float | None
+    ctx: BuildContext,
+    source: torch.fx.Node,
+    dim: int,
+    known: tuple[type, float] | None,
+    *,
+    all_lanes: bool = False,
 ) -> tuple[ir.Value, int, emit.Size]:
-    """``source``'s value, with ``other`` (``None``: anything) in its padding, the dim
-    from the front and its size."""
+    """``source``'s value, without the padding in ``dim`` unless ``all_lanes``, the dim
+    from the front and its size. ``known``: the combiner with its neutral element."""
     value = ctx.get_value(source)
     dim %= ir.RankedTensorType(value.type).rank
-    if other is not None:
-        kept = masked(ctx, source, [dim], other)
-        value = value if kept is None else kept
+    if not all_lanes:
+        neutral = None if known is None else known[1]
+        value = without_padding(ctx, source, [dim], neutral)
     return value, dim, emit.sizes(value)[dim]
 
 
