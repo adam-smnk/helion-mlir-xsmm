@@ -17,6 +17,7 @@ from ..mlir.support.debug import default_pipeline
 from ..mlir_transforms.prints import lower_prints_to_libc
 from ..mlir_transforms.prints import warn_print_is_experimental
 from .base import MLIRTarget
+from .base import kernel_name
 
 if TYPE_CHECKING:
     from collections.abc import Collection
@@ -86,7 +87,7 @@ class CpuTarget(MLIRTarget):
     ) -> BackendDriver:
         self.check_stop_at(stop_at)
         if lower_prints_to_libc(module):
-            warn_print_is_experimental(entry)
+            warn_print_is_experimental(kernel_name(entry))
         driver = BackendDriver(module, entry, result_to_args=False, benchmark=False)
         driver.add_stage(pipeline_descriptor(pipeline))
         return driver

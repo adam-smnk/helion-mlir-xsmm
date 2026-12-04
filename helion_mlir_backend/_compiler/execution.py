@@ -54,6 +54,7 @@ from helion_mlir_backend._compiler.mlir.support.type_utils import mlir_dtype_to_
 from helion_mlir_backend._compiler.mlir_transforms.prints import warn_on_each_compile
 from helion_mlir_backend._compiler.targets import resolve_target
 from helion_mlir_backend._compiler.targets.base import MLIRTarget
+from helion_mlir_backend._compiler.targets.base import entry_symbol
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -81,6 +82,14 @@ def _dump_if(enabled: bool, label: str, module: ir.Module) -> None:
     if enabled:
         print(f"=== {label} ===", flush=True)
         print(module, flush=True)
+
+
+def _rename_entry(module: ir.Module, entry: str) -> None:
+    symbol = entry_symbol(entry)
+    with module.context:
+        table = ir.SymbolTable(module.operation)
+        table.set_symbol_name(table[entry], symbol)
+        ir.SymbolTable.replace_all_symbol_uses(entry, symbol, module.operation)
 
 
 def inline_module(module: ir.Module) -> ir.Module:
@@ -135,7 +144,9 @@ class CompiledEntry:
 
     def __post_init__(self) -> None:
         # The ctypes callable of the packed C interface, looked up once.
-        object.__setattr__(self, "_func", self.runner.engine.lookup(self.name))
+        object.__setattr__(
+            self, "_func", self.runner.engine.lookup(entry_symbol(self.name))
+        )
         object.__setattr__(self, "_static", _StaticCall.build(self.args))
         object.__setattr__(self, "_native", self._native_call())
         object.__setattr__(self, "arg_names", tuple(arg.name for arg in self.args))
@@ -594,6 +605,7 @@ def _inline_and_lower(
     with _stage("inlining"):
         inline_module(module)
     _dump_if(debug.dump_pre_lowering, "MLIR before lighthouse lowering", module)
+    _rename_entry(module, entry)
     until = "" if target.is_full(stop_at) else f" up to '{stop_at}'"
     with _stage(f"lowering with the lighthouse '{pipeline}' pipeline{until}"):
         lowered = _lower(module, entry, target, pipeline, stop_at)
@@ -614,7 +626,7 @@ def _lower(
     applied there."""
     # Loads dialects into the context that all modules share.
     with compile_lock(), module.context, ir.Location.unknown():
-        lowering = target.lowering(module, entry, pipeline, stop_at)
+        lowering = target.lowering(module, entry_symbol(entry), pipeline, stop_at)
         timeout = compile_timeout()
         if timeout is None or "fork" not in multiprocessing.get_all_start_methods():
             lowered = lowering.apply(module)

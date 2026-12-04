@@ -51,6 +51,20 @@ class Lowering(Protocol):
     def apply(self, module: ir.Module) -> ir.Module: ...
 
 
+_ENTRY_PREFIX = "helion_kernel_"
+
+
+def entry_symbol(kernel: str) -> str:
+    """The symbol of a compiled kernel. Its code calls C functions by name (``exp``,
+    ``memcpy``), and a kernel may have the same one."""
+    return _ENTRY_PREFIX + kernel
+
+
+def kernel_name(symbol: str) -> str:
+    """The kernel of an :func:`entry_symbol`, for messages."""
+    return symbol.removeprefix(_ENTRY_PREFIX)
+
+
 class MLIRTarget(abc.ABC):
     """A device the MLIR backend compiles kernels for.
 
