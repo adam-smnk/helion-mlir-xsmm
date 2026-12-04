@@ -22,6 +22,7 @@ from typing import Callable
 import torch
 from torch.overrides import TorchFunctionMode
 
+from .support.compile_lock import compile_lock
 from .support.einsum_spec import build_contract_spec
 from .support.einsum_spec import is_contractible
 
@@ -152,12 +153,14 @@ def _should_capture(equation: str, operands: list[torch.Tensor]) -> bool:
 
 
 def install_trace_mode() -> None:
-    """Patch Helion's device-IR lowering to trace under :class:`TraceMode`."""
+    """Patch Helion's device-IR lowering to trace under :class:`TraceMode`, one kernel at
+    a time (``compile_lock``)."""
     from helion._compiler.aten_lowering import aten_lowering_dispatch
     from helion._compiler.aten_lowering import register_lowering
     from helion._compiler.kernel_compiler import KernelCompiler
     from helion.language._decorators import device_func_replacement
     from helion.language._decorators import get_device_func_replacement
+    from helion.runtime.kernel import BoundKernel
 
     if getattr(KernelCompiler, "_helion_mlir_trace_mode_patched", False):
         return
@@ -172,6 +175,16 @@ def install_trace_mode() -> None:
         widened = _scan_in_int64(get_device_func_replacement(function))
         device_func_replacement(function)(widened)
 
+    # Around all of what it patches in torch for a trace, not only the trace.
+    original_init = BoundKernel.__init__
+
+    @functools.wraps(original_init)
+    def _init(self: BoundKernel, *args: object, **kwargs: object) -> None:
+        # For other backends as well: their traces would get into ours.
+        with compile_lock():
+            original_init(self, *args, **kwargs)
+
+    BoundKernel.__init__ = _init
     original_lower = KernelCompiler.lower
 
     def _lower(self: KernelCompiler, hf: object) -> None:

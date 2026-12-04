@@ -57,6 +57,7 @@ from .lowering import build_phase_body
 from .lowering import lower_node
 from .support import MLIRBackendError
 from .support import torch_dtype_to_mlir
+from .support.compile_lock import compile_lock
 
 if TYPE_CHECKING:
     from helion._compiler.compile_environment import CompileEnvironment
@@ -69,8 +70,13 @@ if TYPE_CHECKING:
 log = logging.getLogger(__name__)
 
 
-@functools.cache
 def _get_shared_mlir_context() -> ir.Context:
+    with compile_lock():
+        return _shared_mlir_context()
+
+
+@functools.cache
+def _shared_mlir_context() -> ir.Context:
     """The process-wide ``mlir.ir.Context``, created on first use.
 
     Creating and destroying contexts per compile races their background thread
@@ -118,7 +124,7 @@ class MLIRModuleBuilder:
         try:
             ctx = _get_shared_mlir_context()
 
-            with ir.Location.unknown(ctx):
+            with compile_lock(), ir.Location.unknown(ctx):
                 module = ir.Module.create()
                 self.context.mlir_module = module
                 self.context.mlir_context = ctx

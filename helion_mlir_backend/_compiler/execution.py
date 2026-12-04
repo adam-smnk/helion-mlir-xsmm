@@ -15,6 +15,7 @@ from __future__ import annotations
 
 from collections import OrderedDict
 from contextlib import contextmanager
+from contextlib import suppress
 import ctypes
 from dataclasses import dataclass
 import functools
@@ -28,8 +29,10 @@ import operator
 import os
 import pickle
 import signal
+import sys
 import tempfile
 import threading
+import time
 from typing import TYPE_CHECKING
 import warnings
 
@@ -40,6 +43,7 @@ import torch
 
 from helion_mlir_backend._compiler import native
 from helion_mlir_backend._compiler.mlir.in_place import update_carried_values_in_place
+from helion_mlir_backend._compiler.mlir.support.compile_lock import compile_lock
 from helion_mlir_backend._compiler.mlir.support.debug import LOWERING_LOG_ATTR
 from helion_mlir_backend._compiler.mlir.support.debug import LOWERING_WARNINGS_ATTR
 from helion_mlir_backend._compiler.mlir.support.debug import DebugOptions
@@ -69,6 +73,8 @@ _JIT_CACHE: OrderedDict[tuple[str, str, str, bool, str, str], CompiledEntry] = (
     OrderedDict()
 )
 _JIT_CACHE_SIZE = 128
+
+_FORK_RETRY_SECONDS = 5.0
 
 
 def _dump_if(enabled: bool, label: str, module: ir.Module) -> None:
@@ -517,7 +523,8 @@ def compile_entry(
         repr(indices),
     )
     if (compiled := _JIT_CACHE.get(key)) is not None:
-        _JIT_CACHE.move_to_end(key)
+        with suppress(KeyError):  # another thread may have evicted it
+            _JIT_CACHE.move_to_end(key)
         return compiled
     compiled = _compile_entry(
         module, entry, target, pipeline, stop_at, debug, read_order, indices
@@ -605,7 +612,8 @@ def _lower(
     in a forked process under the compile timeout: native passes cannot be
     interrupted, only killed with their process. The lowering is built here and
     applied there."""
-    with module.context, ir.Location.unknown():
+    # Loads dialects into the context that all modules share.
+    with compile_lock(), module.context, ir.Location.unknown():
         lowering = target.lowering(module, entry, pipeline, stop_at)
         timeout = compile_timeout()
         if timeout is None or "fork" not in multiprocessing.get_all_start_methods():
@@ -621,10 +629,7 @@ def _lower(
             args=(target, lowering, module, sender, stderr.fileno()),
             daemon=True,
         )
-        with warnings.catch_warnings():
-            # The child uses only the module's context, which runs no threads.
-            warnings.filterwarnings("ignore", "This process .* is multi-threaded")
-            child.start()
+        _start(child)
         sender.close()
         error: Exception | None = None
         died = False
@@ -658,6 +663,28 @@ def _lower(
         log.warning("%s", line)
     _warn_from_lowering(lowered)
     return lowered
+
+
+def _start(child: multiprocessing.Process) -> None:
+    """Start the forked ``child``. filelock (which torch loads) refuses a fork while
+    another thread forks or opens or closes a lock. Forks of this module wait for each
+    other, others are waited for a while."""
+    deadline = time.monotonic() + _FORK_RETRY_SECONDS
+    while True:
+        try:
+            # The filters are the process's: changed and restored under the lock.
+            with compile_lock(), warnings.catch_warnings():
+                # The child uses only the module's context, which runs no threads.
+                warnings.filterwarnings("ignore", "This process .* is multi-threaded")
+                # A refusal here comes before ``start`` opens pipes, which it would leave open.
+                sys.audit("os.fork")
+                child.start()
+            return
+        except RuntimeError as error:
+            refused = str(error).startswith("os.fork is unsafe while filelock")
+            if not refused or time.monotonic() > deadline:
+                raise
+        time.sleep(0.001)
 
 
 def _take_lowering_log(module: ir.Module) -> list[str]:

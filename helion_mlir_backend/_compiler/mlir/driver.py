@@ -29,6 +29,7 @@ from .analysis.signature import scalar_indices
 from .codegen import MLIRModuleBuilder
 from .host_code import build_host_function
 from .support import UnsupportedOperationError
+from .support.compile_lock import compile_lock
 from .support.debug import PIPELINE_CONFIG_KEY
 
 if TYPE_CHECKING:
@@ -111,7 +112,7 @@ def compile_kernel(
     mlir_target = resolve_target(env.device, target)
     if pipeline is None:
         pipeline = config.get(PIPELINE_CONFIG_KEY)
-    with env:
+    with compile_lock(), env:
         builder = MLIRModuleBuilder(hf, config, env)
         module = builder.build()
         host_function = build_host_function(
@@ -122,7 +123,7 @@ def compile_kernel(
             for name in builder.context.signature.refs
         }
     mlir_target.configure(module, config)
-    with env:
+    with compile_lock(), env:
         order = read_order(hf, builder.context.signature, builder.context)
         indices = scalar_indices(hf, builder.context.signature)
     entry = compile_entry(
