@@ -123,9 +123,10 @@ def test_tensor_state(kernel, reference, make_args) -> None:
 
 
 def test_unpartitioned_write_runs_the_grid_sequentially() -> None:
+    """Along the dims whose iterations share what they store, inside of the others."""
     text = str(generate_mlir(row_broadcast_per_column_tile, [torch.randn(16, 16)]))
-    assert "scf.forall" not in text
-    assert text.count("scf.for ") == 2
+    assert text.count("scf.forall (") == 1
+    assert text.count("scf.for ") == 1
 
 
 def test_full_tile_store_needs_no_insert_after_canonicalize() -> None:

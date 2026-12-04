@@ -1,5 +1,6 @@
-"""Loops: one ``scf.forall`` (or a sequential ``scf.for`` nest) per root graph,
-one ``scf.for`` per block id of a nested ``_for_loop``.
+"""Loops: one ``scf.forall`` per root graph over its leading loops whose iterations own
+what they store, and an ``scf.for`` for each of the others inside of it; one ``scf.for``
+per block id of a nested ``_for_loop``.
 
 Written host tensors are threaded as SSA values (``tensor_state``): a forall
 iteration works on its owned region of each written tensor and inserts it back
@@ -26,6 +27,7 @@ from ..analysis.geometry import LoopBounds
 from ..analysis.geometry import loop_block_ids
 from ..analysis.tensor_effects import accessed_tensor
 from ..analysis.tensor_positions import is_tensor_position
+from ..analysis.tensor_positions import stores_where_tensors_say
 from ..support import NodeLoweringError
 from ..support import UnsupportedOperationError
 from . import emit
@@ -49,6 +51,9 @@ if TYPE_CHECKING:
     from ..build_context import BuildContext
 
 log = logging.getLogger(__name__)
+
+_GridLoop = tuple[int, LoopBounds, "int | ir.Value"]
+"""A grid dim's block id, bounds and trip count."""
 
 
 def build_phase_body(
@@ -79,7 +84,8 @@ _KEEP_ZERO_AFTER = (
 
 
 def _lower_root(ctx: BuildContext, graph_id: int, grid_ids: list[int]) -> None:
-    """Parallel ``scf.forall`` if each iteration writes disjoint regions, else sequential."""
+    """A parallel ``scf.forall`` over the leading loops whose iterations write disjoint
+    regions, the others in sequence inside; all in sequence if the first isn't one."""
     if len(set(grid_ids)) != len(grid_ids):
         raise UnsupportedOperationError(
             "nested tile loops of one block size",
@@ -104,15 +110,7 @@ def _lower_root(ctx: BuildContext, graph_id: int, grid_ids: list[int]) -> None:
 
     names = list(ctx.effects.writes(graph_id))
     accesses = ctx.effects.accesses(graph_id)
-    owned = {
-        name: owned_dims(
-            ctx,
-            [node for node in accesses if accessed_tensor(node) == name],
-            ir.RankedTensorType(ctx.tensors.value(name).type).rank,
-            grid_ids,
-        )
-        for name in names
-    }
+    owned = {name: _owned(ctx, name, accesses, grid_ids) for name in names}
     unowned = [
         (name, block_id)
         for name in names
@@ -120,15 +118,82 @@ def _lower_root(ctx: BuildContext, graph_id: int, grid_ids: list[int]) -> None:
         if block_id not in {dim.block_id for dim in owned[name].values()}
     ]
     graph = ctx.host_function.device_ir.graphs[graph_id].graph
+    loops = list(zip(grid_ids, bounds, trips, strict=True))
     if not unowned:
-        _emit_forall(ctx, graph, grid_ids, bounds, trips, names, owned)
+        _emit_forall(ctx, graph, loops, [], names, owned)
         return
-    log.debug(
-        "root graph %d runs sequentially: %s is not partitioned by block_id %d",
-        graph_id,
-        *unowned[0],
+    # The leading loops whose iterations own all they store run in parallel, the others
+    # in sequence inside, as ordered: an owned loop further in would have to move out.
+    shared_ids = {block_id for _, block_id in unowned}
+    count = next(i for i, block_id in enumerate(grid_ids) if block_id in shared_ids)
+    if count:
+        parallel, inner = loops[:count], loops[count:]
+        regions = {
+            name: _owned(ctx, name, accesses, grid_ids[:count]) for name in names
+        }
+        _emit_forall(ctx, graph, parallel, inner, names, regions)
+        return
+    _report_sequential(ctx, accesses, trips, unowned[0][0])
+    _emit_sequential(ctx, graph, loops, names)
+
+
+def _any_store_where_tensors_say(
+    ctx: BuildContext, accesses: list[torch.fx.Node]
+) -> bool:
+    return any(
+        stores_where_tensors_say(ctx.host_function, node, ctx.tensor_bounds)
+        for node in accesses
     )
-    _emit_sequential(ctx, graph, grid_ids, bounds, trips, names)
+
+
+_reported_sequential: set[tuple[str, str]] = set()
+"""Kernels and tensors warned about, so that one compiled for many configs warns once."""
+
+
+def _report_sequential(
+    ctx: BuildContext,
+    accesses: list[torch.fx.Node],
+    trips: list[int | ir.Value],
+    name: str,
+) -> None:
+    """Say that a grid loop runs on one thread because its iterations don't own what
+    they store in host tensor ``name``: a warning, unless the loop has one iteration or
+    stores at positions read from a tensor, whose order the kernel asks for."""
+    if all(trip == 1 for trip in trips):
+        return
+    kernel = ctx.host_function.name
+    if _any_store_where_tensors_say(ctx, accesses):
+        log.info(
+            "%s: the grid loop runs on one thread: it stores in '%s' at positions read "
+            "from a tensor",
+            kernel,
+            name,
+        )
+        return
+    if (kernel, name) in _reported_sequential:
+        return
+    _reported_sequential.add((kernel, name))
+    log.warning(
+        "%s: the grid loop runs on one thread, not in parallel: '%s' isn't indexed so "
+        "that each iteration has its own part of it. Index a dim of it with every grid "
+        "index itself (a tile, its .begin or .id, or the hl.grid index), in the same "
+        "form in all its loads and stores; for one element per tile that is tile.id, "
+        "not tile.begin // size. If only some loops can, they run in parallel where "
+        "they are the first ones",
+        kernel,
+        name,
+    )
+
+
+def _owned(
+    ctx: BuildContext, name: str, accesses: list[torch.fx.Node], grid_ids: list[int]
+) -> dict[int, OwnedDim]:
+    return owned_dims(
+        ctx,
+        [node for node in accesses if accessed_tensor(node) == name],
+        ir.RankedTensorType(ctx.tensors.value(name).type).rank,
+        grid_ids,
+    )
 
 
 def _trip_count(bound: LoopBounds) -> int | ir.Value:
@@ -155,12 +220,13 @@ def _trip_count(bound: LoopBounds) -> int | ir.Value:
 def _emit_forall(
     ctx: BuildContext,
     graph: torch.fx.Graph,
-    grid_ids: list[int],
-    bounds: list[LoopBounds],
-    trips: list[int | ir.Value],
+    loops: list[_GridLoop],
+    inner: list[_GridLoop],
     names: list[str],
     owned: dict[str, dict[int, OwnedDim]],
 ) -> None:
+    """``loops`` in parallel; in each iteration the ``inner`` ones, in sequence."""
+    grid_ids, bounds, trips = (list(column) for column in zip(*loops, strict=True))
     rank = len(grid_ids)
     forall = scf_d.ForallOp(
         [0] * rank,
@@ -183,7 +249,7 @@ def _emit_forall(
         partial = [
             block_id for block_id in grid_ids if block_id in ctx.block_id_to_valid
         ]
-        values = _lower_tile(ctx, graph, region_values, owned, partial)
+        values = _lower_tile(ctx, graph, inner, region_values, owned, partial)
         in_parallel = scf_d.InParallelOp()
         with ir.InsertionPoint(in_parallel.block):
             for name, value in zip(names, values, strict=True):
@@ -195,6 +261,7 @@ def _emit_forall(
 def _lower_tile(
     ctx: BuildContext,
     graph: torch.fx.Graph,
+    inner: list[_GridLoop],
     region_values: dict[str, ir.Value],
     owned: dict[str, dict[int, OwnedDim]],
     partial: list[int],
@@ -210,7 +277,7 @@ def _lower_tile(
     if not partial:
         for name, value in region_values.items():
             ctx.tensors.bind(name, value, owned[name])
-        ctx.lower_graph(graph)
+        _emit_sequential(ctx, graph, inner, list(region_values))
         return [ctx.tensors.value(name) for name in region_values]
     block_id, rest = partial[0], partial[1:]
     valid = ctx.block_id_to_valid[block_id]
@@ -232,7 +299,7 @@ def _lower_tile(
             name: _cast_dims(value, owned[name], block_id, tile, valid)
             for name, value in region_values.items()
         }
-        results = _lower_tile(ctx, graph, full_values, owned, rest)
+        results = _lower_tile(ctx, graph, inner, full_values, owned, rest)
         scf_d.YieldOp(
             [
                 tensor_d.CastOp(value.type, result).result
@@ -243,7 +310,7 @@ def _lower_tile(
         )
     ctx.block_id_to_valid[block_id] = valid
     with ir.InsertionPoint(if_op.else_block):
-        scf_d.YieldOp(_lower_tile(ctx, graph, region_values, owned, rest))
+        scf_d.YieldOp(_lower_tile(ctx, graph, inner, region_values, owned, rest))
     return list(if_op.results)
 
 
@@ -307,27 +374,26 @@ def _region_size(value: ir.Value, dim: int) -> ir.Value | None:
 def _emit_sequential(
     ctx: BuildContext,
     graph: torch.fx.Graph,
-    grid_ids: list[int],
-    bounds: list[LoopBounds],
-    trips: list[int | ir.Value],
+    loops: list[_GridLoop],
     names: list[str],
-    level: int = 0,
 ) -> None:
-    """One ``scf.for`` per grid dim carrying the full written tensors."""
-    if level == len(grid_ids):
+    """One ``scf.for`` per grid dim carrying the written tensors (their regions in a
+    parallel loop)."""
+    if not loops:
         ctx.lower_graph(graph)
         return
+    (block_id, bound, trip), *rest = loops
     for_op = scf_d.ForOp(
         ctx.index_const(0),
-        ctx.as_index(trips[level]),
+        ctx.as_index(trip),
         ctx.index_const(1),
         iter_args=[ctx.tensors.value(name) for name in names],
     )
     with ir.InsertionPoint(for_op.body):
-        _bind_grid_iv(ctx, grid_ids[level], bounds[level], for_op.induction_variable)
+        _bind_grid_iv(ctx, block_id, bound, for_op.induction_variable)
         for name, arg in zip(names, for_op.inner_iter_args, strict=True):
             ctx.tensors.rebind(name, arg)
-        _emit_sequential(ctx, graph, grid_ids, bounds, trips, names, level + 1)
+        _emit_sequential(ctx, graph, rest, names)
         scf_d.YieldOp([ctx.tensors.value(name) for name in names])
     for name, result in zip(names, for_op.results, strict=True):
         ctx.tensors.rebind(name, result)

@@ -4,6 +4,7 @@ skipped and a load takes the nearest element, as in Helion's reference mode."""
 
 from __future__ import annotations
 
+import re
 from typing import TYPE_CHECKING
 from unittest import mock
 
@@ -679,6 +680,17 @@ def test_runtime_shape_of_a_read_modify_write_of_rows() -> None:
         v, x = torch.randn(lanes, 9), torch.randn(rows, 9)
         expected = x.index_add(0, idx, v)
         assert torch.equal(add_rows(idx, v, x), expected)
+
+
+# --- the generated code -------------------------------------------------------------------
+
+
+def test_rows_run_in_parallel() -> None:
+    idx, v = torch.zeros(70, 20, dtype=torch.int64), torch.zeros(70, 20)
+    text = str(generate_mlir(put_in_row, [idx, v, torch.zeros(70, 40)]))
+    assert re.search(r"scf\.forall \(%arg\d+\) in \(70\)", text)
+    text = str(generate_mlir(put, [idx[0], v[0], torch.zeros(40)]))
+    assert "scf.forall" not in text
 
 
 # --- refused --------------------------------------------------------------------------------
