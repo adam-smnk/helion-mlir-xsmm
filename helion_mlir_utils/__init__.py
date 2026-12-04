@@ -2,6 +2,10 @@
 
 from __future__ import annotations
 
+from .conv import ConvCache
+from .conv import conv_layer
+from .conv import conv_nd
+from .conv import correlation
 from .depthwise import depthwise_nd
 from .depthwise import supports_depthwise
 from .elementwise import leaky_relu
@@ -51,11 +55,15 @@ from .window import pad_nd
 __all__ = [
     "CACHE_PREPACKED_WEIGHTS_ENV",
     "AffineLinearCache",
+    "ConvCache",
     "LinearCache",
     "avg_pool_nd",
     "bmm",
     "cache_prepacked_weights",
     "column_sum",
+    "conv_layer",
+    "conv_nd",
+    "correlation",
     "cumprod",
     "cumsum",
     "depthwise_nd",
