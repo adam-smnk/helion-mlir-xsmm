@@ -158,6 +158,8 @@ Pipeline:
   ## Fills and copies that bufferization made, too large for one vector, in chunks: the
   ## next step vectorizes them whole.
   - schedule: "helion_transforms.py[gen=split_large_moves]"
+  # Copies of partial tiles must not lose other uses of the tile's buffer in the next step.
+  - schedule: "helion_transforms.py[gen=keep_partial_copies]"
   - schedule: "vectorization.py[gen=vectorize_all]"
   # Ops of runtime shape without evident bounds stay linalg until here.
   - pass: "func.func(convert-linalg-to-loops)"

@@ -20,6 +20,7 @@ from .fold_pad_unit_inserts import fold_pad_unit_inserts
 from .forward_rows import forward_rows
 from .hoist_allocas import hoist_allocas
 from .hoist_invariant_scalars import hoist_invariant_scalars
+from .keep_partial_copies import keep_partial_copies
 from .legalize_for_llvm import legalize_for_llvm
 from .loop_bounds import loop_bounds
 from .lower_bf16 import lower_bf16
@@ -71,6 +72,7 @@ __all__ = [
     "forward_rows",
     "hoist_allocas",
     "hoist_invariant_scalars",
+    "keep_partial_copies",
     "legalize_for_llvm",
     "loop_bounds",
     "lower_bf16",
