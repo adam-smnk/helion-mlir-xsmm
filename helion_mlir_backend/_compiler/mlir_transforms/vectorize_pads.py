@@ -2,13 +2,16 @@
 into, and vectorize_all's copy forwarding (upstream
 ``LinalgCopyVTRForwardingPattern``) reads past the copy with poison padding. As
 a vector read of the pad's source with the pad value past its end, written into
-an empty tensor, there is no such copy."""
+an empty tensor, there is no such copy. A large static pad is read row by row. Those of
+rows too wide for a vector stay, and ``split_large_moves`` takes their fills and copies
+apart, which the forwarding doesn't match then."""
 
 import math
 
 from mlir import ir
 from mlir.dialects import arith
 from mlir.dialects import ext
+from mlir.dialects import scf
 from mlir.dialects import tensor
 from mlir.dialects import transform
 from mlir.dialects import vector
@@ -16,11 +19,77 @@ from mlir.dialects.transform import DiagnosedSilenceableFailure
 
 from .dialect import HelionTransformDialect
 from .dialect import transform_op
+from .utils import MAX_ROW_ELEMENTS
 from .utils import MAX_VECTOR_ELEMENTS
 from .utils import dim_bound
 from .utils import pad_amount
 from .utils import pad_value
 from .utils import payload_ops
+
+
+def _by_rows(pad: tensor.PadOp, padding: ir.Value) -> ir.Value:
+    """The ``pad`` of static result, its source may be a partial tile, in loops over its
+    outer dims around vectors of the inner ones, of at most ``MAX_ROW_ELEMENTS``
+    (``_row_dims``): the source's rows with the padding past their end, then rows of
+    padding. LLVM takes long on it as one vector."""
+    result_type = ir.RankedTensorType(pad.result.type)
+    source_type = ir.RankedTensorType(pad.source.type)
+    shape, rank = result_type.shape, result_type.rank
+    inner = _row_dims(shape)
+    outer = rank - inner
+    row_type = ir.VectorType.get(shape[outer:], result_type.element_type)
+    identity = ir.AffineMap.get_minor_identity(rank, inner)
+    in_bounds = [source_type.shape[dim] == shape[dim] for dim in range(outer, rank)]
+    index = ir.IndexType.get()
+    zero = arith.ConstantOp(index, 0).result
+    one = arith.ConstantOp(index, 1).result
+    # Rows of the source per outer dim, of a partial tile a runtime number.
+    sizes = [
+        tensor.DimOp(pad.source, arith.ConstantOp(index, dim)).result
+        if source_type.is_dynamic_dim(dim)
+        else arith.ConstantOp(index, source_type.shape[dim]).result
+        for dim in range(outer)
+    ]
+    padded_row = vector.BroadcastOp(row_type, padding).result
+
+    def rows(into: ir.Value, position: list[ir.Value], real: bool) -> ir.Value:
+        dim = len(position)
+        if dim == outer:
+            at = position + [zero] * inner
+            row = padded_row
+            if real:
+                row = vector.TransferReadOp(
+                    row_type, pad.source, at, identity, padding, in_bounds
+                ).result
+            return vector.TransferWriteOp(
+                result_type, row, into, at, identity, [True] * inner
+            ).result
+        end = arith.ConstantOp(index, shape[dim]).result
+        loops = [(zero, end, False)]
+        if real and source_type.shape[dim] == shape[dim]:
+            loops = [(zero, end, True)]
+        elif real:
+            loops = [(zero, sizes[dim], True), (sizes[dim], end, False)]
+        for start, stop, inside in loops:
+            loop = scf.ForOp(start, stop, one, [into])
+            with ir.InsertionPoint(loop.body):
+                at = [*position, loop.induction_variable]
+                scf.YieldOp([rows(loop.inner_iter_args[0], at, inside)])
+            into = loop.results[0]
+        return into
+
+    return rows(tensor.EmptyOp(shape, result_type.element_type).result, [], True)
+
+
+def _row_dims(shape: list[int]) -> int:
+    """The inner dims a vector of at most ``MAX_ROW_ELEMENTS`` covers, 0 if none."""
+    dims, elements = 0, 1
+    for size in reversed(shape):
+        elements *= size
+        if elements > MAX_ROW_ELEMENTS:
+            break
+        dims += 1
+    return dims
 
 
 def _vectorize(pad: tensor.PadOp, rewriter: transform.TransformRewriter) -> None:
@@ -30,15 +99,19 @@ def _vectorize(pad: tensor.PadOp, rewriter: transform.TransformRewriter) -> None
     rank = result_type.rank
     # A runtime extent is read up to its bound, masked past the tensor's end.
     shape = [dim_bound(pad.result, dim) for dim in range(rank)]
-    if None in shape or (
-        not result_type.has_static_shape and math.prod(shape) > MAX_VECTOR_ELEMENTS
-    ):
+    if None in shape:
         return
+    large = math.prod(shape) > MAX_VECTOR_ELEMENTS
+    if large and not (result_type.has_static_shape and _row_dims(shape)):
+        return
+    source_shape = ir.RankedTensorType(pad.source.type).shape
     with ir.InsertionPoint(pad), pad.location:
         padding = pad_value(pad)
         if padding is None:
             return
-        source_shape = ir.RankedTensorType(pad.source.type).shape
+        if large:
+            rewriter.replace_op(pad, [_by_rows(pad, padding)])
+            return
         identity = ir.AffineMap.get_minor_identity(rank, rank)
         index = ir.IndexType.get()
         origin = [arith.ConstantOp(index, 0).result] * rank

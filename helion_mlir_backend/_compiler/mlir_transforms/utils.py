@@ -21,6 +21,9 @@ if TYPE_CHECKING:
 # Largest vector, in elements, ops are vectorized to: LLVM takes many seconds on
 # large vectors and on odd-width masked ones.
 MAX_VECTOR_ELEMENTS = 4096
+# Elements of the widest row moved as one vector in a loop: LLVM takes the vector for one
+# cheap instruction, unrolls the loop, and needs minutes for the many wide moves.
+MAX_ROW_ELEMENTS = 1024
 # Tile size of runtime extents without an evident bound, of odd runtime bounds, and
 # of all extents of ops whose vectors would exceed MAX_VECTOR_ELEMENTS.
 _TILE = 32
@@ -106,6 +109,16 @@ def is_operand_pack(op: ir.OpView) -> bool:
         return False
     uses = list(op.results[0].uses)
     return bool(uses) and all(is_contraction_input(use) for use in uses)
+
+
+def is_strided(side: ir.Type) -> bool:
+    """Whether ``side`` is a ranked memref of identity or strided layout."""
+    if not isinstance(side, ir.MemRefType):
+        return False
+    side = ir.MemRefType(side)
+    return isinstance(
+        side.layout, ir.StridedLayoutAttr
+    ) or side.affine_map == ir.AffineMap.get_identity(side.rank)
 
 
 def bits(element_type: ir.Type) -> int:

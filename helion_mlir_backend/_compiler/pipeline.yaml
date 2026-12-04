@@ -140,6 +140,9 @@ Pipeline:
   # it (outer tiles of several blocks): left in the erased loop, they abort the rewrite.
   - pass: "loop-invariant-code-motion"
   - schedule: "vectorization.py[gen=x86_vectorization]"
+  ## Fills and copies that bufferization made, too large for one vector, in chunks: the
+  ## next step vectorizes them whole.
+  - schedule: "helion_transforms.py[gen=split_large_moves]"
   - schedule: "vectorization.py[gen=vectorize_all]"
   # Ops of runtime shape without evident bounds stay linalg until here.
   - pass: "func.func(convert-linalg-to-loops)"

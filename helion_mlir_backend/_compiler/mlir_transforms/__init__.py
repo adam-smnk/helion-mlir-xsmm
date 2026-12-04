@@ -36,6 +36,7 @@ from .sink_copies_into_branches import sink_copies_into_branches
 from .split_bf16_loads import split_bf16_loads
 from .split_contraction_operands import split_contraction_operands
 from .split_copies import split_copies
+from .split_large_moves import split_large_moves
 from .split_transfers import split_transfers
 from .tile_sizes import tile_sizes
 from .unmask_contractions import unmask_contractions
@@ -77,6 +78,7 @@ __all__ = [
     "split_bf16_loads",
     "split_contraction_operands",
     "split_copies",
+    "split_large_moves",
     "split_transfers",
     "tile_sizes",
     "unmask_contractions",

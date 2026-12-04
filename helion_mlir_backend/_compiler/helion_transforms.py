@@ -532,3 +532,15 @@ def legalize_for_llvm() -> ir.Module:
 
         transform.yield_()
     return schedule
+
+
+def split_large_moves() -> ir.Module:
+    """Schedule: every function's static fills and copies too large for one vector in
+    chunks of their rows."""
+    ht.HelionTransformDialect.load()
+    with schedule_boilerplate() as (schedule, named_seq):
+        funcs = lh_transform.match_op(named_seq.bodyTarget, "func.func")
+        ht.split_large_moves(funcs)
+        lh_transform.cleanup(named_seq.bodyTarget)
+        transform.yield_()
+    return schedule
