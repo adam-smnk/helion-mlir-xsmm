@@ -253,6 +253,18 @@ def lower_bf16() -> ir.Module:
     return schedule
 
 
+def broadcast_reduced_scalars() -> ir.Module:
+    """Schedule: every constant or scalar that a function's ``linalg.generic``
+    reduces read from a tensor over the reduced loops; the vectorizer would combine it
+    once."""
+    ht.HelionTransformDialect.load()
+    with schedule_boilerplate() as (schedule, named_seq):
+        funcs = lh_transform.match_op(named_seq.bodyTarget, "func.func")
+        ht.broadcast_reduced_scalars(funcs)
+        transform.yield_()
+    return schedule
+
+
 def split_contraction_operands() -> ir.Module:
     """Schedule: every function's contraction operands computed in the body
     of a ``linalg.generic`` (e.g. fused ``exp`` or bf16 rounding), which the

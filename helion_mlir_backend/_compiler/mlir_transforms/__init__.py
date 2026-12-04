@@ -5,6 +5,7 @@ The op modules are imported before the dialect is loaded: a Python-defined
 dialect only registers the ops defined before it is loaded."""
 
 from .align_operand_rows import align_operand_rows
+from .broadcast_reduced_scalars import broadcast_reduced_scalars
 from .clamp_loops_to_buffers import clamp_loops_to_buffers
 from .copy_overwritten_sources import copy_overwritten_sources
 from .dialect import HelionTransformDialect
@@ -58,6 +59,7 @@ __all__ = [
     "OVERWRITTEN_ATTR_NAME",
     "HelionTransformDialect",
     "align_operand_rows",
+    "broadcast_reduced_scalars",
     "clamp_loops_to_buffers",
     "copy_overwritten_sources",
     "drop_contraction_read_unit_dims",

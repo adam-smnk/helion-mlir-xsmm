@@ -1560,8 +1560,140 @@ def test_split_contraction_operands_runtime_shape() -> None:
     assert _contract_inputs(raised) == "tensor<?x8xf32>, tensor<8x16xf32>"
 
 
+def test_split_contraction_operands_moves_signs_of_the_product() -> None:
+    # -(a * b) = (-a) * b, below a cast; |a * b| = |a| * |b|.
+    body = """    %xe = arith.extf %x : bf16 to f32
+    %ye = arith.extf %y : bf16 to f32
+    %m = arith.mulf %xe, %ye : f32
+    %n = arith.negf %m : f32
+    %r = arith.addf %acc, %n : f32"""
+    split, raised = _split_and_raise(_contraction(body, a="bf16", b="bf16"))
+    assert split.count("arith.negf %in : bf16") == split.count("arith.negf") == 1
+    assert _contract_inputs(raised) == "tensor<4x8xbf16>, tensor<8x16xbf16>"
+    split, raised = _split_and_raise(
+        _contraction(body.replace("arith.negf", "math.absf"), a="bf16", b="bf16")
+    )
+    assert split.count("math.absf %in : bf16") == split.count("math.absf") == 2
+    assert _contract_inputs(raised) == "tensor<4x8xbf16>, tensor<8x16xbf16>"
+
+
+_PRODUCT = "    %m = arith.mulf %x, %y : f32\n"
+_UNARY_BODIES = {
+    "product": "%n = math.exp %m : f32\n %r = arith.addf %acc, %n : f32",
+    "product_after_sign": """%s = arith.negf %m : f32
+    %n = math.exp %s : f32
+    %r = arith.addf %n, %acc : f32""",
+    "product_before_sign": """%s = math.exp %m : f32
+    %n = arith.negf %s : f32
+    %r = arith.addf %n, %acc : f32""",
+    "accumulator": "%n = math.absf %acc : f32\n %r = arith.addf %n, %m : f32",
+    "result": "%n = arith.addf %acc, %m : f32\n %r = arith.negf %n : f32",
+}
+
+
+@pytest.mark.parametrize("shape", ["static", "runtime", "unit_dims"])
+@pytest.mark.parametrize("case", _UNARY_BODIES)
+def test_split_contraction_operands_splits_the_product(case: str, shape: str) -> None:
+    source = _contraction(_PRODUCT + _UNARY_BODIES[case])
+    if shape == "runtime":
+        source = source.replace("tensor<4x", "tensor<?x")
+    elif shape == "unit_dims":
+        source = source.replace("-> (m, k)>", "-> (m, 0, k)>")
+        source = source.replace("tensor<4x8x", "tensor<4x1x8x")
+    split, raised = _split_and_raise(source)
+    ops = ["math.exp", "math.absf", "arith.negf"]
+    for op in ops:
+        assert raised.count(op) + raised.count(f"<{op[5:]}>") == source.count(op)
+    assert "linalg.contract" not in raised and "linalg.matmul" not in raised
+    size = "?" if shape == "runtime" else "4"
+    assert f"tensor<{size}x16x8xf32>" in split
+
+
+def test_split_contraction_operands_of_operands_with_unit_dims() -> None:
+    # As x[:, None, :].exp() * y[None, :, :]: projected permutations once the raising's
+    # schedule has folded the unit dims.
+    source = _contraction(_EXP_A + _MUL_ADD.replace("%x, %y", "%e, %y"))
+    source = source.replace("-> (m, k)>", "-> (m, 0, k)>")
+    source = source.replace("tensor<4x8x", "tensor<4x1x8x")
+    split, _ = _split_and_raise(source)
+    assert "outs(%0 : tensor<4x1x8xf32>)" in split
+
+
+_ROWS_TIMES_VECTOR = """
+func.func @f(%x: tensor<4x16xf32>, %c: tensor<16xf32>, %init: tensor<16xf32>)
+    -> tensor<16xf32> {
+  %0 = linalg.generic {
+      indexing_maps = [affine_map<(k, n) -> (k, n)>, affine_map<(k, n) -> (n)>,
+                       affine_map<(k, n) -> (n)>],
+      iterator_types = ["reduction", "parallel"]}
+      ins(%x, %c : tensor<4x16xf32>, tensor<16xf32>) outs(%init : tensor<16xf32>) {
+  ^bb0(%a: f32, %b: f32, %acc: f32):
+    %m = arith.mulf %a, %b : f32
+    %r = arith.addf %acc, %m : f32
+    linalg.yield %r : f32
+  } -> tensor<16xf32>
+  return %0 : tensor<16xf32>
+}
+"""
+
+
+def test_split_contraction_operands_of_a_dim_of_one_operand() -> None:
+    # (x * c[None, :]).sum(0): as a linalg.contract it doesn't verify.
+    split, raised = _split_and_raise(_ROWS_TIMES_VECTOR)
+    assert "outs(%0 : tensor<4x16xf32>)" in split
+    assert "linalg.contract" not in raised
+    # Of one row, the loop is folded and nothing is reduced.
+    source = _ROWS_TIMES_VECTOR.replace("4x16", "1x16")
+    _, after = _apply_bare(split_contraction_operands_op, source)
+    assert after.count("linalg.generic") == 1
+
+
+def test_split_contraction_operands_keeps_integer_products_whole() -> None:
+    # |a * b| isn't |a| * |b| if a * b wraps.
+    body = """    %m = arith.muli %x, %y : i32
+    %n = math.absi %m : i32
+    %r = arith.addi %acc, %n : i32"""
+    split, raised = _split_and_raise(_contraction(body, a="i32", b="i32", c="i32"))
+    assert split.count("math.absi") == 1 and "tensor<4x16x8xi32>" in split
+    assert "linalg.contract" not in raised
+
+
 _MUL_ADD = """    %m = arith.mulf %x, %y : f32
     %r = arith.addf %acc, %m : f32"""
+_CAST_BODIES = {
+    "rounded_product": _PRODUCT
+    + """    %t = arith.truncf %m : f32 to bf16
+    %e = arith.extf %t : bf16 to f32
+    %r = arith.addf %acc, %e : f32""",
+    "negated_rounded_product": _PRODUCT
+    + """    %n = arith.negf %m : f32
+    %t = arith.truncf %n : f32 to bf16
+    %e = arith.extf %t : bf16 to f32
+    %r = arith.addf %acc, %e : f32""",
+    "truncated_product": _PRODUCT
+    + """    %t = arith.fptosi %m : f32 to i32
+    %e = arith.sitofp %t : i32 to f32
+    %r = arith.addf %acc, %e : f32""",
+    "rounded_accumulator": _PRODUCT
+    + """    %t = arith.truncf %acc : f32 to bf16
+    %e = arith.extf %t : bf16 to f32
+    %r = arith.addf %e, %m : f32""",
+    "rounded_result": _PRODUCT
+    + """    %s = arith.addf %acc, %m : f32
+    %t = arith.truncf %s : f32 to bf16
+    %r = arith.extf %t : bf16 to f32""",
+}
+
+
+@pytest.mark.parametrize("case", _CAST_BODIES)
+def test_contractions_with_casts_of_the_product_are_not_raised(case: str) -> None:
+    """What ``split_contraction_operands`` relies on to leave them alone."""
+    split, raised = _split_and_raise(_contraction(_CAST_BODIES[case]))
+    assert "linalg.contract" not in raised
+    for op in ("truncf", "fptosi", "negf"):
+        assert raised.count(op) == split.count(op) == _CAST_BODIES[case].count(op)
+
+
 _EXP_A = "    %e = math.exp %x : f32\n"
 _SPLIT_UNCHANGED = {
     # Nothing to split: what linalg.contract computes.
@@ -1583,26 +1715,17 @@ _SPLIT_UNCHANGED = {
         b="i8",
         c="i32",
     ),
-    # Not understood: an op on the product, the accumulator or the result
-    # (no elementwise fusion makes them), a chain op with another use.
-    "unary_product": _contraction(
-        _EXP_A
-        + """    %m = arith.mulf %e, %y : f32
-    %n = arith.negf %m : f32
-    %r = arith.addf %acc, %n : f32"""
-    ),
-    "unary_accumulator": _contraction(
-        _EXP_A
-        + """    %m = arith.mulf %e, %y : f32
-    %n = arith.negf %acc : f32
-    %r = arith.addf %n, %m : f32"""
-    ),
-    "unary_result": _contraction(
-        _EXP_A
-        + """    %m = arith.mulf %e, %y : f32
-    %s = arith.addf %acc, %m : f32
-    %r = arith.negf %s : f32"""
-    ),
+    # Without a reduction.
+    "elementwise": _contraction(
+        _PRODUCT + "    %n = math.exp %m : f32\n    %r = arith.addf %acc, %n : f32"
+    )
+    .replace('"reduction"', '"parallel"')
+    .replace("affine_map<(m, n, k) -> (m, n)>", "affine_map<(m, n, k) -> (m, n, k)>")
+    .replace("tensor<4x16xf32>", "tensor<4x16x8xf32>"),
+    # Casts on the product, the accumulator or the result: never raised, see
+    # test_contractions_with_casts_of_the_product_are_not_raised.
+    **{name: _contraction(body) for name, body in _CAST_BODIES.items()},
+    # A chain op with another use.
     "shared_chain_op": _contraction(
         _EXP_A
         + """    %m = arith.mulf %e, %y : f32
