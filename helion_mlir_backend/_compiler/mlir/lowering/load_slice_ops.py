@@ -50,6 +50,7 @@ def lower_load(ctx: BuildContext, node: torch.fx.Node) -> ir.Value:
         owned,
         name,
         masked=extra_mask is not None,
+        load=True,
     )
     loaded = _load_gathered(ctx, node, tensor_value, plan, extra_mask)
     if None in index_nodes:
@@ -81,7 +82,7 @@ def _load_gathered(
             "load", reason="only one 1-D index tensor per load is supported"
         )
     index_node = [item for item in node.args[1] if item is not None][dimension]
-    _require_integer_index(index_node)
+    require_integer_index(index_node)
     position = dimension - sum(1 for dim in plan.reduced_dims() if dim < dimension)
     if plan.dims[dimension].size == 0:
         return _nothing_to_gather(tensor, plan, position, index)
@@ -94,7 +95,7 @@ def _load_gathered(
     return emit.mask(loaded, {position + dim: at for dim, at in bounds.items()}, 0)
 
 
-def _require_integer_index(index: torch.fx.Node) -> None:
+def require_integer_index(index: torch.fx.Node) -> None:
     dtype = index.meta["val"].dtype
     if dtype not in (torch.int8, torch.int16, torch.int32, torch.int64):
         raise UnsupportedOperationError(

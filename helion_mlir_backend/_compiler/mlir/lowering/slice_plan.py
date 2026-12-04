@@ -106,6 +106,7 @@ def plan_slice(
     name: str | None = None,
     *,
     masked: bool = False,
+    load: bool = False,
 ) -> SlicePlan:
     """Build a SlicePlan from authoritative index metadata.
 
@@ -115,7 +116,9 @@ def plan_slice(
     - Tile index (block_id) → tile: block_id from symbol, tile-extent wide.
     - Literal int → scalar constant offset, size 1, reduces.
     - Scalar computed at run time (``n - 1``) → scalar at that offset, reduces.
-    - Index tensor → gather: the whole dimension, gathered after slicing.
+    - Index tensor → gather: the whole dimension, gathered after slicing; of a
+      ``load``, one without dims → scalar, clamped to the dimension as in Helion's
+      reference mode.
 
     ``owned`` marks dims where ``base`` is only the current iteration's region
     of a larger tensor (see ``tensor_state``); those are indexed from its origin.
@@ -130,6 +133,7 @@ def plan_slice(
     from ..support.errors import NodeLoweringError
     from ..support.index_meta import resolve_index_descriptor
     from ..support.index_meta import specialized_blocks
+    from .load_slice_ops import require_integer_index
 
     owned = owned or {}
     base_shape = ir.RankedTensorType(base.type).shape
@@ -223,6 +227,11 @@ def plan_slice(
         index = ctx.get_value(index_node) if block_id is None else None
         if index is not None and isinstance(index.type, ir.RankedTensorType):
             size = ctx.sizes.extent(base, dimension, name)
+            if load and index_node.meta["val"].dim() == 0 and size != 0:
+                require_integer_index(index_node)
+                offset = _clamped(ctx, index, size)
+                dims.append(DimSlice("scalar", offset, 1, 1, reduces=True))
+                continue
             dims.append(
                 DimSlice("gather", ctx.index_const(0), size, extent, index=index)
             )
@@ -258,6 +267,16 @@ def plan_slice(
         dims.append(full(len(dims), slice(None)))
 
     return SlicePlan(dims)
+
+
+def _clamped(ctx: BuildContext, index: ir.Value, extent: emit.Size) -> ir.Value:
+    """The element of the one-element tile ``index`` as a position inside ``extent``."""
+    zero = ctx.index_const(0)
+    zeros = [zero] * ir.RankedTensorType(index.type).rank
+    element = tensor_d.ExtractOp(index, zeros).result
+    position = emit.cast_scalar(element, ir.IndexType.get())
+    last = arith_d.subi(ctx.as_index(extent), ctx.index_const(1))
+    return arith_d.maxsi(arith_d.minsi(position, last), zero)
 
 
 def _block_over(
