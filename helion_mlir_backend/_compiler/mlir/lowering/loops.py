@@ -24,6 +24,8 @@ import torch
 from ..analysis.geometry import LoopBounds
 from ..analysis.geometry import loop_block_ids
 from ..analysis.tensor_effects import accessed_tensor
+from ..analysis.tensor_effects import is_loop_node
+from ..analysis.tensor_effects import subgraph_ids
 from ..analysis.tensor_positions import is_tensor_position
 from ..analysis.tensor_positions import stores_where_tensors_say
 from ..aten_bridge import original_args
@@ -41,6 +43,7 @@ from .tensor_positions import scalar_of
 from .tensor_state import OwnedDim
 from .tensor_state import owned_dims
 from .tile_index_ops import scalar_tile_value
+from helion_mlir_backend.language import _inline_mlir
 
 if TYPE_CHECKING:
     from ..build_context import BuildContext
@@ -453,6 +456,11 @@ def lower_nested_for_loop(ctx: BuildContext, node: torch.fx.Node) -> emit.Result
     positions = carried_positions(node, args, body)
     names = list(ctx.effects.writes(graph_id))
     running = _running_nodes(ctx, positions, body)
+    cheap_copy = (
+        ctx.loops_over_lanes
+        and not _has_contraction(ctx, body)
+        and _partial_loops(ctx, node) == 1
+    )
 
     def emit_loop(
         level: int,
@@ -501,11 +509,13 @@ def lower_nested_for_loop(ctx: BuildContext, node: torch.fx.Node) -> emit.Result
         begin = _resolve_loop_bound(ctx, node, bounds[level].begin)
         end = _resolve_loop_bound(ctx, node, bounds[level].end)
         step = bounds[level].step
-        # Whole tiles first, as if no tile were partial, so that a running value
-        # is updated in place; only the partial tile keeps elements of the old one.
+        # Whole tiles first, as if no tile were partial: only the partial one is padded
+        # and stored in part. A running value is updated in place then, too. The body is
+        # there twice, so others are split only if nothing else in them is partial.
         whole_end = (
             _whole_tiles_end(begin, end, step)
             if any(tile_dims(ctx, old, block_ids[level]) for old in running)
+            or (cheap_copy and not ctx.block_id_to_valid)
             else end
         )
         if whole_end is not end:
@@ -591,15 +601,45 @@ def _adds_loads(new: torch.fx.Node, old: torch.fx.Node) -> bool:
     )
 
 
+def _has_contraction(ctx: BuildContext, body: torch.fx.Graph) -> bool:
+    """Whether ``body`` or one nested in it has a contraction or inlined MLIR, of which
+    a second copy takes too long to compile."""
+    graphs = ctx.host_function.device_ir.graphs
+    return any(
+        node in ctx.contractions.roots
+        or node.target is _inline_mlir
+        or any(_has_contraction(ctx, graphs[i].graph) for i in subgraph_ids(node))
+        for node in body.nodes
+    )
+
+
+def _partial_loops(ctx: BuildContext, node: torch.fx.Node) -> int:
+    """How many loops may have a partial tile, of the one that ``node`` is and those in
+    the graphs it runs."""
+    count = 0
+    if is_loop_node(node):
+        block_ids = loop_block_ids(ctx.host_function, node)
+        for bound in ctx.geometry.loop_bounds(node, block_ids):
+            static = isinstance(bound.begin, int) and isinstance(bound.end, int)
+            if bound.step > 1:
+                count += not static or (bound.end - bound.begin) % bound.step != 0
+    graphs = ctx.host_function.device_ir.graphs
+    return count + sum(
+        _partial_loops(ctx, inner)
+        for graph_id in subgraph_ids(node)
+        for inner in graphs[graph_id].graph.nodes
+    )
+
+
 def _whole_tiles_end(
     begin: int | ir.Value, end: int | ir.Value, step: int
 ) -> int | ir.Value:
     """Where the loop's whole tiles end: ``end`` itself unless both bounds are static
-    and the last tile is partial. Runtime bounds stay one loop: a loop with no trip
-    has to stay so, and ``tile.count`` counts that loop's tiles."""
+    and the last tile is partial, but not the only one. Runtime bounds stay one loop: a
+    loop with no trip has to stay so, and ``tile.count`` counts that loop's tiles."""
     if isinstance(begin, int) and isinstance(end, int) and begin < end:
         whole = begin + (end - begin) // step * step
-        return end if whole == end else whole
+        return end if whole in (begin, end) else whole
     return end
 
 
