@@ -7,11 +7,14 @@ torch-mlir's own einsum lowering is an equally indirect decomposition. Other
 equations keep PyTorch's decomposition.
 
 It also routes a tensor method that mirrors a ``torch`` function with a Helion
-device replacement (``x.cumsum(d)``) to that replacement.
+device replacement (``x.cumsum(d)``) to that replacement, and scans integers in int64 in
+the replacements of ``torch.cumsum`` and ``torch.cumprod``, as torch does: Helion's keep
+the input's type, which wraps.
 """
 
 from __future__ import annotations
 
+import functools
 import inspect
 import threading
 from typing import Callable
@@ -105,6 +108,24 @@ def _method_replacement(
     return replacement
 
 
+def _scan_in_int64(replacement: Callable[..., object]) -> Callable[..., object]:
+    """Helion's replacement of a ``torch`` scan, widening integers and bools."""
+
+    @functools.wraps(replacement)
+    def scan(tensor: torch.Tensor, /, *args: object, **kwargs: object) -> object:
+        from helion._compiler.compile_environment import CompileEnvironment
+
+        from .backend import MLIRBackend
+
+        if isinstance(CompileEnvironment.current().backend, MLIRBackend) and not (
+            tensor.dtype.is_floating_point or tensor.dtype.is_complex
+        ):
+            tensor = tensor.to(torch.int64)
+        return replacement(tensor, *args, **kwargs)
+
+    return scan
+
+
 def _normalize_einsum_args(
     args: tuple[object, ...],
 ) -> tuple[str | None, list[torch.Tensor]]:
@@ -135,6 +156,8 @@ def install_trace_mode() -> None:
     from helion._compiler.aten_lowering import aten_lowering_dispatch
     from helion._compiler.aten_lowering import register_lowering
     from helion._compiler.kernel_compiler import KernelCompiler
+    from helion.language._decorators import device_func_replacement
+    from helion.language._decorators import get_device_func_replacement
 
     if getattr(KernelCompiler, "_helion_mlir_trace_mode_patched", False):
         return
@@ -144,6 +167,10 @@ def install_trace_mode() -> None:
     # `prepare_graph_lowerings` pass from rejecting the custom op.
     if einsum_op_target() not in aten_lowering_dispatch:
         register_lowering(einsum_op_target())
+
+    for function in (torch.cumsum, torch.cumprod):
+        widened = _scan_in_int64(get_device_func_replacement(function))
+        device_func_replacement(function)(widened)
 
     original_lower = KernelCompiler.lower
 

@@ -19,6 +19,7 @@ from tests.inputs import boundary_tile
 
 from helion_mlir_backend import generate_mlir
 from helion_mlir_backend._compiler.mlir.aten_bridge.nan_minmax import propagate_nan
+from helion_mlir_backend._compiler.mlir.aten_bridge.nan_minmax import take_nan_index
 
 BF16 = torch.bfloat16
 TILE = helion.Config(block_sizes=[32, 256])
@@ -275,3 +276,167 @@ def test_relu_keeps_negative_zero() -> None:
     x = nan_inputs(64, 512, dtype=torch.float32)
     relu, _ = relu_and_where(x, torch.empty_like(x), torch.empty_like(x))
     assert_same_values(relu, torch.relu(x))
+
+
+# --- the position of an extremum -------------------------------------------------
+
+NAN, INF = float("nan"), float("inf")
+
+
+@_kernel(helion.Config(block_sizes=[4]))
+def arg_row(x: torch.Tensor) -> torch.Tensor:
+    out = torch.empty(x.size(0), dtype=torch.int64)
+    for tm in hl.tile(x.size(0)):
+        out[tm] = torch.argmax(x[tm, :], dim=-1)
+    return out
+
+
+@_kernel(helion.Config(block_sizes=[4, 32]))
+def arg_blocks(
+    x: torch.Tensor, blocks: hl.constexpr
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Per tile of columns; the last one is partial."""
+    largest = torch.empty(x.size(0), blocks, dtype=torch.int64)
+    smallest = torch.empty_like(largest)
+    for tm, tn in hl.tile(x.shape):
+        largest[tm, tn.id] = torch.argmax(x[tm, tn], dim=-1) + tn.begin
+        smallest[tm, tn.id] = torch.argmin(x[tm, tn], dim=-1) + tn.begin
+    return largest, smallest
+
+
+@_kernel(helion.Config(block_sizes=[4]))
+def extremum_with_index(
+    x: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    top, low = (torch.empty(x.size(0), dtype=x.dtype) for _ in range(2))
+    top_at, low_at = (torch.empty(x.size(0), dtype=torch.int64) for _ in range(2))
+    for tm in hl.tile(x.size(0)):
+        value, index = torch.max(x[tm, :], dim=-1)
+        top[tm] = value
+        top_at[tm] = index
+        value, index = torch.min(x[tm, :], dim=-1)
+        low[tm] = value
+        low_at[tm] = index
+    return top, top_at, low, low_at
+
+
+@_kernel(helion.Config(block_sizes=[4, 32]))
+def arg_across_tiles(x: torch.Tensor) -> torch.Tensor:
+    """The tiles' maxima combined by the kernel, with torch's rule for NaN."""
+    out = torch.empty(x.size(0), dtype=torch.int64)
+    for tm in hl.tile(x.size(0)):
+        best = hl.full([tm], float("-inf"), dtype=x.dtype)
+        at = hl.zeros([tm], dtype=torch.int64)
+        for tn in hl.tile(x.size(1)):
+            v = x[tm, tn]
+            value = torch.amax(v, dim=-1)
+            better = (value > best) | ((value != value) & (best == best))
+            at = torch.where(better, torch.argmax(v, dim=-1) + tn.begin, at)
+            best = torch.where(better, value, best)
+        out[tm] = at
+    return out
+
+
+def arg_rows(dtype: torch.dtype) -> torch.Tensor:
+    """Eight rows of 77: NaNs after a larger element, after +inf, first, twice, in
+    the last partial tile and everywhere; ties; only infinities."""
+    x = (torch.arange(8 * 77, dtype=torch.float32).reshape(8, 77) * 7 % 61).to(dtype)
+    x[0, 9] = x[0, 60] = NAN
+    x[1, 3] = INF
+    x[1, 9] = x[1, 60] = NAN
+    x[2, 0] = NAN
+    x[3, 70] = x[3, 76] = NAN
+    x[4] = NAN
+    x[5] = 1.0
+    x[6] = -INF
+    x[7] = INF
+    return x
+
+
+@pytest.mark.parametrize("dtype", [BF16, torch.float32], ids=["bf16", "f32"])
+def test_argmax_returns_the_first_nan(dtype: torch.dtype) -> None:
+    """Regression (exact rows): 3 with +inf at 3 and NaNs at 9 and 60; torch gives 9."""
+    x = arg_rows(dtype)
+    assert torch.equal(arg_row(x), x.argmax(-1))
+
+
+def test_argmax_of_partial_tiles() -> None:
+    x = arg_rows(torch.float32)
+    largest, smallest = arg_blocks(x, hl.constexpr(3))
+    for got, op in ((largest, torch.argmax), (smallest, torch.argmin)):
+        tiles = [op(x[:, i : i + 32], -1) + i for i in (0, 32, 64)]
+        assert torch.equal(got, torch.stack(tiles, 1))
+
+
+def test_max_and_min_with_index() -> None:
+    x = arg_rows(torch.float32)
+    top, top_at, low, low_at = extremum_with_index(x)
+    for value, index, op in ((top, top_at, torch.max), (low, low_at, torch.min)):
+        expected = op(x, dim=-1)
+        assert_same_values(value, expected.values)
+        assert torch.equal(index, expected.indices)
+
+
+def test_argmax_across_tiles() -> None:
+    x = arg_rows(torch.float32)
+    assert torch.equal(arg_across_tiles(x), x.argmax(-1))
+
+
+def test_integer_argmax_is_left_alone() -> None:
+    x = torch.tensor([[3, 7, 7, 1], [2, 2, 2, 2]], dtype=torch.int32).repeat(2, 4)
+    assert torch.equal(arg_row(x), x.argmax(-1))
+    assert "arith.cmpf" not in str(generate_mlir(arg_row, [x]))
+
+
+def _index_generic(compare: str) -> str:
+    return f"""
+#id = affine_map<(d0) -> (d0)>
+#none = affine_map<(d0) -> ()>
+func.func @f(%x: tensor<8xf32>, %v: tensor<f32>, %i: tensor<i64>)
+    -> (tensor<f32>, tensor<i64>) {{
+  %r:2 = linalg.generic {{indexing_maps = [#id, #none, #none],
+      iterator_types = ["reduction"]}}
+      ins(%x : tensor<8xf32>) outs(%v, %i : tensor<f32>, tensor<i64>) {{
+    ^bb0(%in: f32, %best: f32, %at: i64):
+      %n = linalg.index 0 : index
+      %c = arith.index_cast %n : index to i64
+      %m = arith.maximumf %in, %best : f32
+      {compare}
+      linalg.yield %m, %s : f32, i64
+  }} -> (tensor<f32>, tensor<i64>)
+  return %r#0, %r#1 : tensor<f32>, tensor<i64>
+}}"""
+
+
+@pytest.mark.parametrize(
+    ("compare", "rewritten"),
+    [
+        (
+            "%p = arith.cmpf ogt, %in, %best : f32\n%s = arith.select %p, %c, %at : i64",
+            1,
+        ),
+        (
+            "%p = arith.cmpf olt, %in, %best : f32\n%s = arith.select %p, %c, %at : i64",
+            1,
+        ),
+        # The last of ties: already true for a NaN.
+        (
+            "%p = arith.cmpf uge, %in, %best : f32\n%s = arith.select %p, %c, %at : i64",
+            0,
+        ),
+        # Not against the running value.
+        ("%p = arith.cmpf ogt, %in, %m : f32\n%s = arith.select %p, %c, %at : i64", 0),
+        # The index isn't kept otherwise.
+        (
+            "%p = arith.cmpf ogt, %in, %best : f32\n%s = arith.select %p, %c, %c : i64",
+            0,
+        ),
+    ],
+    ids=["max", "min", "unordered", "other_value", "other_index"],
+)
+def test_index_reductions_rewritten(compare: str, rewritten: int) -> None:
+    with ir.Context(), ir.Location.unknown():
+        module = ir.Module.parse(_index_generic(compare))
+        take_nan_index(module.body.operations[0])
+        module.operation.verify()
+        assert str(module).count("arith.ori") == rewritten

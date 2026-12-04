@@ -568,8 +568,13 @@ def _polynomial_approximation_patterns() -> None:
 
 def approximate_math() -> ir.Module:
     """Schedule: math functions (``exp``, ``tanh``, ``erf``, ...) as polynomial
-    approximations: LLVM lowers a vector one to a libm call per element."""
+    approximations: LLVM lowers a vector one to a libm call per element. Sines and
+    cosines first get small arguments (``reduce_periodic_arguments``), and ``atan2``
+    becomes an ``atan`` (``expand_atan2``)."""
+    ht.HelionTransformDialect.load()
     with schedule_boilerplate() as (schedule, named_seq):
+        ht.reduce_periodic_arguments(named_seq.bodyTarget)
+        ht.expand_atan2(named_seq.bodyTarget)
         with ir.InsertionPoint(
             transform.ApplyPatternsOp(named_seq.bodyTarget).patterns
         ):

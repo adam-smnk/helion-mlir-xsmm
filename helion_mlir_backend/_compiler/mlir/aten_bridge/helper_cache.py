@@ -21,8 +21,10 @@ import torch.fx
 from torch.fx.passes.shape_prop import TensorMetadata
 
 from ..support import UnsupportedOperationError
+from .nan_minmax import INDEX_OPS
 from .nan_minmax import NAN_PROPAGATING_OPS
 from .nan_minmax import propagate_nan
+from .nan_minmax import take_nan_index
 from .samples import substitute
 from .scalar_compares import COMPARE_OPS
 from .scalar_compares import compare_in_tile_type
@@ -110,6 +112,8 @@ class HelperCache:
         for request in requests:
             if request.target.overloadpacket in NAN_PROPAGATING_OPS:
                 propagate_nan(self._functions[request.name])
+            if request.target.overloadpacket in INDEX_OPS:
+                take_nan_index(self._functions[request.name])
             # torch-mlir's compares with a number aren't in the tile's type: see there.
             if request.target in COMPARE_OPS:
                 compare_in_tile_type(
@@ -119,11 +123,13 @@ class HelperCache:
                 )
 
 
-_BYTE_TILE_CRASHES = frozenset({"mul", "remainder"})
-"""torch-mlir's ops that crash on an i8 tile and a Python integer, with ``div.Tensor_mode`` and
-``sub`` with the integer second. Measured, wheel 20261001: its ``convertScalarToDtype`` reports
+_BYTE_TILE_CRASHES = frozenset({"mul"})
+"""torch-mlir's ops that crash on an i8 tile and a Python integer, with ``sub`` with the
+integer second. Measured, wheel 20261001: its ``convertScalarToDtype`` reports
 "for conversion to byte or char type dstOriginalDtype has to be passed", and then the process
-dies with SIGSEGV in ``lower_mlir_module``: nothing here could catch it. ``t + 1``, ``1 - t``,
+dies with SIGSEGV in ``lower_mlir_module``: nothing here could catch it. ``pow`` crashes on a
+float exponent too. Bool tiles next to i8 ones never get there: see
+``helpers._promote_bool_tiles``. ``t + 1``, ``1 - t``,
 ``t & 1``, ``torch.clamp``, ``t / 2``, ``t << 1`` and others lower, and are right."""
 
 
@@ -141,16 +147,14 @@ def _refuse_what_crashes_torch_mlir(
     name = request.target.__name__
     op = name.split(".")[0]
     second_is_int = len(request.args) > 1 and isinstance(request.args[1], int)
-    crashes = (
-        op in _BYTE_TILE_CRASHES
-        or name == "div.Tensor_mode"
-        or (op == "sub" and second_is_int)
-    )
-    if byte_tile and an_int and crashes:
+    float_power = op == "pow" and any(isinstance(arg, float) for arg in request.args)
+    crashes = op in _BYTE_TILE_CRASHES or (op == "sub" and second_is_int)
+    if byte_tile and ((an_int and crashes) or float_power):
         with located(node):
             raise UnsupportedOperationError(
                 str(request.target),
-                reason="torch-mlir crashes on an i8 tensor with a Python integer in this op",
+                reason="torch-mlir crashes on an i8 tensor with a Python "
+                f"{'float' if float_power else 'integer'} in this op",
                 alternatives=[
                     "a tensor of the integer, of the same type",
                     "another type",

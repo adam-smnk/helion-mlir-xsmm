@@ -150,6 +150,9 @@ def test_compare_with_other_users_as_torch(dtype: torch.dtype) -> None:
 
 
 _BYTE_LOWERS = {
+    "floor_divide": "t // 2",
+    "remainder_op": "t % 3",
+    "remainder": "torch.remainder(t, 3)",
     "add": "t + 1",
     "rsub": "1 - t",
     "add_alpha": "torch.add(t, 1, alpha=2)",
@@ -168,9 +171,6 @@ _BYTE_CRASHES = {
     "times_two": "t * 2",
     "two_times": "2 * t",
     "minus_one": "t - 1",
-    "floor_divide": "t // 2",
-    "remainder_op": "t % 3",
-    "remainder": "torch.remainder(t, 3)",
     "mul": "torch.mul(t, 2)",
     "sub": "torch.sub(t, 1)",
 }

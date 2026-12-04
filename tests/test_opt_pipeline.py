@@ -44,10 +44,12 @@ from helion_mlir_backend._compiler.helion_transforms import vectorize_linalg
 from helion_mlir_backend._compiler.helion_transforms import version_padded_operands
 from helion_mlir_backend._compiler.helion_transforms import x86_contractions
 from helion_mlir_backend._compiler.mlir_transforms import HelionTransformDialect
+from helion_mlir_backend._compiler.mlir_transforms import expand_atan2
 from helion_mlir_backend._compiler.mlir_transforms import (
     forward_rows as forward_rows_op,
 )
 from helion_mlir_backend._compiler.mlir_transforms import match_scalar_contractions
+from helion_mlir_backend._compiler.mlir_transforms import reduce_periodic_arguments
 from helion_mlir_backend._compiler.mlir_transforms import (
     split_contraction_operands as split_contraction_operands_op,
 )
@@ -1700,3 +1702,51 @@ def test_vectorize_linalg_dot_products() -> None:
     assert "linalg." not in text
     assert text.count("into f32") == 2
     assert text.count("into vector<4x4xf32>") == 1
+
+
+_SINES = """
+func.func @f(%x: vector<16x{t}>, %y: {t}) -> (vector<16x{t}>, {t}) {{
+  %0 = math.sin %x : vector<16x{t}>
+  %1 = math.cos %y : {t}
+  return %0, %1 : vector<16x{t}>, {t}
+}}
+"""
+
+
+@pytest.mark.parametrize("element", ["f32", "bf16"])
+def test_reduce_periodic_arguments(element: str) -> None:
+    _, text = _apply_bare(reduce_periodic_arguments, _SINES.format(t=element))
+    assert len(re.findall(r"math\.sin %\d+ : vector<16xf32>", text)) == 1
+    assert len(re.findall(r"math\.cos %\d+ : f32", text)) == 1
+    # The count of periods, and one per part of 2 pi: of the vector and of the scalar.
+    assert text.count("math.fma") == 8
+    assert text.count("arith.extf") == text.count("arith.truncf")
+    assert text.count("arith.extf") == (2 if element == "bf16" else 0)
+
+
+def test_reduce_periodic_arguments_leaves_f64_and_other_functions() -> None:
+    before, text = _apply_bare(reduce_periodic_arguments, _SINES.format(t="f64"))
+    assert text == before
+    tangents = _SINES.replace("math.sin", "math.tan").replace("math.cos", "math.exp")
+    before, text = _apply_bare(reduce_periodic_arguments, tangents.format(t="f32"))
+    assert text == before
+
+
+_ATAN2 = """
+func.func @f(%y: vector<16x{t}>, %x: vector<16x{t}>) -> vector<16x{t}> {{
+  %0 = math.atan2 %y, %x : vector<16x{t}>
+  return %0 : vector<16x{t}>
+}}
+"""
+
+
+@pytest.mark.parametrize("element", ["f32", "bf16"])
+def test_expand_atan2(element: str) -> None:
+    _, text = _apply_bare(expand_atan2, _ATAN2.format(t=element))
+    assert "math.atan2" not in text
+    assert len(re.findall(r"math\.atan %\d+ : vector<16xf32>", text)) == 1
+
+
+def test_expand_atan2_leaves_f64() -> None:
+    before, text = _apply_bare(expand_atan2, _ATAN2.format(t="f64"))
+    assert text == before

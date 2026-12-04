@@ -8,6 +8,7 @@ from .align_operand_rows import align_operand_rows
 from .copy_overwritten_sources import copy_overwritten_sources
 from .dialect import HelionTransformDialect
 from .drop_contraction_read_unit_dims import drop_contraction_read_unit_dims
+from .expand_atan2 import expand_atan2
 from .first_touch import OVERWRITTEN_ATTR_NAME
 from .first_touch import first_touch_outputs
 from .first_touch import mark_overwritten_args
@@ -33,6 +34,7 @@ from .pin_amx_off_tile_sizes import AMX_OFF_ATTR_NAME
 from .pin_amx_off_tile_sizes import pin_amx_off_tile_sizes
 from .pin_transposes import pin_transposes
 from .prefetch_large_gemm import prefetch_large_gemm
+from .reduce_periodic_arguments import reduce_periodic_arguments
 from .schedule_amx_loads import schedule_amx_loads
 from .sink_copies_into_branches import sink_copies_into_branches
 from .split_bf16_loads import split_bf16_loads
@@ -56,6 +58,7 @@ __all__ = [
     "align_operand_rows",
     "copy_overwritten_sources",
     "drop_contraction_read_unit_dims",
+    "expand_atan2",
     "first_touch_outputs",
     "fit_subviews_to_reads",
     "fold_full_insert_slices",
@@ -78,6 +81,7 @@ __all__ = [
     "pin_amx_off_tile_sizes",
     "pin_transposes",
     "prefetch_large_gemm",
+    "reduce_periodic_arguments",
     "schedule_amx_loads",
     "sink_copies_into_branches",
     "split_bf16_loads",

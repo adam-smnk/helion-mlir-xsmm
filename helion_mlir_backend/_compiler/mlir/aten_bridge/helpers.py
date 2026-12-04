@@ -100,6 +100,7 @@ def call_helper(
 
     Arguments may be FX nodes, MLIR values or literals; ``node`` locates errors.
     """
+    args = _promote_bool_tiles(ctx, target, args)
     bound = bind(ctx, node, args, kwargs, target)
     result = evaluate(target, bound, ctx.aten_helpers.sampler)
     result_types = [tensor_type(item) for item in as_tuple(result)]
@@ -116,6 +117,50 @@ def call_helper(
     ctx.aten_helpers.add(request, node)
     call = func_d.CallOp(result_types, request.name, operands)
     return call.results[0] if len(call.results) == 1 else call
+
+
+def _promote_bool_tiles(ctx: BuildContext, target: OpOverload, args: tuple) -> tuple:
+    """``args`` with bool tiles of an elementwise op that also has integer ones in the
+    integers' type, as torch promotes them, except conditions and masks.
+
+    torch-mlir compares a bool first operand with an integer one as unsigned numbers
+    (``True > -5`` is false), and crashes converting bool to int8."""
+    from ..lowering import emit
+
+    if torch.Tag.pointwise not in target.tags:
+        return args
+    tiles: dict[int, ir.Value] = {}
+    for index, (argument, arg) in enumerate(
+        zip(target._schema.arguments, args, strict=False)
+    ):
+        value = ctx.get_value(arg) if isinstance(arg, torch.fx.Node) else arg
+        if (
+            argument.name not in ("condition", "mask")
+            and isinstance(value, ir.Value)
+            and isinstance(value.type, ir.RankedTensorType)
+        ):
+            tiles[index] = value
+    element_types = {
+        i: ir.RankedTensorType(v.type).element_type for i, v in tiles.items()
+    }
+    if not all(isinstance(t, ir.IntegerType) for t in element_types.values()):
+        return args
+    # Tensors with dims decide the type before 0-d ones.
+    shaped = [
+        t
+        for i, t in element_types.items()
+        if ir.RankedTensorType(tiles[i].type).rank > 0 and t.width > 1
+    ]
+    integers = shaped or [t for t in element_types.values() if t.width > 1]
+    if not integers:
+        return args
+    widest = max(integers, key=lambda element_type: element_type.width)
+    return tuple(
+        emit.cast_tensor(tiles[i], widest)
+        if i in tiles and element_types[i].width == 1
+        else arg
+        for i, arg in enumerate(args)
+    )
 
 
 def infer_results(ctx: BuildContext, node: torch.fx.Node) -> tuple[torch.Tensor, ...]:

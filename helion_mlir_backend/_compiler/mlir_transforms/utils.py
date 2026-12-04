@@ -565,3 +565,26 @@ def misaligned_rows(slice_op: tensor.ExtractSliceOp, sizes: Sequence[int]) -> bo
             return True
         stride *= source_shape[dim]
     return False
+
+
+def type_in_f32(value_type: ir.Type) -> ir.Type | None:
+    """``value_type``, a float of at most 32 bits or a vector of it, with f32 elements."""
+    f32 = ir.F32Type.get()
+    vector = isinstance(value_type, ir.VectorType)
+    element_type = ir.VectorType(value_type).element_type if vector else value_type
+    if not isinstance(element_type, ir.F32Type | ir.F16Type | ir.BF16Type):
+        return None
+    if not vector:
+        return f32
+    vector_type = ir.VectorType(value_type)
+    return ir.VectorType.get(
+        vector_type.shape, f32, scalable=vector_type.scalable_dims or None
+    )
+
+
+def f32_constant(value_type: ir.Type, value: float) -> ir.Value:
+    """``value`` as an f32 or a vector of it."""
+    attribute = ir.FloatAttr.get(ir.F32Type.get(), value)
+    if isinstance(value_type, ir.VectorType):
+        attribute = ir.DenseElementsAttr.get_splat(value_type, attribute)
+    return arith.ConstantOp(value_type, attribute).result

@@ -15,6 +15,7 @@ import mlir.ir as ir
 from ..support.errors import UnsupportedOperationError
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
     from collections.abc import Iterable
 
 
@@ -22,7 +23,12 @@ def constant(element_type: ir.Type, value: float) -> ir.Value:
     if isinstance(element_type, ir.FloatType):
         attr = ir.FloatAttr.get(element_type, float(value))
     else:
-        attr = ir.IntegerAttr.get(element_type, int(value))
+        value = int(value)
+        if isinstance(element_type, ir.IntegerType) and element_type.width > 1:
+            # The signed value of its bits, which is what the attribute takes.
+            half = 1 << (element_type.width - 1)
+            value = (value + half) % (2 * half) - half
+        attr = ir.IntegerAttr.get(element_type, value)
     return arith_d.ConstantOp(element_type, attr).result
 
 
@@ -127,6 +133,49 @@ def cast_tensor(value: ir.Value, element_type: ir.Type) -> ir.Value:
                 reason=f"no cast from {source_type.element_type} to {element_type}",
             )
         linalg_d.YieldOp([converted])
+    return generic.result
+
+
+def elementwise(
+    tensors: list[ir.Value],
+    result_type: ir.Type,
+    element: Callable[[list[ir.Value]], ir.Value],
+) -> ir.Value:
+    """``element`` over ``tensors`` broadcast together, as an all-parallel
+    ``linalg.generic``."""
+    types = [ir.RankedTensorType(tensor.type) for tensor in tensors]
+    rank = max(tensor_type.rank for tensor_type in types)
+    shape: list[Size] = [1] * rank
+    maps = []
+    for tensor, tensor_type in zip(tensors, types, strict=True):
+        exprs = []
+        for dim, size in enumerate(sizes(tensor), rank - tensor_type.rank):
+            if isinstance(size, int) and size == 1:
+                exprs.append(ir.AffineConstantExpr.get(0))
+                continue
+            exprs.append(ir.AffineDimExpr.get(dim))
+            if not isinstance(shape[dim], int) or shape[dim] == 1:
+                shape[dim] = size
+        maps.append(ir.AffineMap.get(rank, 0, exprs))
+    init = empty(shape, result_type)
+    parallel = ir.Attribute.parse("#linalg.iterator_type<parallel>")
+    generic = linalg_d.GenericOp(
+        [init.type],
+        tensors,
+        [init],
+        ir.ArrayAttr.get(
+            [
+                ir.AffineMapAttr.get(affine_map)
+                for affine_map in (*maps, ir.AffineMap.get_identity(rank))
+            ]
+        ),
+        ir.ArrayAttr.get([parallel] * rank),
+    )
+    body = generic.regions[0].blocks.append(
+        *(tensor_type.element_type for tensor_type in types), result_type
+    )
+    with ir.InsertionPoint(body):
+        linalg_d.YieldOp([element(list(body.arguments)[:-1])])
     return generic.result
 
 
