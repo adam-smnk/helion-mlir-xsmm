@@ -919,3 +919,25 @@ def test_a_weight_cache_keeps_no_replaced_weight_and_no_copied_key() -> None:
         del layer
         gc.collect()
         assert cache.sources[0].expired()
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
+def test_zero_rows(dtype: torch.dtype) -> None:
+    """An activation of no rows (an empty batch) gives an empty [0, N] result
+    through the prepacked paths; a row tile of 0 rows divided by zero
+    (ZeroDivisionError in prepacked_b_call and matmul_prepacked_b), on the
+    path vLLM's onednn_mm form (AI-bench's PrepackedLinear) takes."""
+    n, k = 64, 32
+    w = torch.randn(n, k).to(dtype)
+    b4 = mm.pack_b_vnni_t(w) if dtype == torch.bfloat16 else mm.pack_b_blocked_t(w)
+    a = torch.empty(0, k, dtype=dtype)
+    out = mm.matmul_prepacked_b(a, b4, n)
+    assert out.shape == (0, n) and out.dtype == dtype
+    call = mm.prepacked_b_call(a, b4, n)
+    out = call(a)
+    assert out.shape == (0, n) and out.dtype == dtype
+    # The call stays right for later activations with rows.
+    x = torch.randn(5, k).to(dtype)
+    torch.testing.assert_close(
+        call(x).float(), (x.float() @ w.float().T).to(dtype).float(), atol=2e-2, rtol=2e-2
+    )
