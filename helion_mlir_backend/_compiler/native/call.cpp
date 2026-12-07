@@ -178,6 +178,7 @@ struct ArgSpec {
   int64_t nbytes;       // static specs only
   bool inout;
   bool dynamic;
+  bool scalar;          // an int64 runtime scalar: the value of syms[0]
 };
 
 struct EntryCall {
@@ -192,6 +193,7 @@ struct EntryCall {
 
 // The sizes of entry argument ``spec`` for the bound symbol values.
 Ints spec_sizes(const ArgSpec& spec, const Ints& symvals) {
+  if (spec.scalar) return Ints{symvals[spec.syms[0]]};
   Ints sizes(spec.sizes);
   for (size_t d = 0; d < sizes.size(); ++d)
     if (spec.syms[d] >= 0) sizes[d] = symvals[spec.syms[d]];
@@ -216,14 +218,14 @@ bool call_entry(EntryCall* self, const Ints& pointers,
   const size_t n = specs.size();
   Ints nbytes(n);
   for (size_t i = 0; i < n; ++i)
-    nbytes[i] = sizes ? static_cast<int64_t>(c10::elementSize(specs[i].dtype)) *
-                            numel((*sizes)[i])
-                      : specs[i].nbytes;
+    nbytes[i] = specs[i].scalar ? 0
+        : sizes ? static_cast<int64_t>(c10::elementSize(specs[i].dtype)) * numel((*sizes)[i])
+                : specs[i].nbytes;
   for (size_t i = 0; i < n; ++i) {
-    if (!specs[i].inout) continue;
+    if (!specs[i].inout || specs[i].scalar) continue;
     const int64_t start = pointers[i], end = start + nbytes[i];
     for (size_t j = 0; j < n; ++j)
-      if (j != i && pointers[j] < end && start < pointers[j] + nbytes[j])
+      if (j != i && !specs[j].scalar && pointers[j] < end && start < pointers[j] + nbytes[j])
         return false;
   }
   Ints words(*self->words);
@@ -231,6 +233,13 @@ bool call_entry(EntryCall* self, const Ints& pointers,
   const auto base = reinterpret_cast<int64_t>(words.data());
   for (size_t i = 0; i < n; ++i) {
     const size_t slot = (*self->slots)[i];
+    if (specs[i].scalar) {
+      // The packed argument points at the value (its descriptor's first word).
+      words[slot] = (*sizes)[i][0];
+      words[descriptors + i] = 0;
+      words[descriptors + n + i] = base + 8 * static_cast<int64_t>(slot);
+      continue;
+    }
     words[slot] = words[slot + 1] = pointers[i];
     if (sizes && specs[i].dynamic) {
       const Ints& own = (*sizes)[i];
@@ -296,7 +305,14 @@ int EntryCall_init(EntryCall* self, PyObject* args, PyObject*) {
       spec.syms.assign(spec.sizes.size(), -1);
     }
     spec.dynamic = false;
-    for (size_t d = 0; ok && d < spec.sizes.size(); ++d) {
+    // An int64 runtime scalar: sizes () and one symbol, its value.
+    spec.scalar = ok && spec.sizes.empty() && spec.syms.size() == 1 && spec.syms[0] >= 0 &&
+        spec.dtype == at::kLong && !inout;
+    if (spec.scalar) {
+      nsyms = std::max(nsyms, static_cast<int>(spec.syms[0]) + 1);
+      spec.dynamic = true;
+    }
+    for (size_t d = 0; ok && !spec.scalar && d < spec.sizes.size(); ++d) {
       // A runtime size has a symbol; a static one has none.
       ok = spec.syms.size() == spec.sizes.size() &&
           (spec.sizes[d] == -1) == (spec.syms[d] >= 0) && spec.sizes[d] >= -1;
@@ -305,6 +321,7 @@ int EntryCall_init(EntryCall* self, PyObject* args, PyObject*) {
         nsyms = std::max(nsyms, static_cast<int>(spec.syms[d]) + 1);
       }
     }
+    if (ok && !spec.scalar && spec.syms.size() != spec.sizes.size()) ok = false;
     if (!ok) {
       if (!PyErr_Occurred()) PyErr_SetString(PyExc_ValueError, "EntryCall: bad sizes or symbols");
       Py_DECREF(fast);
@@ -409,7 +426,8 @@ PyMethodDef EntryCall_methods[] = {
 // a function compared by its code (==) and its closure cells' contents (each by
 // identity, or as kEqual / kConstExpr), as Helion keys it.
 enum Kind { kTensor = 0, kIdentity = 1, kEqual = 2, kConstExpr = 3, kFunction = 4 };
-enum Source { kParam = 0, kFresh = 1 };                // entry arguments, result
+// kSymbol: an entry's runtime scalar that is a runtime size (index -1).
+enum Source { kParam = 0, kFresh = 1, kSymbol = 2 };  // entry arguments, result
 
 struct Param {
   int kind;
@@ -655,7 +673,7 @@ PyObject* run_dynamic_plan(KernelRun* self, PyObject* const* args,
   for (size_t i = 0; i < n; ++i) {
     const auto& s = plan->sources[i];
     const auto& spec = specs[i];
-    if (s.first != kParam || !spec.dynamic) continue;
+    if (s.first != kParam || !spec.dynamic || spec.scalar) continue;
     const at::Tensor& t = THPVariable_Unpack(args[s.second]);
     if (views && (*views)[s.second].set) {
       // The caller's contiguous tensor stands for the entry's sizes (one of
@@ -698,6 +716,7 @@ PyObject* run_dynamic_plan(KernelRun* self, PyObject* const* args,
   Ints pointers(n);
   for (size_t i = 0; i < n; ++i) {
     const auto& s = plan->sources[i];
+    if (specs[i].scalar) continue;  // its value: the symbol's (call_entry)
     const bool viewed = s.first == kParam ? views && (*views)[s.second].set
                                           : reshaped && r.second == s.second;
     const at::Tensor& t =
@@ -855,9 +874,15 @@ PyObject* KernelRun_install(KernelRun* self, PyObject* args) {
     }
     plan->params.push_back(std::move(p));
   }
+  const auto& entry_specs = *reinterpret_cast<EntryCall*>(entry)->specs;
   for (Py_ssize_t i = 0; ok && i < PyList_GET_SIZE(sources); ++i) {
     std::pair<int, int> s;
     ok = PyArg_ParseTuple(PyList_GET_ITEM(sources, i), "ii", &s.first, &s.second);
+    // Exactly the entry's runtime scalars take their symbol's value.
+    if (ok && (s.first == kSymbol) != entry_specs[i].scalar) {
+      PyErr_SetString(PyExc_ValueError, "a runtime scalar's source must be its symbol");
+      ok = false;
+    }
     plan->sources.push_back(s);
   }
   for (Py_ssize_t i = 0; ok && i < PyList_GET_SIZE(fresh); ++i) {

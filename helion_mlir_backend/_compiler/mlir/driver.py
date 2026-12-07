@@ -190,13 +190,17 @@ def _runtime_size_symbols(
     """Per entry argument, per dim, the number of the symbol that is its runtime
     size (``-1`` for a static size), if every runtime size is a plain symbol: a
     native call binds each from the first argument with it and checks the others
-    (as :func:`_check_sizes`). ``None`` if the entry takes runtime scalars, has an
+    (as :func:`_check_sizes`). An int64 runtime scalar that is such a size (a
+    loop's bound) has the row ``[symbol]``: the call passes its value. ``None``
+    if the entry takes other runtime scalars or checks runtime positions, has an
     empty static dim or a size computed from symbols (``n // 2``)."""
     symbols: dict[sympy.Symbol, int] = {}
-    table = []
+    table: list[list[int]] = []
+    scalar_exprs = {host: expr for expr, host in entry.scalar_exprs}
     for arg in entry.args:
         if arg.role == "scalar":
-            return None
+            table.append([])
+            continue
         exprs = sizes.get(arg.name)
         if exprs is None or len(exprs) != len(arg.shape):
             return None
@@ -211,6 +215,18 @@ def _runtime_size_symbols(
             else:
                 row.append(-1)
         table.append(row)
+    for index, arg in enumerate(entry.args):
+        if arg.role != "scalar":
+            continue
+        expr = scalar_exprs.get(arg.name)
+        if (
+            entry.scalar_indices
+            or arg.dtype != torch.int64
+            or not isinstance(expr, sympy.Symbol)
+            or expr not in symbols
+        ):
+            return None
+        table[index] = [symbols[expr]]
     return table if symbols else None
 
 
@@ -370,7 +386,8 @@ def _plan(
         result = done.value
     else:
         raise AssertionError("the host function yields once")
-    plan = _plan_sources(args, values, result, defaults, names, why)
+    scalars = {i for i, arg in enumerate(entry.args) if arg.role == "scalar"}
+    plan = _plan_sources(args, values, result, defaults, names, why, scalars)
     if plan is not None and sizes is not None:
         plan = _runtime_size_plan(entry, native_call, params, plan, why)
     if plan is None:
@@ -403,6 +420,8 @@ def _runtime_size_plan(
     table = native_call.symbols
     patterns: dict[tuple[int, int], list[int]] = {}
     for (kind, index), arg, syms in zip(sources, entry.args, table, strict=True):
+        if kind == 2:
+            continue
         pattern = [-1 if sym >= 0 else size for size, sym in zip(arg.shape, syms, strict=True)]
         if patterns.setdefault((kind, index), pattern) != pattern:
             why.append(f"entry argument {arg.name}: two entry arguments of one tensor")
@@ -509,6 +528,7 @@ def _plan_sources(
     defaults: tuple[object, ...],
     names: list[str] | None = None,
     why: list[str] | None = None,
+    scalars: set[int] = frozenset(),
 ) -> (
     tuple[
         list[tuple[int, int]],
@@ -562,7 +582,10 @@ def _plan_sources(
             f"tensor at offset 0 (e.g. a view, or a default argument)"
         )
 
-    sources = [source(value) for value in values]
+    # A runtime scalar of a dynamic plan is its size symbol's value (2, -1).
+    sources = [
+        (2, -1) if i in scalars else source(value) for i, value in enumerate(values)
+    ]
     result_source = (0, -1) if result is None else source(result)
     if result_source is None or any(s is None for s in sources):
         if why is not None:

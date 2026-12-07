@@ -163,6 +163,8 @@ def test_computed_sizes_have_no_dynamic_native_call() -> None:
 
     class Entry:
         args = (Arg("x", (-1, 4)), Arg("y", (-1,)))
+        scalar_exprs: tuple = ()
+        scalar_indices: tuple = ()
 
     n = sympy.Symbol("n", integer=True, positive=True)
     assert driver._runtime_size_symbols(Entry(), {"x": [n, sympy.Integer(4)], "y": [n]}) == [
@@ -170,8 +172,17 @@ def test_computed_sizes_have_no_dynamic_native_call() -> None:
         [0],
     ]
     assert driver._runtime_size_symbols(Entry(), {"x": [n, sympy.Integer(4)], "y": [n // 2]}) is None
+    # A runtime scalar that is a runtime size: its symbol; any other: none.
     Entry.args = (Arg("x", (-1, 4)), Arg("s", ()))
-    Entry.args[1].role = "scalar"
+    Entry.args[1].role, Entry.args[1].dtype = "scalar", torch.int64
+    Entry.scalar_exprs = ((n, "s"),)
+    assert driver._runtime_size_symbols(Entry(), {"x": [n, sympy.Integer(4)], "s": []}) == [
+        [0, -1],
+        [0],
+    ]
+    Entry.scalar_exprs = ((sympy.Symbol("k"), "s"),)
+    assert driver._runtime_size_symbols(Entry(), {"x": [n, sympy.Integer(4)], "s": []}) is None
+    Entry.scalar_exprs, Entry.scalar_indices = ((n, "s"),), ("an index check",)
     assert driver._runtime_size_symbols(Entry(), {"x": [n, sympy.Integer(4)], "s": []}) is None
 
 
@@ -392,3 +403,51 @@ def test_single_tile_grid_result(m: int) -> None:
     w = torch.randn(32)
     x = torch.randn(m, 32)
     assert torch.equal(scale_rows(x, w), x * w)
+
+
+# -- a runtime size as a runtime scalar ---------------------------------------------
+
+
+@helion.kernel(backend="mlir", static_shapes=False, config=_cfg(16))
+def rows_per_worker(x: torch.Tensor, out: torch.Tensor) -> None:
+    """Worker ``g`` takes its rows one by one: ``per`` is a loop bound of the
+    device code, so the entry takes it as a runtime scalar (as top-k/top-p's
+    kernel in AI-bench)."""
+    workers, per, n = x.shape
+    n = hl.specialize(n)
+    for g in hl.grid(workers):
+        for it in hl.tile(per, block_size=1):
+            r = it.begin
+            for c in hl.tile(n):
+                out[g, r, c] = x[g, r, c] * 2.0
+
+
+@needs_native
+def test_size_scalar_runs_natively() -> None:
+    shapes = ((2, 3), (1, 1), (4, 2), (3, 5), (2, 3))
+    for workers, per in shapes:
+        x = torch.randn(workers, per, 32)
+        out = torch.empty_like(x)
+        rows_per_worker(x, out)
+        assert torch.equal(out, x * 2.0), (workers, per)
+    roles = [arg.role for arg in _last_entry(rows_per_worker, (x, out)).args]
+    assert "scalar" in roles
+    assert _run(rows_per_worker, (x, out)).native_calls >= 3
+
+
+def _last_entry(kernel: helion.Kernel, args: tuple[object, ...]) -> object:
+    seen: list[object] = []
+    original = driver.call_entry
+
+    def spy(entry, values, sizes=None):
+        seen.append(entry)
+        return original(entry, values, sizes)
+
+    driver.call_entry = spy
+    try:
+        native.set_native_call(False)
+        kernel(*args)
+    finally:
+        native.set_native_call(True)
+        driver.call_entry = original
+    return seen[-1]
