@@ -1494,11 +1494,33 @@ def test_llama_gqa_example() -> None:
     assert torch.equal(example.llama_attention(q, k, v), out)
 
 
+def _paint(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+    """Holds two ``[64, 16]`` f32 tiles per work item: a value of the caller's choice in
+    most of the register file (``fill`` of helion-mlir-dev's
+    ``agent-wiki/upstream-repro/igc-vector-minmax/triton/``)."""
+    out = torch.empty_like(x)
+    for tile in hl.tile(x.size()):
+        a = x[tile]
+        b = y[tile]
+        out[tile] = a + b - b
+    return out
+
+
+def _painted(value: float) -> Callable[[], object]:
+    """:func:`_paint` of ``value`` over enough workgroups to reach every thread."""
+    x = torch.full((64 * 4096, 16), value, device=DEVICE)
+    kernel = _kernel(_paint, [64, 16])
+    return lambda: kernel(x, x).cpu()
+
+
 def _other_kernels(n: int) -> dict[str, Callable[[], object]]:
     """Kernels to run right before an attention kernel: which of them runs
     selects what stale registers hold (``xpu_transforms.IGC_OPTIONS``), their data
-    does not matter."""
+    does not matter, except for the paints, which leave NaN or infinities in most
+    registers whatever torch's own kernels do."""
     return {
+        "paint_nan": _painted(float("nan")),
+        "paint_inf": _painted(float("inf")),
         "none": lambda: None,
         "sum_zero": lambda: torch.zeros(n, device=DEVICE).sum().item(),
         "sum_one": lambda: torch.ones(n, device=DEVICE).sum().item(),
@@ -1643,9 +1665,11 @@ def test_attention_matrix_finds_the_miscompile(
     """The check above tells the wrong form apart: NaN-ignoring row maxima built
     with IGC's vectorizer on get IGC 2.41's one-element min/max. How many cases of a
     matrix of kernels go wrong varies with what stale registers hold (108-154 of 156
-    across runs, none with the options), so this asserts only that some do. If this
-    fails after an IGC update, the miscompile is gone: then this test can go, not the
-    one above. A control on the B50 only: on the B70 it doesn't fire, so the check above has
+    across runs, none with the options), so this asserts only that some do. Torch's
+    own kernels left the registers it needs under torch 2.13 and no longer do under
+    2.15 (driver 26.44): the paints of :func:`_other_kernels` do, whatever torch runs.
+    If this fails after an IGC update, the miscompile is gone: then this test can go,
+    not the one above. A control on the B50 only: on the B70 it doesn't fire, so the check above has
     no demonstrated detecting power there."""
     if not _on_b50():
         pytest.skip("the control doesn't fire on this card")
