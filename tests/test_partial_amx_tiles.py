@@ -127,6 +127,10 @@ def test_pairs_are_split_and_padded(
         ((32, 40, 64), [(32, 32, 64), (32, 16, 64)]),
         ((40, 32, 64), [(32, 32, 64), (16, 32, 64)]),
         ((32, 32, 40), [(32, 32, 32), (32, 32, 8)]),
+        # Rests of rows alone, padded however few (1/16 to 1/4 of a block).
+        ((3, 32, 64), [(16, 32, 64)]),
+        ((17, 32, 64), [(16, 32, 64), (16, 32, 64)]),
+        ((20, 64, 32), [(16, 64, 32), (16, 64, 32)]),
     ],
 )
 def test_flat_operands_are_split_and_padded(
@@ -153,6 +157,7 @@ _BATCHED = ("b, m, n, k, p", "b, m, k, p", "b, k, n, p", "b, m, n")
         _contract("64x20x2", "20x64x2", "64x64", attrs="{helion.amx_off}"),
         _contract("4x2x2", "2x4x2", "4x4"),
         _contract("1x16x2", "16x1x2", "1x1"),
+        _contract("3x32", "32x3", "3x3", _FLAT),
         _contract("1x16x2", "16x16x2", "1x16", inputs="f32"),
     ],
     ids=[
@@ -166,6 +171,7 @@ _BATCHED = ("b, m, n, k, p", "b, m, k, p", "b, k, n, p", "b, m, n")
         "kept_off_amx",
         "mostly_zeros",
         "one_row_and_one_column",
+        "flat_rows_and_columns",
         "one_row_f32",
     ],
 )

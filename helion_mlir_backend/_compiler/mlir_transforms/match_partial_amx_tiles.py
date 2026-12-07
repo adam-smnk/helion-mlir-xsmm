@@ -50,8 +50,10 @@ from .utils import payload_ops
 # The loops of the operands' dims, by the elements of K in one step of its loop.
 _DIMS = {1: [[0, 2], [2, 1], [0, 1]], 2: [[0, 2, 3], [2, 1, 3], [0, 1]]}
 
-# A rest is padded if more than 1/4 (1/16 with pairs) of the padded products are its own:
-# below, AMX isn't faster (measured on EMR). Without it, pairs are added one by one.
+# A rest of columns or K (alone or with rows) is padded if more than 1/4 (1/16 with pairs)
+# of the padded products are its own: below, AMX wasn't faster (measured on EMR). Without
+# it, pairs are added one by one. Rests of rows alone are padded whatever their fill
+# (``MatchAmxRestsOp``).
 _MIN_FILL = {1: 4, 2: 16}
 
 
