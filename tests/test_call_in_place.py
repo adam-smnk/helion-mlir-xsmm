@@ -177,9 +177,21 @@ def test_dynamic_entries_have_no_in_place_path(general_calls: list[str]) -> None
     x = torch.randn(16)
     torch.testing.assert_close(run_direct(add_one_dynamic, [x]), x + 1.0)
     assert _entry(add_one_dynamic, [x])._static is None
-    general_calls.clear()
-    torch.testing.assert_close(run_direct(add_one_dynamic, [x]), x + 1.0)
-    assert general_calls
+    # Without native calls, the general path; with them, the native
+    # KernelRun of runtime sizes (tests/test_runtime_size_calls.py).
+    from helion_mlir_backend._compiler import native
+
+    native.set_native_call(False)
+    try:
+        general_calls.clear()
+        torch.testing.assert_close(run_direct(add_one_dynamic, [x]), x + 1.0)
+        assert general_calls
+    finally:
+        native.set_native_call(True)
+    if native.module() is not None:
+        general_calls.clear()
+        torch.testing.assert_close(run_direct(add_one_dynamic, [x]), x + 1.0)
+        assert not general_calls
 
 
 def test_scalar_entries_take_each_call_s_value_in_place(
