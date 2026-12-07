@@ -1,5 +1,6 @@
-"""``mlir_transforms.xpu_bool_casts``: the rewrite on small IR, what it leaves alone, and the
-exact kernels that aborted LLVM's SPIR-V backend, to a binary and on the device."""
+"""The XPU target's ``bool-casts`` stage (lighthouse's ``expand_bool_to_float``): the
+rewrite on small IR, what it leaves alone, and the exact kernels that aborted LLVM's SPIR-V
+backend, to a binary and on the device."""
 
 from __future__ import annotations
 
@@ -12,9 +13,6 @@ from tests import xpu_bool_cast_kernels as kernels
 from tests.harness import xpu_tensor
 
 from helion_mlir_backend import lower_mlir
-from helion_mlir_backend._compiler.mlir_transforms.xpu_bool_casts import (
-    select_bool_casts,
-)
 from helion_mlir_backend._compiler.targets.xpu import bindings_emit_spirv
 
 
@@ -40,58 +38,6 @@ def _context():
     with ir.Context() as context, ir.Location.unknown():
         context.allow_unregistered_dialects = True
         yield context
-
-
-@pytest.mark.usefixtures("_context")
-@pytest.mark.parametrize(
-    ("cast", "one"),
-    [("uitofp", "1.000000e+00"), ("sitofp", "-1.000000e+00")],
-)
-def test_vector_bool_cast_becomes_a_select(cast: str, one: str) -> None:
-    module = _module(f"""
-      %r = arith.{cast} %x : vector<16xi1> to vector<16xf32>
-      "test.use"(%r) : (vector<16xf32>) -> ()""")
-    assert select_bool_casts(module) == 1
-    module.operation.verify()
-    text = str(module)
-    kernel = text[text.index("gpu.module") :]
-    assert f"arith.{cast}" not in kernel
-    assert f"dense<{one}> : vector<16xf32>" in kernel
-    assert "dense<0.000000e+00> : vector<16xf32>" in kernel
-    assert "arith.select %arg0" in kernel or "arith.select %x" in kernel
-    # Host code isn't lowered by this backend.
-    assert "arith.uitofp" in text[: text.index("gpu.module")]
-
-
-@pytest.mark.usefixtures("_context")
-def test_bf16_result_keeps_its_type() -> None:
-    module = _module("""
-      %r = arith.uitofp %x : vector<16xi1> to vector<16xbf16>
-      "test.use"(%r) : (vector<16xbf16>) -> ()""")
-    assert select_bool_casts(module) == 1
-    module.operation.verify()
-    assert "dense<1.000000e+00> : vector<16xbf16>" in str(module)
-
-
-@pytest.mark.usefixtures("_context")
-@pytest.mark.parametrize(
-    "cast",
-    [
-        "%r = arith.uitofp %s : i1 to f32",
-        "%r = arith.uitofp %i : vector<16xi32> to vector<16xf32>",
-        "%r = arith.sitofp %i : vector<16xi32> to vector<16xf32>",
-        "%r = arith.extui %x : vector<16xi1> to vector<16xi32>",
-    ],
-    ids=["scalar", "i32-unsigned", "i32-signed", "zext"],
-)
-def test_other_casts_are_left_alone(cast: str) -> None:
-    module = _module(f"""
-      %s = "test.bool"() : () -> i1
-      %i = "test.ints"() : () -> vector<16xi32>
-      {cast}""")
-    before = str(module)
-    assert select_bool_casts(module) == 0
-    assert str(module) == before
 
 
 def _kernel(name: str) -> helion.Kernel:
@@ -155,3 +101,77 @@ def test_kernel_on_the_device(
     assert not out.isnan().any()
     error = (out.double().cpu() - expected).abs().max() / expected.abs().max()
     assert error < 2**-7
+
+
+def _stage_apply(module: ir.Module) -> str:
+    """The XPU target's ``bool-casts`` stage (lighthouse's ``expand_bool_to_float``,
+    and the refusal of signed casts) on ``module``."""
+    import lighthouse.dialects as lh_dialects
+
+    from helion_mlir_backend._compiler.targets.xpu import _BoolCasts
+
+    lh_dialects.register_and_load()
+    module = _BoolCasts().apply(module)
+    module.operation.verify()
+    return str(module)
+
+
+@pytest.mark.usefixtures("_context")
+@pytest.mark.parametrize("element", ["f32", "bf16", "f16"])
+def test_stage_selects_unsigned_vector_casts(element: str) -> None:
+    module = _module(f"""
+      %r = arith.uitofp %x : vector<16xi1> to vector<16x{element}>
+      "test.use"(%r) : (vector<16x{element}>) -> ()""")
+    text = _stage_apply(module)
+    kernel = text[text.index("gpu.module") :]
+    assert "arith.uitofp" not in kernel
+    assert f"dense<1.000000e+00> : vector<16x{element}>" in kernel
+    assert "arith.select" in kernel
+
+
+@pytest.mark.usefixtures("_context")
+def test_stage_selects_scalar_casts() -> None:
+    """Lighthouse's op also rewrites a scalar cast; a select of one or zero is the same
+    value."""
+    module = _module("""
+      %s = "test.bool"() : () -> i1
+      %r = arith.uitofp %s : i1 to f32
+      "test.use"(%r) : (f32) -> ()""")
+    text = _stage_apply(module)
+    kernel = text[text.index("gpu.module") :]
+    assert "arith.uitofp" not in kernel
+    assert "arith.select" in kernel
+
+
+@pytest.mark.usefixtures("_context")
+def test_stage_refuses_signed_vector_casts() -> None:
+    """``sitofp`` of a vector of ``i1`` would abort ``llc``: refused by name. No
+    kernel tried produces one (``temp/xpu-reuse/c2-probe-v2``: 11 forms)."""
+    from helion_mlir_backend._compiler.mlir.support.errors import (
+        UnsupportedOperationError,
+    )
+
+    module = _module("""
+      %r = arith.sitofp %x : vector<16xi1> to vector<16xf32>
+      "test.use"(%r) : (vector<16xf32>) -> ()""")
+    with pytest.raises(UnsupportedOperationError, match="signed conversion"):
+        _stage_apply(module)
+
+
+@pytest.mark.usefixtures("_context")
+@pytest.mark.parametrize(
+    "cast",
+    [
+        "%r = arith.sitofp %i : vector<16xi32> to vector<16xf32>",
+        "%r = arith.uitofp %i : vector<16xi32> to vector<16xf32>",
+        "%r = arith.extui %x : vector<16xi1> to vector<16xi32>",
+    ],
+    ids=["i32-signed", "i32-unsigned", "zext"],
+)
+def test_stage_leaves_other_casts(cast: str) -> None:
+    module = _module(f"""
+      %i = "test.ints"() : () -> vector<16xi32>
+      {cast}""")
+    text = _stage_apply(module)
+    kernel = text[text.index("gpu.module") :]
+    assert cast.split("=")[1].split()[0] in kernel

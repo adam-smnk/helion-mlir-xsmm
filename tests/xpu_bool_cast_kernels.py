@@ -1,5 +1,6 @@
-"""Bool to float casts of whole tiles: ``xpu_bool_casts``. ``a``, ``b``, ``c`` and ``int_gt``
-are the kernels that aborted (full tiles, LLVM's SPIR-V backend)."""
+"""Bool to float casts of whole tiles: the XPU target's ``bool-casts`` stage. ``a``,
+``b``, ``c`` and ``int_gt`` are the kernels that aborted (full tiles, LLVM's SPIR-V
+backend)."""
 
 from __future__ import annotations
 
