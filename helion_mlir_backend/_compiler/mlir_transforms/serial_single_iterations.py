@@ -3,14 +3,17 @@ it has a single iteration.
 
 A grid of static extent with one tile is folded away before OpenMP; one of runtime
 extent (a token count) always starts its parallel region, which costs microseconds
-of thread wake-up and join for a tile of work. OpenMP's ``if`` clause runs the region
-on the calling thread when its condition is false.
+of thread wake-up and join for a tile of work. The loop is versioned: when it has
+more than one iteration, the parallel region as it was; else the same body in a
+serial ``scf.for`` nest on the calling thread, with no call into the OpenMP runtime
+(its ``if`` clause would still enter a serialized region, about a microsecond).
 """
 
 from mlir import ir
 from mlir.dialects import arith
 from mlir.dialects import ext
 from mlir.dialects import openmp as omp
+from mlir.dialects import scf
 from mlir.dialects import transform
 from mlir.dialects.transform import DiagnosedSilenceableFailure
 
@@ -55,7 +58,7 @@ def _loop_nest(parallel: ir.Operation) -> ir.Operation | None:
     if len(inner) != 1 or inner[0].name != "omp.loop_nest":
         return None
     nest = inner[0]
-    if "loop_inclusive" in nest.attributes:
+    if "loop_inclusive" in nest.attributes or len(list(nest.regions[0].blocks)) != 1:
         return None
     return nest
 
@@ -64,10 +67,12 @@ def _loop_nest(parallel: ir.Operation) -> ir.Operation | None:
 class SerialSingleIterationsOp(
     HelionTransformDialect.Operation, name="serial_single_iterations"
 ):
-    """Give each clause-free ``omp.parallel`` whose region is one ``omp.wsloop``
-    over runtime bounds (defined outside the region, not all constants) the
-    clause ``if(some dim has more than one iteration)``. Other parallel ops,
-    loops with clauses, and inclusive bounds are left as they are."""
+    """Version each clause-free ``omp.parallel`` whose region is one
+    ``omp.wsloop`` over runtime bounds (defined outside the region, not all
+    constants) and whose loop body is one block: ``scf.if (some dim has more
+    than one iteration)`` the parallel region, else its body in a serial
+    ``scf.for`` nest. Other parallel ops, loops with clauses, and inclusive
+    bounds are left as they are."""
 
     target: ext.Operand[transform.AnyOpType]
 
@@ -100,18 +105,35 @@ def _serialize_single_iteration(parallel: ir.Operation) -> None:
         return
     if all(_constant(value) for value in operands):
         return
-    with ir.InsertionPoint(parallel), parallel.location:
+    location = parallel.location
+    with ir.InsertionPoint(parallel), location:
         condition = None
         for lo, hi, st in zip(lower, upper, step, strict=True):
             # More than one iteration: hi - lo > st (steps are positive).
             span = arith.subi(hi, lo)
             many = arith.cmpi(arith.CmpIPredicate.sgt, span, st)
             condition = many if condition is None else arith.ori(condition, many)
-        serial = omp.ParallelOp([], [], [], [], [], if_expr=condition)
-    block = serial.regions[0].blocks.append()
-    for inner in list(parallel.regions[0].blocks[0].operations):
-        inner.operation.detach_from_parent()
-        block.append(inner.operation)
+        branch = scf.IfOp(condition, [], has_else=True)
+    with ir.InsertionPoint(branch.then_block), location:
+        parallel.clone()
+        scf.YieldOp([])
+    # The serial version: the loop's own body, moved into a scf.for nest.
+    body = nest.regions[0].blocks[0]
+    with ir.InsertionPoint(branch.else_block), location:
+        end = scf.YieldOp([])
+    ivs = []
+    for lo, hi, st in zip(lower, upper, step, strict=True):
+        with ir.InsertionPoint(end), location:
+            loop = scf.ForOp(lo, hi, st)
+        with ir.InsertionPoint(loop.body), location:
+            end = scf.YieldOp([])
+        ivs.append(loop.induction_variable)
+    for arg, iv in zip(body.arguments, ivs, strict=True):
+        arg.replace_all_uses_with(iv)
+    for op in list(body.operations):
+        if op.operation.name == "omp.yield":
+            continue
+        op.operation.move_before(end.operation)
     parallel.erase()
 
 

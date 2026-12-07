@@ -351,34 +351,38 @@ func.func @f(%m: memref<?x8xf32>, %n: index) {{
 }}"""
 
 
-def test_runtime_bound_gets_if_clause() -> None:
+def test_runtime_bound_is_versioned() -> None:
     out = _apply(_parallel("(%c0) to (%d) step (%c1)"))
-    assert "omp.parallel if(" in out
-    assert "arith.cmpi sgt" in out
+    assert "arith.cmpi sgt" in out and "scf.if" in out
+    # The parallel version as it was, the serial one a scf.for over the bounds.
+    then, other = out.split("} else {")
+    assert out.count("omp.parallel") == 1 and "if(" not in out
+    assert "omp.parallel" in then and "scf.for" in other and "omp." not in other
 
 
 def test_two_dims_either_with_more_iterations() -> None:
     out = _apply(_parallel("(%c0, %c0) to (%d, %n) step (%c1, %c4)", rank=2))
-    assert "omp.parallel if(" in out and "arith.ori" in out
+    assert "scf.if" in out and "arith.ori" in out
+    assert out.split("} else {")[1].count("scf.for") == 2
 
 
 def test_static_bounds_left() -> None:
     out = _apply(_parallel("(%c0) to (%c8) step (%c1)"))
-    assert "if(" not in out
+    assert "scf.if" not in out
 
 
 def test_clauses_left() -> None:
     out = _apply(_parallel("(%c0) to (%d) step (%c1)", clauses="num_threads(%c4 : index)"))
-    assert "if(" not in out
+    assert "scf.if" not in out
 
 
 def test_region_with_other_ops_left() -> None:
     extra = "%x = arith.addi %c1, %c1 : index"
     out = _apply(_parallel("(%c0) to (%d) step (%c1)", extra=extra))
-    assert "if(" not in out
+    assert "scf.if" not in out
 
 
-def test_argument_bound_gets_if_clause() -> None:
+def test_argument_bound_is_versioned() -> None:
     source = """
 func.func @f(%n: index) {
   %c0 = arith.constant 0 : index
@@ -393,7 +397,7 @@ func.func @f(%n: index) {
   }
   return
 }"""
-    assert "omp.parallel if(" in _apply(source)
+    assert "scf.if" in _apply(source)
 
 
 @pytest.mark.parametrize("m", [1, 3, 4, 5, 64])
