@@ -991,6 +991,19 @@ def test_l1_norm_tiny_inputs() -> None:
     _check(out, ref)
 
 
+def test_l1_norm_problem_with_a_subnormal_row_mean() -> None:
+    """Regression: 38_L1Norm_'s own kernel and config (2D tiles), ``1e-40 * randn`` rows:
+    their means are subnormal and the output divides by them. IGC 2.43 emits a bare
+    ``math.inv`` of such a uniform divisor (helion-mlir-dev's
+    ``agent-wiki/upstream-repro/igc-vector-fdiv/``): every output was inf once the
+    ``fabs`` rewrite no longer hid it."""
+    problem = {p.name: p for p in kb.PROBLEMS}["38_L1Norm_"]
+    x = _randn(*_REDUCTION_SHAPE, dtype=F32) * 1e-40
+    out = problem.kernel(x)
+    ref = x.double() / x.double().abs().mean(dim=1, keepdim=True)
+    _check(out, ref)
+
+
 _RANK3_CASES: dict[
     str, tuple[tuple[tuple[int, ...], ...], Callable[..., torch.Tensor]]
 ] = {

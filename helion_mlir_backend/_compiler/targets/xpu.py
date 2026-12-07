@@ -76,6 +76,7 @@ from ..mlir_transforms.xegpu_block_surfaces import check_block_surfaces
 from ..mlir_transforms.xegpu_sfc_walk import walk_on_curve
 from ..mlir_transforms.xevm_alloca_arrays import alloca_arrays
 from ..mlir_transforms.xevm_bf16_extensions import bf16_extensions_as_shifts
+from ..mlir_transforms.xevm_fdiv_scale import scale_small_divisors
 from ..mlir_transforms.xevm_lane_reductions import check_lane_reductions
 from ..mlir_transforms.xevm_lane_reductions import check_transposed_reads
 from ..mlir_transforms.xevm_tile_order import ORDER_FIRST_ABOVE
@@ -264,13 +265,14 @@ def _stages(
         stages[index] = ("xevm", lowering)
     if stop_at in ("xevm-final", "binary"):
         # Between the LLVM/XeVM lowering and the binary: see xevm_alloca_arrays,
-        # xevm_unit_clamps and xevm_bf16_extensions;
+        # xevm_unit_clamps, xevm_fdiv_scale and xevm_bf16_extensions;
         # _ToBinary for xevm_tile_order.
         stages.extend(
             [
                 ("xevm-allocas", _AllocaArrays()),
                 # Before the extensions: it looks through them.
                 ("xevm-unit-clamps", _UnitClamps()),
+                ("xevm-fdiv-scale", _FdivScale()),
                 # Kept although IGC 2.43 rounds bf16 math right: without it IGC
                 # narrows the f32 math on extended bf16 values to slower code.
                 # Remove it once a kernel-level form or IGC makes it unneeded.
@@ -798,6 +800,15 @@ class _UnitClamps(Stage):
 
     def apply(self, module: ir.Module) -> ir.Module:
         unit_clamps_without_sat(module)
+        return module
+
+
+class _FdivScale(Stage):
+    """Divisions by a tiny computed divisor, scaled first, so IGC's bare reciprocal of
+    a uniform divisor stays finite (:mod:`xevm_fdiv_scale`)."""
+
+    def apply(self, module: ir.Module) -> ir.Module:
+        scale_small_divisors(module)
         return module
 
 
