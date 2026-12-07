@@ -234,8 +234,8 @@ def test_a_kernel_without_spill_is_not_ordered() -> None:
 @BINARIES
 @pytest.mark.isolated
 def test_a_spilling_kernel_is_ordered() -> None:
-    """The exact problem, compile first: its first binary spills, the kept one does
-    not.
+    """A kernel that spills when compiled plain, compile first: its first binary spills,
+    the kept one does not.
 
     ``spill_bytes`` reads ``spill_size`` from the binary, and no such text reads as
     no spill, as it would if the binary format changed: a kernel would then simply
@@ -254,7 +254,7 @@ def test_a_spilling_kernel_is_ordered() -> None:
         patch.object(xpu_target, "order_tile_chunks", spy),
         patch.object(xpu_target, "spill_bytes", record),
     ):
-        text = _binary("29_Matmul_Mish_Mish", list(kb.LEVEL2_PROBLEMS))
+        text = _spilling_binary()
     assert calls == [1]
     assert spills[0] > 0
     assert 0 in spills
@@ -300,6 +300,26 @@ def _recording_compile(records: list[tuple[bool, list[str]]], fail: bool = False
         return binaries
 
     return recording
+
+
+def _mish_thrice(x, o):
+    for tile in hl.tile(x.shape):
+        o[tile] = F.mish(F.mish(F.mish(x[tile].to(torch.float32)))).to(x.dtype)
+    return o
+
+
+def _spilling_binary() -> str:
+    """A GPU module that spills when compiled plain: mish x3 on bf16 256x256 tiles (the
+    spilling launch of :func:`_two_launches`). Lowered in this process (no compile
+    timeout), so the patches apply."""
+    kernel = helion.kernel(
+        backend="mlir",
+        static_shapes=True,
+        config=helion.Config(block_sizes=[256, 256]),
+    )(_mish_thrice)
+    args = [xpu_tensor(1024, 8192, dtype=torch.bfloat16)] * 2
+    with patch.dict(os.environ, {"HELION_MLIR_COMPILE_TIMEOUT": "0"}):
+        return lower_xpu(kernel, args, "binary")
 
 
 def _two_launches(x, o1, o2):
@@ -392,7 +412,7 @@ def test_an_order_that_does_not_help_is_dropped(first: str) -> None:
         patch.object(xpu_target, "order_tile_chunks", lambda module: 0),
         patch.object(xpu_target, "_compile", _recording_compile(records)),
     ):
-        kept = _binary("29_Matmul_Mish_Mish", list(kb.LEVEL2_PROBLEMS))
+        kept = _spilling_binary()
     assert spill_bytes_of(kept) > 0
     plain = next(binaries for ordered, binaries in records if not ordered)
     assert _binary_lines(kept) == plain
