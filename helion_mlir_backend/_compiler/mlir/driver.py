@@ -304,6 +304,9 @@ def _no_native_reason(
         return "native calls are off (set_native_call, HELION_MLIR_NATIVE_CALL)"
     if (error := native.load_error()) is not None:
         return f"the native extension is unavailable: {error}"
+    if not getattr(host_function, "_helion_mlir_metadata_only", False):
+        refusal = getattr(host_function, "_helion_mlir_host_refusal", None)
+        return f"host code does more than read metadata: {refusal}"
     if getattr(entry, "_native", None) is None and symbolic_sizes is not None:
         return (
             "a runtime size is computed from symbols, or the entry takes runtime "
@@ -317,9 +320,6 @@ def _no_native_reason(
             names = ", ".join(str(host) for _, host in entry.scalar_exprs)
             return f"the entry takes run-time scalars ({names})"
         return "the entry has no native call"
-    if not getattr(host_function, "_helion_mlir_metadata_only", False):
-        refusal = getattr(host_function, "_helion_mlir_host_refusal", None)
-        return f"host code does more than read metadata: {refusal}"
     names = [str(expr) for name, expr in arg_sources if name is None]
     return f"an entry argument is not a host local: {', '.join(names)}"
 
