@@ -239,7 +239,7 @@ class CompiledEntry:
                 isinstance(value, torch.Tensor)
                 and value.dtype is dtype
                 and value.shape == shape
-                and value.stride() == strides
+                and _same_strides(value.stride(), strides, shape)
                 and not value.is_neg()
                 and not value.is_conj()
                 and passes(value)
@@ -386,6 +386,17 @@ def _contiguous_strides(shape: Sequence[int]) -> tuple[int, ...]:
         strides.append(step)
         step *= max(size, 1)
     return tuple(reversed(strides))
+
+
+def _same_strides(
+    strides: Sequence[int], expected: Sequence[int], shape: Sequence[int]
+) -> bool:
+    """``strides`` address ``shape`` as ``expected`` do: equal but on size-1
+    dims, whose stride addresses nothing (torch's contiguity ignores it too,
+    e.g. ``x.transpose(1, 2)`` of a ``[b, n, 1]`` tensor)."""
+    return tuple(strides) == tuple(expected) or all(
+        s == e or n == 1 for s, e, n in zip(strides, expected, shape, strict=True)
+    )
 
 
 # The C type of each runtime scalar type the entry takes by value, and the
