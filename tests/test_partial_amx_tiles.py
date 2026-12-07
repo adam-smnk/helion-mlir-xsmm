@@ -102,6 +102,10 @@ def _parts(text: str) -> list[tuple[str, str, str]]:
         ((32, 32, 10), [(32, 32, 16)], 2),
         # A rest of one pair would be mostly zeros.
         ((32, 32, 17), [(32, 32, 16), (32, 32, 1)], 0),
+        # Rests of rows alone are padded however few: a GEMM of one row, or of 17.
+        ((1, 32, 16), [(16, 32, 16)], 2),
+        ((17, 32, 16), [(16, 32, 16), (16, 32, 16)], 2),
+        ((33, 64, 32), [(32, 64, 32), (16, 64, 32)], 2),
     ],
 )
 def test_pairs_are_split_and_padded(
@@ -148,6 +152,8 @@ _BATCHED = ("b, m, n, k, p", "b, m, k, p", "b, k, n, p", "b, m, n")
         _contract("64x20x4", "20x64x4", "64x64"),
         _contract("64x20x2", "20x64x2", "64x64", attrs="{helion.amx_off}"),
         _contract("4x2x2", "2x4x2", "4x4"),
+        _contract("1x16x2", "16x1x2", "1x1"),
+        _contract("1x16x2", "16x16x2", "1x16", inputs="f32"),
     ],
     ids=[
         "whole_tiles",
@@ -159,6 +165,8 @@ _BATCHED = ("b, m, n, k, p", "b, m, k, p", "b, k, n, p", "b, m, n")
         "four_elements",
         "kept_off_amx",
         "mostly_zeros",
+        "one_row_and_one_column",
+        "one_row_f32",
     ],
 )
 def test_other_contractions_are_left_alone(source: str) -> None:
@@ -297,6 +305,8 @@ def _gemm_of_pairs(a: Tensor, b: Tensor) -> Tensor:
         (8, 8, 32),  # of both, in one block
         (24, 24, 40),  # of all
         (17, 17, 18),
+        (1, 32, 64),  # one row: padded to a block
+        (17, 64, 64),  # a block and one row
     ],
 )
 def test_products_are_exact(m: int, n: int, k: int, pairs: bool) -> None:
@@ -331,13 +341,15 @@ def _contractions_and_amx_products(
 
 
 @pytest.mark.parametrize(
-    ("m", "n", "k", "expected"), [(32, 32, 40, 8), (8, 8, 32, 1), (32, 33, 64, 4)]
+    ("m", "n", "k", "expected"),
+    [(32, 32, 40, 8), (8, 8, 32, 1), (32, 33, 64, 4), (1, 32, 64, 4), (17, 32, 64, 8)],
 )
 def test_products_in_one_register_tile_are_on_amx(
     m: int, n: int, k: int, expected: int
 ) -> None:
     """The steps of K after each other, without loops around them, and a padded
-    accumulator: they go through memory. A rest of one column stays off AMX."""
+    accumulator: they go through memory. A rest of one column stays off AMX; one of
+    one row (alone, or after a block of rows) goes to AMX."""
     kernel = helion.kernel(
         _gemm_of_pairs,
         static_shapes=True,
