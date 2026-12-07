@@ -58,6 +58,7 @@ from ..mlir.support.errors import UnsupportedTargetError
 from ..mlir.support.errors import XeGPUConfigError
 from ..mlir_transforms import partial_tiles
 from ..mlir_transforms import xegpu_layouts
+from ..mlir_transforms.exact_trig import restore_exact_trig
 from ..mlir_transforms.keep_row_dims import keep_row_dims
 from ..mlir_transforms.legalize_host_ops import HOST_OPS_ERROR
 from ..mlir_transforms.legalize_host_ops import KERNEL_ARGUMENT
@@ -67,6 +68,7 @@ from ..mlir_transforms.prints import refuse_prints_needing_allocation
 from ..mlir_transforms.prints import settle_prints_of_stored_buffers
 from ..mlir_transforms.prints import warn_print_is_experimental
 from ..mlir_transforms.row_maxima import restore_nan_propagating_maxima
+from ..mlir_transforms.unit_dim_reads import drop_unit_dim_reads
 from ..mlir_transforms.xegpu_attention_loops import copy_attention_layouts
 from ..mlir_transforms.xegpu_block_surfaces import check_block_surfaces
 from ..mlir_transforms.xegpu_sfc_walk import walk_on_curve
@@ -214,6 +216,10 @@ def _stages(
         ("vectorized", xegpu.vectorize_schedule(entry)),
         # Undoes lighthouse's maxnumf reductions: see row_maxima.
         ("nan-maxima", _NanMaxima(kernels)),
+        # Reads lighthouse's transfer forwarding gave unit dims again.
+        ("unit-dims", _UnitDimReads()),
+        # Undoes lighthouse's native sines and cosines: see exact_trig.
+        ("exact-trig", _ExactTrig()),
         ("bufferized", xegpu.bufferize_schedule(entry)),
         ("partial-tiles", _FoldTileViews()),
         ("host-legalized", xpu_transforms.legalize_host_ops()),
@@ -362,6 +368,23 @@ class _NanMaxima(Stage):
         restore_nan_propagating_maxima(
             module, self.ignoring, xpu_transforms.KERNEL_ATTR
         )
+        return module
+
+
+class _UnitDimReads(Stage):
+    """Whole-tile reads without the leading unit dims lighthouse's transfer
+    forwarding gave them (:mod:`unit_dim_reads`)."""
+
+    def apply(self, module: ir.Module) -> ir.Module:
+        drop_unit_dim_reads(module)
+        return module
+
+
+class _ExactTrig(Stage):
+    """Sines and cosines as OpenCL's, not the native functions (:mod:`exact_trig`)."""
+
+    def apply(self, module: ir.Module) -> ir.Module:
+        restore_exact_trig(module)
         return module
 
 

@@ -11,8 +11,10 @@
 It isn't held while that process runs, so kernels are lowered at the same time. Without
 one (no compile timeout) it is held for the whole lowering, which loads dialects as it
 goes. Every other use of the context is single calls into MLIR, which hold the GIL.
-Bindings from llvm-project f2f65acafb421 on release it while passes run and engines are
-created: these then need the lock as well.
+Bindings from llvm-project f2f65acafb421 on (the wheel lighthouse pins since 46e5b44)
+release it while passes run and engines are created, so those hold the lock too: another
+thread loading a dialect while a pass runs aborts the process ("Loading a dynamic dialect
+... while in a multi-threaded execution context").
 
 Nothing that holds it waits for another thread, and a thread may take it again: building
 a module does, for the context. A trace can't start another compile, which Helion

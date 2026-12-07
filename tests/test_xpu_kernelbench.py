@@ -150,11 +150,13 @@ def _check_attention(text: str) -> None:
         f"{kv}, inst_data = [32, 32]",
     ]
     assert _anchor_layouts(text, "xegpu.store_nd") == [rows]
-    # K and V prefetched one K/V step ahead, before and in the loop.
+    # K and V prefetched one K/V step ahead, before and in the loop, in the
+    # tiles lighthouse's prefetch selection picks for the 64x64 K/V tile
+    # (``infer_xegpu_prefetch_tile``: 8x16, one per subgroup of 32).
     prefetches = _anchor_layouts(text, "xegpu.prefetch_nd")
     assert len(prefetches) == 4
     assert set(prefetches) == {
-        "sg_layout = [4, 2], sg_data = [16, 32], inst_data = [16, 32]"
+        "sg_layout = [8, 4], sg_data = [8, 16], inst_data = [8, 16]"
     }
     assert "known_block_size = array<i32: 512, 1, 1>" in text
     # The softmax runs in f32, the output is stored as bf16.

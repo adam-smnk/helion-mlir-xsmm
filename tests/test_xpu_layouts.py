@@ -461,6 +461,32 @@ def test_form_is_refused_by_lighthouses_path(name: str) -> None:
         )
 
 
+@pytest.mark.parametrize(
+    ("name", "store_layout", "threads"),
+    [("gemm_m32", "[4, 8]", 512), ("gemm_m8", "[1, 16]", 256)],
+)
+def test_small_m_gemm_lowers_on_lighthouses_path(
+    name: str, store_layout: str, threads: int
+) -> None:
+    """GEMMs of fewer rows than 16 subgroups of DPAS tiles: lighthouse's parameter
+    selection refused them before lighthouse 2b9e1e6 ("did not return any valid
+    configurations") and caps its minimum subgroup count by the shape since. Its
+    layout, checked on the device in ``test_xpu_layouts_runtime``."""
+    form = forms.FORMS[name]
+    text = str(
+        lower_mlir(
+            _form_kernel(form, xegpu_layouts=["lighthouse"]),
+            _form_args(form),
+            target="xpu",
+            stop_at="xegpu-wg",
+        )
+    )
+    assert "xegpu.dpas" in text
+    stores = re.findall(r"xegpu\.store_nd [^\n]*sg_layout = (\[\d+, \d+\])", text)
+    assert stores == [store_layout]
+    assert f"known_block_size = array<i32: {threads}, 1, 1>" in text
+
+
 def test_dot_product_row_norm_lays_out() -> None:
     """``sum(a * a)`` vectorizes to a ``vector.contract`` of a row with itself, which no
     XeGPU op takes: it becomes a product and a row reduction, not a DPAS."""

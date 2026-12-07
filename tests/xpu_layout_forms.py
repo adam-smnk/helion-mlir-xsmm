@@ -433,7 +433,7 @@ FORMS: dict[str, Form] = {
         linear_ref,
         [32, 256, 32],
         ((32, 2048), (1024, 2048)),
-        "did not return any valid configurations",
+        "",
         (2, 16),
     ),
     "gemm_m8": Form(
@@ -441,7 +441,7 @@ FORMS: dict[str, Form] = {
         linear_ref,
         [8, 256, 32],
         ((8, 2048), (1024, 2048)),
-        "did not return any valid configurations",
+        "",
         (1, 16),
     ),
     "chain_in_registers": Form(

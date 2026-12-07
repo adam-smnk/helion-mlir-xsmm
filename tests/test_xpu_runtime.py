@@ -1332,19 +1332,22 @@ def test_attention_row_maxima_after_other_kernels() -> None:
 
 
 def test_device_row_maxima_get_nsz(monkeypatch: pytest.MonkeyPatch) -> None:
-    """The binary's row maxima take the cheap form (``xevm_nsz_minmax``)."""
+    """The binary's row maxima take the cheap form: every one has ``nsz``, from
+    ``xevm_nsz_minmax`` or, since llvm-project 92386596a, from XeGPU's lowering."""
     monkeypatch.setenv("HELION_MLIR_COMPILE_TIMEOUT", "0")  # lower in-process
-    counts: list[int] = []
+    maxima: list[list[str]] = []
     flag = xpu_target.nsz_minmax
 
     def record(module: object) -> int:
-        counts.append(flag(module))
-        return counts[-1]
+        count = flag(module)
+        maxima.append(re.findall(r"llvm\.intr\.maximum[^\n]*", str(module)))
+        return count
 
     monkeypatch.setattr(xpu_target, "nsz_minmax", record)
     x = _randn(256, 512, dtype=F32)
     nan_kernels.assert_same_values(ir_kernels.row_amax(x), x.amax(-1))
-    assert counts and counts[0] > 0
+    assert maxima and maxima[0]
+    assert all("fastmath<nsz>" in line for line in maxima[0])
 
 
 def _nan_rows(*shape: int) -> torch.Tensor:

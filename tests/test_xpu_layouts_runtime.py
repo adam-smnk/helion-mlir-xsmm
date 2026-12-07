@@ -350,6 +350,8 @@ _LIGHTHOUSE_SUBSET = [
     "sibling_gemms_m2048",
     "attention_head64",
     "plain_gemm",
+    "gemm_m32",
+    "gemm_m8",
     "elementwise",
     "reduction",
 ]
@@ -361,6 +363,10 @@ def test_lighthouses_path_on_the_device(name: str) -> None:
     form = {
         "sibling_gemms_m2048": forms.FORMS["sibling_gemms_m2048"],
         "plain_gemm": forms.GEMM_FORM,
+        # GEMMs of fewer rows than lighthouse's 16 subgroups need, which its
+        # parameter selection lays out since lighthouse 2b9e1e6.
+        "gemm_m32": forms.FORMS["gemm_m32"],
+        "gemm_m8": forms.FORMS["gemm_m8"],
         "elementwise": forms.ELEMENTWISE_FORM,
         "reduction": forms.REDUCTION_FORM,
         "attention_head64": forms.Form(

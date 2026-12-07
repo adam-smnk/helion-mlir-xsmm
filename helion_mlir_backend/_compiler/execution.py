@@ -94,8 +94,10 @@ def _rename_entry(module: ir.Module, entry: str) -> None:
 
 def inline_module(module: ir.Module) -> ir.Module:
     """Inline phase and helper functions into the entry and update loop-carried
-    values in place."""
-    with module.context, ir.Location.unknown():
+    values in place. Under the compile lock: the bindings release the GIL while
+    passes run, and another thread loading a dialect into the shared context then
+    aborts the process (:mod:`compile_lock`)."""
+    with compile_lock(), module.context, ir.Location.unknown():
         PassManager.parse("builtin.module(inline,canonicalize)").run(module.operation)
         update_carried_values_in_place(module)
         PassManager.parse("builtin.module(canonicalize)").run(module.operation)
@@ -591,7 +593,9 @@ def _compile_entry(
     lowered = _inline_and_lower(module, entry, target, pipeline, stop_at, debug)
     if not full:
         raise LoweringStoppedError(target.name, stop_at)
-    with _stage("JIT compilation"):
+    # Under the compile lock: the bindings release the GIL while an engine is
+    # created from the shared context (see inline_module).
+    with _stage("JIT compilation"), compile_lock():
         runner = target.runner(lowered)
     return CompiledEntry(entry, args, runner, target, read_order, *indices)
 
