@@ -1442,6 +1442,8 @@ def test_stage_dumps(monkeypatch: pytest.MonkeyPatch) -> None:
         "cleanup",
         "vectorized",
         "nan-maxima",
+        "unit-dims",
+        "exact-trig",
         "bufferized",
         "partial-tiles",
         "host-legalized",

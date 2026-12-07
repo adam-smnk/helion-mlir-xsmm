@@ -42,7 +42,8 @@ elementwise ops or flash attention. The `xegpu_*` config keys set XeGPU paramete
 kernel (`helion_mlir_backend/_compiler/targets/xpu_params.py`).
 
 Running needs PyTorch with XPU support and an LLVM built with the SPIR-V target and the Level
-Zero runtime, with its MLIR Python bindings on `PYTHONPATH`. Without a device,
+Zero runtime, at the commit of the `mlir-python-bindings` wheel lighthouse pins, with its MLIR
+Python bindings on `PYTHONPATH`. Without a device,
 `helion_mlir_backend.lower_mlir(kernel, args, target="xpu", stop_at="xegpu-wg")` returns the IR.
 
 ## Install
