@@ -21,8 +21,7 @@ XeGPU) and ``xevm`` (LLVM/XeVM without device binaries). Binaries need the SPIR-
 target, execution the Level Zero runtime (``libmlir_levelzero_runtime.so``). The
 ``binary`` stop point lowers to ``xevm``, then rewrites the XeVM modules'
 counted allocas (``xevm_alloca_arrays``, a SPIR-V backend workaround), the bf16
-extensions (``xevm_bf16_extensions``) and f32 ``fabs`` (``xevm_fabs``, both IGC
-workarounds), orders long tile math (``xevm_tile_order``), and emits the binaries: the ``xevm`` stop point's IR precedes
+extensions (``xevm_bf16_extensions``, kept for the code IGC emits), orders long tile math (``xevm_tile_order``), and emits the binaries: the ``xevm`` stop point's IR precedes
 those rewrites.
 """
 
@@ -77,9 +76,6 @@ from ..mlir_transforms.xegpu_block_surfaces import check_block_surfaces
 from ..mlir_transforms.xegpu_sfc_walk import walk_on_curve
 from ..mlir_transforms.xevm_alloca_arrays import alloca_arrays
 from ..mlir_transforms.xevm_bf16_extensions import bf16_extensions_as_shifts
-from ..mlir_transforms.xevm_fabs import fabs_as_integer_min
-from ..mlir_transforms.xevm_lane_compares import compare_lanes
-from ..mlir_transforms.xevm_lane_conversions import convert_lanes_where_computed
 from ..mlir_transforms.xevm_lane_reductions import check_lane_reductions
 from ..mlir_transforms.xevm_lane_reductions import check_transposed_reads
 from ..mlir_transforms.xevm_nsz_minmax import nsz_minmax
@@ -269,8 +265,7 @@ def _stages(
         stages[index] = ("xevm", lowering)
     if stop_at in ("xevm-final", "binary"):
         # Between the LLVM/XeVM lowering and the binary: see xevm_alloca_arrays,
-        # xevm_nsz_minmax, xevm_unit_clamps, xevm_bf16_extensions, xevm_fabs,
-        # xevm_lane_compares and xevm_lane_conversions;
+        # xevm_nsz_minmax, xevm_unit_clamps and xevm_bf16_extensions;
         # _ToBinary for xevm_tile_order.
         stages.extend(
             [
@@ -278,10 +273,10 @@ def _stages(
                 ("xevm-nsz-minmax", _NszMinMax()),
                 # Before the extensions: it looks through them.
                 ("xevm-unit-clamps", _UnitClamps()),
+                # Kept although IGC 2.43 rounds bf16 math right: without it IGC
+                # narrows the f32 math on extended bf16 values to slower code.
+                # Remove it once a kernel-level form or IGC makes it unneeded.
                 ("xevm-bf16-extensions", _Bf16Extensions()),
-                ("xevm-fabs", _FabsAsIntegerMin()),
-                ("xevm-lane-compares", _CompareLanes()),
-                ("xevm-lane-conversions", _LaneConversions()),
             ]
         )
     if stop_at == "binary":
@@ -818,20 +813,11 @@ class _UnitClamps(Stage):
 
 
 class _Bf16Extensions(Stage):
-    """bf16-to-f32 extensions as integer shifts (works around IGC narrowing f32
-    math on them to bf16 math, which truncates, :mod:`xevm_bf16_extensions`)."""
+    """bf16-to-f32 extensions as integer shifts, so IGC keeps the f32 math on them
+    rather than narrowing it to bf16 math (:mod:`xevm_bf16_extensions`)."""
 
     def apply(self, module: ir.Module) -> ir.Module:
         bf16_extensions_as_shifts(module)
-        return module
-
-
-class _FabsAsIntegerMin(Stage):
-    """f32 ``fabs`` in integer ops (works around IGC's no-op bf16 ``fabs``,
-    :mod:`xevm_fabs`)."""
-
-    def apply(self, module: ir.Module) -> ir.Module:
-        fabs_as_integer_min(module)
         return module
 
 
@@ -846,24 +832,6 @@ class _CheckPrints(Stage):
             module.operation.attributes[LOWERING_WARNINGS_ATTR] = ir.ArrayAttr.get(
                 [ir.StringAttr.get(line) for line in warnings_found]
             )
-        return module
-
-
-class _CompareLanes(Stage):
-    """Vector compares lane by lane (works around IGC's one-row ``fabs`` and ``abs``,
-    :mod:`xevm_lane_compares`)."""
-
-    def apply(self, module: ir.Module) -> ir.Module:
-        compare_lanes(module)
-        return module
-
-
-class _LaneConversions(Stage):
-    """A narrowing conversion of a vector built by lanes, lane by lane (works around
-    IGC's vectorized cast before its operand, :mod:`xevm_lane_conversions`)."""
-
-    def apply(self, module: ir.Module) -> ir.Module:
-        convert_lanes_where_computed(module)
         return module
 
 

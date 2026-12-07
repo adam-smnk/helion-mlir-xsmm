@@ -16,8 +16,11 @@ f32 between the same two conversions). A plain f32-to-bf16 conversion
 not ``fpext``s: the shrinking needs them (or constants exact in bf16).
 Reproducer (helion-mlir-dev): ``agent-wiki/upstream-repro/igc-bf16-rounding/``.
 
-Removal: when that reproducer's bf16 adds and muls all round to nearest even, on the IGC builds
-the XPU target supports, and ``tests/test_xpu_runtime.py``'s bf16 checks pass without this stage.
+IGC 2.43 (driver 26.44, the build the XPU target supports) rounds that reproducer's bf16 adds
+and muls right, and ``tests/test_xpu_runtime.py``'s bf16 checks pass without this stage. It
+stays for speed: without it IGC narrows the math and emits longer code, which made bf16
+elementwise kernels such as softplus slower on the B50 (helion-mlir-dev's
+``agent-wiki/helion-mlir-backend/perf-gaps/xpu.md``). Remove it when that no longer holds.
 
 Rejected alternatives, tried on the device: an explicit round-to-nearest-even
 in integer ops instead of the ``fptrunc`` is right on its own, but its NaN test

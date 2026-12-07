@@ -111,11 +111,10 @@ VECTORIZER = "igc_vectorizer"
 """Per GPU kernel: IGC's vectorizer ``"cmp"`` (on but for vector compares, the default,
 ``xpu_transforms.IGC_OPTIONS``) or ``"off"`` (the escape hatch, ``IGC_OPTIONS_OFF``). Not
 an XeGPU parameter: it picks the kernel's IGC options. Never chosen automatically and
-not searched. ``xevm_lane_conversions`` avoids the bug ``"cmp"`` leaves exposed.
-Nothing checks the binary at compile time, as IGC versions differ.
+not searched. Nothing checks the binary at compile time, as IGC versions differ.
 
-On an Arc B50 with IGC 2.41, every kernel benchmarked here gives correct results; the
-two known bugs are avoided by this option and an IR rewrite, on that one IGC build.
+On an Arc B50 with IGC 2.43 (driver 26.44, the one the XPU target supports), every
+kernel benchmarked here gives correct results; the known bug is avoided by this option.
 Other kernels and other builds are not proven: ``agent-tools/igc_binary_check.py`` in
 helion-mlir-dev checks a kernel's binaries, and ``igc_vectorizer="off"`` is the escape
 hatch."""

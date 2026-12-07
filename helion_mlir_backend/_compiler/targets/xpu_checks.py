@@ -114,8 +114,9 @@ and output dtype, in f32 and in the input's own dtype (Arc B50, IGC of
 ``tests/test_xpu_runtime.py``: ``test_math_every_pattern``, every bf16 and f16
 pattern; ``test_math_functions``, compound forms). Any other
 function in those forms is rejected: these forms hit IGC miscompiles that the
-pipeline works around (``xpu_transforms.IGC_OPTIONS``, ``xevm_bf16_extensions``,
-``xevm_fabs``), and a function nobody ran on the device has no such evidence.
+pipeline works around (``xpu_transforms.IGC_OPTIONS``, ``xevm_bf16_extensions``; IGC
+2.41 also needed an ``fabs`` rewrite), and a function nobody ran on the device has no
+such evidence.
 f32 math on f32 values is not affected."""
 
 

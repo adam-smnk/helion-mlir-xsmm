@@ -185,7 +185,9 @@ def test_kernels_run_after_a_lowering_that_exits(
         _kernel(_good)(x)
         torch.xpu.synchronize()
     with (
-        mock.patch.object(xpu, "compare_lanes", functools.partial(_llvm_error, code=1)),
+        mock.patch.object(
+            xpu, "unit_clamps_without_sat", functools.partial(_llvm_error, code=1)
+        ),
         pytest.raises(RuntimeError, match="with exit code 1: LLVM ERROR"),
     ):
         _kernel(_dying)(x)
