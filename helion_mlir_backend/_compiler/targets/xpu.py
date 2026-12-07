@@ -37,13 +37,16 @@ import re
 from typing import TYPE_CHECKING
 import warnings
 
+from lighthouse.dialects.transform import transform_ext
 from lighthouse.execution.runner import Runner
 from lighthouse.ingress.torch.compile import TorchMemoryManager
 from lighthouse.pipeline.driver import BackendDriver
 from lighthouse.pipeline.stage import Stage
 from lighthouse.pipeline.stage import TransformStage
 from lighthouse.schedule import xegpu
+from lighthouse.schedule.builders import schedule_boilerplate
 from lighthouse.utils.mlir import get_mlir_library_path
+from mlir.dialects import transform
 import mlir.ir as ir
 from mlir.passmanager import PassManager
 import torch
@@ -85,7 +88,6 @@ from ..mlir_transforms.xevm_tile_order import order_tile_chunks
 from ..mlir_transforms.xevm_tile_order import spill_bytes
 from ..mlir_transforms.xevm_tile_order import tile_math_grfs
 from ..mlir_transforms.xevm_unit_clamps import unit_clamps_without_sat
-from ..mlir_transforms.xpu_bool_casts import select_bool_casts
 from ..mlir_transforms.xpu_math_approx import approximate_math
 from ..mlir_transforms.xpu_math_approx import fold_extended_splats
 from .base import MLIRTarget
@@ -231,7 +233,7 @@ def _stages(
         ("print-reads", _CheckPrints()),
         # Row results stored as [rows, 1] columns: see keep_row_dims.
         ("row-results", _KeepRowDims()),
-        # A SPIR-V backend abort on bool to float casts: see xpu_bool_casts.
+        # A SPIR-V backend abort on bool to float casts: see _BoolCasts.
         ("bool-casts", _BoolCasts()),
         ("xegpu-initial", xegpu.vector_to_xegpu_schedule()),
         ("xegpu-wg", xpu_transforms.annotate_kernels(entry, kernels)),
@@ -346,11 +348,45 @@ class _StoreWriteBack(Stage):
 
 
 class _BoolCasts(Stage):
-    """Bool to float casts as selects (:mod:`xpu_bool_casts`)."""
+    """Bool to float casts as selects: lighthouse's ``expand_bool_to_float`` (it
+    works around an abort in LLVM's SPIR-V backend on ``uitofp`` of 8 or 16 ``i1``
+    lanes; reproducer ``upstream-repro/spirv-bool-to-float`` in the wiki). It
+    rewrites unsigned casts only. A signed cast of a vector of ``i1`` would reach
+    the same abort; no kernel tried makes one (bool tiles convert unsigned), so it
+    is refused here, by name, rather than aborting ``llc``."""
 
     def apply(self, module: ir.Module) -> ir.Module:
-        select_bool_casts(module)
-        return module
+        signed = _signed_vector_bool_casts(module)
+        if signed:
+            raise UnsupportedOperationError(
+                "a signed conversion of a vector of booleans on XPU",
+                reason=f"{signed} 'arith.sitofp' of a vector of i1 in a GPU kernel; "
+                "LLVM's SPIR-V backend aborts on them",
+                alternatives=["an unsigned conversion: mask.to(dtype)", _CPU],
+            )
+        with schedule_boilerplate() as (schedule, named_seq):
+            transform_ext.expand_bool_to_float(named_seq.bodyTarget)
+            transform.yield_()
+        return TransformStage(schedule, module.context).apply(module)
+
+
+def _signed_vector_bool_casts(module: ir.Module) -> int:
+    """How many ``arith.sitofp`` of a vector of ``i1`` the ``gpu.module`` ops of
+    ``module`` hold."""
+    found = 0
+
+    def visit(op: ir.Operation) -> ir.WalkResult:
+        nonlocal found
+        if op.name == "arith.sitofp" and isinstance(op.operands[0].type, ir.VectorType):
+            element = ir.VectorType(op.operands[0].type).element_type
+            if isinstance(element, ir.IntegerType) and element.width == 1:
+                found += 1
+        return ir.WalkResult.ADVANCE
+
+    for top in module.body.operations:
+        if top.operation.name == "gpu.module":
+            top.operation.walk(visit)
+    return found
 
 
 class _NanMaxima(Stage):
