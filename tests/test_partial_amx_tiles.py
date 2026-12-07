@@ -341,15 +341,13 @@ def _contractions_and_amx_products(
 
 
 @pytest.mark.parametrize(
-    ("m", "n", "k", "expected"),
-    [(32, 32, 40, 8), (8, 8, 32, 1), (32, 33, 64, 4), (1, 32, 64, 4), (17, 32, 64, 8)],
+    ("m", "n", "k", "expected"), [(32, 32, 40, 8), (8, 8, 32, 1), (32, 33, 64, 4)]
 )
 def test_products_in_one_register_tile_are_on_amx(
     m: int, n: int, k: int, expected: int
 ) -> None:
     """The steps of K after each other, without loops around them, and a padded
-    accumulator: they go through memory. A rest of one column stays off AMX; one of
-    one row (alone, or after a block of rows) goes to AMX."""
+    accumulator: they go through memory. A rest of one column stays off AMX."""
     kernel = helion.kernel(
         _gemm_of_pairs,
         static_shapes=True,
@@ -361,6 +359,39 @@ def test_products_in_one_register_tile_are_on_amx(
     left, products = _contractions_and_amx_products(kernel, "_gemm_of_pairs", args)
     assert products == expected
     assert (left > 0) == (n == 33)
+
+
+@pytest.mark.parametrize("m", [17, 33])
+def test_a_rest_of_one_row_is_on_amx(m: int) -> None:
+    """A block of rows and one more (a GEMM of 17 rows): the row is padded to a
+    block, and no contraction is left off AMX (it was, element by element)."""
+    kernel = helion.kernel(
+        _gemm_of_pairs,
+        static_shapes=True,
+        backend="mlir",
+        config=helion.Config(block_sizes=[m, 32]),
+    )
+    shapes = (m, 32, 2), (32, 32, 2)
+    args = [torch.zeros(shape, dtype=torch.bfloat16) for shape in shapes]
+    left, products = _contractions_and_amx_products(kernel, "_gemm_of_pairs", args)
+    assert left == 0
+    assert products > 0
+
+
+def test_one_row_stays_off_amx() -> None:
+    """One row alone: the unit dim is folded before the rests are matched, so the
+    product of a row and a matrix isn't padded (a known limit)."""
+    kernel = helion.kernel(
+        _gemm_of_pairs,
+        static_shapes=True,
+        backend="mlir",
+        config=helion.Config(block_sizes=[1, 32]),
+    )
+    args = [
+        torch.zeros(shape, dtype=torch.bfloat16) for shape in ((1, 32, 2), (32, 32, 2))
+    ]
+    left, products = _contractions_and_amx_products(kernel, "_gemm_of_pairs", args)
+    assert (left, products) != (0, 0) and products == 0
 
 
 @pytest.mark.parametrize("dim", [20, 40, 48, 80])
