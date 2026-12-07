@@ -1332,23 +1332,18 @@ def test_attention_row_maxima_after_other_kernels() -> None:
         assert torch.equal(kernel(q, k, v), out)
 
 
-def test_device_row_maxima_get_nsz(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_device_row_maxima_get_nsz() -> None:
     """The binary's row maxima take the cheap form: every one has ``nsz``, from
-    ``xevm_nsz_minmax`` or, since llvm-project 92386596a, from XeGPU's lowering."""
-    monkeypatch.setenv("HELION_MLIR_COMPILE_TIMEOUT", "0")  # lower in-process
-    maxima: list[list[str]] = []
-    flag = xpu_target.nsz_minmax
-
-    def record(module: object) -> int:
-        count = flag(module)
-        maxima.append(re.findall(r"llvm\.intr\.maximum[^\n]*", str(module)))
-        return count
-
-    monkeypatch.setattr(xpu_target, "nsz_minmax", record)
+    ``nsz_reductions`` through XeGPU's lowering (llvm-project 92386596a), and the values
+    are torch's."""
     x = _randn(256, 512, dtype=F32)
+    lowered = str(
+        lower_mlir(ir_kernels.row_amax, [x], target="xpu", stop_at="xevm-final")
+    )
+    maxima = re.findall(r"llvm\.intr\.maximum[^\n]*", lowered)
+    assert maxima
+    assert all("fastmath<nsz>" in line for line in maxima)
     nan_kernels.assert_same_values(ir_kernels.row_amax(x), x.amax(-1))
-    assert maxima and maxima[0]
-    assert all("fastmath<nsz>" in line for line in maxima[0])
 
 
 def _nan_rows(*shape: int) -> torch.Tensor:
@@ -1386,7 +1381,7 @@ def test_reductions_propagate_nan(name: str) -> None:
 
 @pytest.mark.parametrize("dtype", [BF16, F16, F32], ids=["bf16", "f16", "f32"])
 def test_reductions_of_mixed_zeros_give_a_zero(dtype: torch.dtype) -> None:
-    """``nsz`` (``xevm_nsz_minmax``) gives up the sign of a zero over rows of mixed
+    """``nsz`` (``nsz_reductions``) gives up the sign of a zero over rows of mixed
     zeros, nothing else: the same values as torch, a NaN row stays NaN."""
     x = _randn(256, 512, dtype=dtype)
     x[6] = 0.0

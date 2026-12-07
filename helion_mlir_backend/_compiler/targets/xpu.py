@@ -78,7 +78,6 @@ from ..mlir_transforms.xevm_alloca_arrays import alloca_arrays
 from ..mlir_transforms.xevm_bf16_extensions import bf16_extensions_as_shifts
 from ..mlir_transforms.xevm_lane_reductions import check_lane_reductions
 from ..mlir_transforms.xevm_lane_reductions import check_transposed_reads
-from ..mlir_transforms.xevm_nsz_minmax import nsz_minmax
 from ..mlir_transforms.xevm_tile_order import ORDER_FIRST_ABOVE
 from ..mlir_transforms.xevm_tile_order import order_tile_chunks
 from ..mlir_transforms.xevm_tile_order import spill_bytes
@@ -265,12 +264,11 @@ def _stages(
         stages[index] = ("xevm", lowering)
     if stop_at in ("xevm-final", "binary"):
         # Between the LLVM/XeVM lowering and the binary: see xevm_alloca_arrays,
-        # xevm_nsz_minmax, xevm_unit_clamps and xevm_bf16_extensions;
+        # xevm_unit_clamps and xevm_bf16_extensions;
         # _ToBinary for xevm_tile_order.
         stages.extend(
             [
                 ("xevm-allocas", _AllocaArrays()),
-                ("xevm-nsz-minmax", _NszMinMax()),
                 # Before the extensions: it looks through them.
                 ("xevm-unit-clamps", _UnitClamps()),
                 # Kept although IGC 2.43 rounds bf16 math right: without it IGC
@@ -791,15 +789,6 @@ class _NszReductions(Stage):
 
     def apply(self, module: ir.Module) -> ir.Module:
         nsz_reductions(module)
-        return module
-
-
-class _NszMinMax(Stage):
-    """The flag XeGPU's lowering drops, back on the row maxima
-    (:mod:`xevm_nsz_minmax`)."""
-
-    def apply(self, module: ir.Module) -> ir.Module:
-        nsz_minmax(module)
         return module
 
 

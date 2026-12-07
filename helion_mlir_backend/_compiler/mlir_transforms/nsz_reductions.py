@@ -17,8 +17,8 @@ torch on the XPU: 1 row of 256 in the review's comparison of ``amax``, ``amin``,
 kept. NaN still propagates.
 
 Set on the reduction, where the kernel still says what it means: a choice of the math, not
-a workaround. XeGPU's lowering drops the flag for now, so :mod:`xevm_nsz_minmax` puts it back
-after LLVM lowering. Only reductions without flags, and only those in a ``gpu.module``, are
+a workaround. XeGPU's lowering keeps the flag down to ``llvm.intr.maximum`` (llvm-project
+92386596a). Only reductions without flags, and only those in a ``gpu.module``, are
 changed.
 """
 

@@ -1,6 +1,6 @@
-"""``nsz_reductions`` and ``xevm_nsz_minmax``: maximum and minimum reductions get ``nsz``,
-XeGPU's lowering drops it, the stage puts it back; everything else is left alone. IR only:
-no XPU or SPIR-V target needed."""
+"""``nsz_reductions``: maximum and minimum reductions get ``nsz``, which XeGPU's lowering
+keeps down to the LLVM intrinsics; everything else is left alone. IR only: no XPU or
+SPIR-V target needed."""
 
 from __future__ import annotations
 
@@ -9,76 +9,12 @@ import re
 import helion
 import helion.language as hl
 from mlir import ir
-import pytest
 import torch
 
 from tests.harness import xpu_tensor
 
 from helion_mlir_backend import lower_mlir
 from helion_mlir_backend._compiler.mlir_transforms.nsz_reductions import nsz_reductions
-from helion_mlir_backend._compiler.mlir_transforms.xevm_nsz_minmax import nsz_minmax
-
-
-def _module(body: str, target: str = '[#xevm.target<chip = "bmg">]') -> str:
-    return f"""
-module attributes {{gpu.container_module}} {{
-  gpu.module @k {target} {{
-    llvm.func spir_kernelcc @k(%a: f32, %b: f32, %v: vector<1xf32>) {{
-      {body}
-      llvm.return
-    }}
-  }}
-  llvm.func @host(%a: f32, %b: f32) -> f32 {{
-    %h = llvm.intr.maximum(%a, %b) : (f32, f32) -> f32
-    llvm.return %h : f32
-  }}
-}}"""
-
-
-def _rewrite(text: str) -> tuple[int, str]:
-    with ir.Context(), ir.Location.unknown():
-        module = ir.Module.parse(text)
-        count = nsz_minmax(module)
-        assert module.operation.verify()
-        return count, str(module)
-
-
-def _parsed(text: str) -> str:
-    with ir.Context():
-        return str(ir.Module.parse(text))
-
-
-def test_device_minima_and_maxima_get_nsz() -> None:
-    count, text = _rewrite(
-        _module(
-            "%0 = llvm.intr.maximum(%a, %b) : (f32, f32) -> f32\n"
-            "%1 = llvm.intr.minimum(%a, %b) : (f32, f32) -> f32\n"
-            "%2 = llvm.intr.maximum(%v, %v) : "
-            "(vector<1xf32>, vector<1xf32>) -> vector<1xf32>"
-        )
-    )
-    assert count == 3
-    assert text.count("<nsz>") == 3
-    # The host's keeps its signed-zero order.
-    host = text[text.index("llvm.func @host") :]
-    assert "fastmath" not in host and "llvm.intr.maximum" in host
-
-
-def test_others_are_left_alone() -> None:
-    body = (
-        "%0 = llvm.intr.maxnum(%a, %b) : (f32, f32) -> f32\n"
-        "%1 = llvm.intr.minnum(%a, %b) : (f32, f32) -> f32\n"
-        "%2 = llvm.fadd %a, %b : f32\n"
-        "%3 = llvm.intr.maximum(%a, %b) fastmath<nnan> : "
-        "(f32, f32) -> f32"
-    )
-    text = _module(body)
-    assert _rewrite(text) == (0, _parsed(text))
-
-
-def test_modules_without_an_xevm_target_are_left_alone() -> None:
-    text = _module("%0 = llvm.intr.maximum(%a, %b) : (f32, f32) -> f32", target="")
-    assert _rewrite(text) == (0, _parsed(text))
 
 
 def amax_rows(x: torch.Tensor) -> torch.Tensor:
@@ -107,26 +43,16 @@ def _amax_ir(stage: str) -> str:
 _MAXIMA = r"llvm\.intr\.maximum[^\n]*"
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "removal condition met: XeGPU keeps the reductions' fast-math flags since "
-        "llvm-project 92386596a (in the XPU LLVM 9af38dfa8); xevm-nsz-minmax is a no-op "
-        "there. Remove the stage and this test (deleting files waits for approval)."
-    ),
-)
-def test_xegpu_still_drops_the_reductions_flag() -> None:
-    """This stage's removal condition, as a test: it fails when upstream keeps the flag
-    set by ``nsz_reductions``. Then remove ``xevm-nsz-minmax`` and this test."""
-    maxima = re.findall(_MAXIMA, _amax_ir("xevm"))
-    assert maxima
-    assert not [line for line in maxima if "nsz" in line]
-
-
-def test_the_stage_puts_the_flag_on_every_row_maximum() -> None:
-    maxima = re.findall(_MAXIMA, _amax_ir("xevm-final"))
-    assert maxima
-    assert all("<nsz>" in line for line in maxima)
+def test_xegpu_keeps_the_reductions_flag() -> None:
+    """``nsz_reductions`` sets ``nsz`` on the reductions, and XeGPU's lowering keeps it
+    down to ``llvm.intr.maximum`` (llvm-project 92386596a, in the XPU LLVM 9af38dfa8),
+    where a stage once had to put it back. If this fails after an LLVM update, the flag
+    is dropped again: helion-mlir-dev's
+    ``agent-wiki/upstream-repro/xegpu-reduction-fastmath/``."""
+    for stage in ("xevm", "xevm-final"):
+        maxima = re.findall(_MAXIMA, _amax_ir(stage))
+        assert maxima
+        assert all("<nsz>" in line for line in maxima), stage
 
 
 def test_only_maximum_and_minimum_reductions_of_kernels_get_the_flag() -> None:
