@@ -288,6 +288,78 @@ def test_masked_elements_may_lie_outside() -> None:
         assert_untouched(base)
 
 
+# --- positions shifted before the range ---------------------------------------------------
+
+
+@kernel(16, 8)
+def causal_window(
+    q: torch.Tensor, x: torch.Tensor, w: torch.Tensor, out: torch.Tensor
+) -> torch.Tensor:
+    """A causal convolution of each range over its own rows (vLLM's
+    causal_conv1d_fwd_cpu): ``t.index`` plus a negative constant, masked at the
+    range's start, is one position per lane, also in a tile that begins at 0."""
+    for r, d in hl.tile([q.size(0) - 1, x.size(1)], block_size=[1, None]):
+        start = q[r.begin]
+        for t in hl.tile(start, q[r.begin + 1]):
+            acc = hl.zeros([t, d], dtype=x.dtype)
+            for k in hl.static_range(4):
+                at = t.index + (k - 3)
+                inside = (at >= start)[:, None]
+                acc = acc + w[d, k][None, :] * hl.load(x, [at, d], extra_mask=inside)
+            out[t, d] = acc
+    return out
+
+
+@kernel(16, 8)
+def shifted_stores(q: torch.Tensor, x: torch.Tensor, out: torch.Tensor) -> torch.Tensor:
+    for r, d in hl.tile([q.size(0) - 1, x.size(1)], block_size=[1, None]):
+        start = q[r.begin]
+        for t in hl.tile(start, q[r.begin + 1]):
+            at = t.index + (-2)
+            hl.store(out, [at, d], x[t, d], extra_mask=(at >= start)[:, None])
+    return out
+
+
+@kernel(8, 16)
+def shifted_back(x: torch.Tensor, out: torch.Tensor) -> torch.Tensor:
+    for t, d in hl.tile(x.shape):
+        at = t.index + (-1)
+        out[t, d] = hl.load(x, [at, d], extra_mask=(at >= 0)[:, None])
+    return out
+
+
+def causal_window_reference(q: torch.Tensor, x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+    out = torch.zeros_like(x)
+    for a, b in ranges(q):
+        for i in range(a, b):
+            for k in range(4):
+                if i + k - 3 >= a:
+                    out[i] += w[:, k] * x[i + k - 3]
+    return out
+
+
+@pytest.mark.parametrize("bounds", [(0, 7), RAGGED], ids=["one", "ragged"])
+def test_positions_shifted_before_the_range(bounds: tuple[int, ...]) -> None:
+    """Regression: such a tile was taken as a window of x beginning before it,
+    so nothing of it was read (vLLM's causal_conv1d_fwd_cpu, seqlen 7)."""
+    q = offsets(*bounds)
+    x = torch.randint(-4, 5, (bounds[-1], 32)).float()
+    w = torch.randint(-4, 5, (32, 4)).float()
+    expected = causal_window_reference(q, x, w)
+    assert torch.equal(causal_window(q, x, w, torch.zeros_like(x)), expected)
+    assert_as_reference(causal_window, q, x, w, torch.zeros_like(x))
+    out = torch.zeros_like(x)
+    for a, b in ranges(q):
+        out[a : max(a, b - 2)] = x[a + 2 : b]
+    assert torch.equal(shifted_stores(q, x, torch.zeros_like(x)), out)
+
+
+def test_positions_shifted_before_the_tensor() -> None:
+    """Without bounds from a tensor; these were refused."""
+    x = torch.randn(21, 32)
+    assert_as_reference(shifted_back, x, torch.zeros_like(x))
+
+
 # --- kernels as serving engines run them ----------------------------------------------------
 
 
