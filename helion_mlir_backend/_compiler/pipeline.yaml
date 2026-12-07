@@ -164,6 +164,8 @@ Pipeline:
   - schedule: "helion_transforms.py[gen=split_copies]"
   - schedule: "helion_transforms.py[gen=split_transfers]"
   - schedule: "omp.py[gen=parallelize]"
+  ## A grid of runtime extent with one tile runs without starting the threads.
+  - schedule: "helion_transforms.py[gen=serial_single_iterations]"
   ## A fresh output's pages faulted in by each thread in a contiguous slice before
   ## the loop writing it: else dozens of threads zero the same huge pages at once.
   - schedule: "helion_transforms.py[gen=first_touch_outputs]"

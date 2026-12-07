@@ -20,6 +20,7 @@ from .fold_pad_unit_inserts import fold_pad_unit_inserts
 from .fold_unit_dim_collapses import fold_unit_dim_collapses
 from .forward_rows import forward_rows
 from .hoist_allocas import hoist_allocas
+from .serial_single_iterations import serial_single_iterations
 from .hoist_invariant_scalars import hoist_invariant_scalars
 from .insert_uncollapsed_tiles import insert_uncollapsed_tiles
 from .join_branch_layouts import join_branch_layouts
@@ -82,6 +83,7 @@ __all__ = [
     "fold_unit_dim_collapses",
     "forward_rows",
     "hoist_allocas",
+    "serial_single_iterations",
     "hoist_invariant_scalars",
     "insert_uncollapsed_tiles",
     "join_branch_layouts",
