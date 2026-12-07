@@ -384,7 +384,8 @@ def test_math_functions(name: str) -> None:
     every input and output dtype, in 2D tiles: compound forms (GELU, Mish, shared
     operands) and none rejected by the XPU math check. IGC computed most of the
     16-bit forms wrong before ``EnableVectorizer=0``, ``xevm_bf16_extensions``
-    and ``xevm_fabs`` (zeros, garbage or ``abs`` returning its operand). Full ranges,
+    and an ``fabs`` rewrite IGC 2.43 no longer needs (zeros, garbage or ``abs``
+    returning its operand). Full ranges,
     1D tiles and the input's own dtype: :func:`test_math_every_pattern`."""
     kernel = getattr(mk, f"k_{name}")
     for (i, in_dtype), (o, out_dtype) in itertools.product(

@@ -257,53 +257,6 @@ def test_xegpu_op_after_xevm_fails_the_xevm_stage() -> None:
     xpu_target._apply_stage("xegpu-initial", _Keep(), module, False)
 
 
-@pytest.mark.parametrize(
-    ("vector", "found"),
-    [
-        ("vector<16xf16>", []),
-        ("vector<8xf16>", []),
-        ("vector<4xf16>", ["llvm.intr.fabs vector<4xf16>"]),
-        ("vector<32xf16>", ["llvm.intr.fabs vector<32xf16>"]),
-        ("vector<16xf32>", ["llvm.intr.fabs vector<16xf32>"]),
-    ],
-)
-def test_only_the_dumped_lane_counts_of_f16_fabs_are_allowed(
-    vector: str, found: list[str]
-) -> None:
-    module = ir.Module.parse(
-        f"""
-llvm.func @f(%a: {vector}) -> () {{
-  %0 = llvm.intr.fabs(%a) : ({vector}) -> {vector}
-  llvm.return
-}}""",
-        ir.Context(),
-    )
-    assert ir_invariants.vector_compares_and_abs(module) == found
-
-
-def test_vector_compares_and_abs_are_found_scalars_are_not() -> None:
-    module = ir.Module.parse(
-        """
-llvm.func @f(%a: vector<4xf32>, %b: f32, %c: vector<4xi32>) -> () {
-  %0 = llvm.fcmp "olt" %a, %a : vector<4xf32>
-  %1 = llvm.fcmp "olt" %b, %b : f32
-  %2 = llvm.intr.fabs(%a) : (vector<4xf32>) -> vector<4xf32>
-  %3 = llvm.intr.fabs(%b) : (f32) -> f32
-  %4 = llvm.icmp "slt" %c, %c : vector<4xi32>
-  %5 = "llvm.intr.abs"(%c) <{is_int_min_poison = false}> : (vector<4xi32>) -> vector<4xi32>
-  llvm.return
-}
-""",
-        ir.Context(),
-    )
-    assert ir_invariants.vector_compares_and_abs(module) == [
-        "llvm.fcmp vector<4xi1>",
-        "llvm.icmp vector<4xi1>",
-        "llvm.intr.abs vector<4xi32>",
-        "llvm.intr.fabs vector<4xf32>",
-    ]
-
-
 @pytest.mark.isolated
 def test_a_good_lowering_passes_every_stage_check() -> None:
     ran: list[str] = []
@@ -350,7 +303,7 @@ def test_xevm_final_is_after_the_workaround_stages() -> None:
     assert "gpu.binary" not in final
     after_xevm = seen[seen.index("xevm") + 1 :]
     assert after_xevm[0] == "xevm-allocas"
-    assert after_xevm[-1] == "xevm-lane-conversions"
+    assert after_xevm[-1] == "xevm-bf16-extensions"
 
 
 def test_layout_of_reads_the_fields_of_one_attribute() -> None:
@@ -366,31 +319,6 @@ func.func @f(%t: !xegpu.tensor_desc<8x8xf32>) -> vector<8x8xf32> {
     assert ir_query.layout_of(op[0]) == ir_query.Layout((2, 1), (4, 8), None, (0, 1))
     assert ir_query.layout_of(op[1]) is None
     assert ir_query.layout_of(op[0], "layout_a") is None
-
-
-def test_vector_compare_after_the_workaround_stages_fails(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setattr(ir_invariants, "_WORKAROUND_STAGES", [("keep", _Keep())])
-    module = ir.Module.parse(
-        """
-llvm.func @f(%a: vector<4xf32>) -> () {
-  %0 = llvm.fcmp "olt" %a, %a : vector<4xf32>
-  llvm.return
-}""",
-        ir.Context(),
-    )
-    with pytest.raises(ir_invariants.IRInvariantError, match="llvm.fcmp"):
-        xpu_target._apply_stage("xevm", _Keep(), module, False)
-
-
-@pytest.mark.isolated
-def test_a_stop_at_xevm_remembers_the_workaround_stages() -> None:
-    with patch.dict(os.environ, {"HELION_MLIR_COMPILE_TIMEOUT": "0"}):
-        lower_xpu(_kernel(_times_two), [xpu_tensor(64, 64)], "xevm")
-    names = [name for name, _ in ir_invariants._WORKAROUND_STAGES]
-    assert names[0] == "xevm-allocas"
-    assert names[-1] == "xevm-lane-conversions"
 
 
 @pytest.mark.isolated

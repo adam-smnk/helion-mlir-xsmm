@@ -21,6 +21,7 @@ import shutil
 
 import helion
 import helion.language as hl
+from mlir import ir
 import pytest
 import torch
 import torch.nn.functional as F
@@ -41,7 +42,7 @@ from tests.ir_query import parse
 
 from helion_mlir_backend import lower_mlir
 from helion_mlir_backend._compiler import xpu_transforms
-from helion_mlir_backend._compiler.targets import xpu as xpu_target
+from helion_mlir_backend._compiler.targets.xpu import _narrows_f64
 from helion_mlir_backend._compiler.targets.xpu import bindings_emit_spirv
 
 pytestmark = pytest.mark.isolated
@@ -508,33 +509,24 @@ def _rounded_sine(x: torch.Tensor, out: torch.Tensor) -> torch.Tensor:
 
 
 @BINARIES
-def test_the_vectorizer_needs_the_lane_conversions(
+def test_the_vectorizer_converts_lanes_after_their_values(
     monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
 ) -> None:
-    """The default, ``"cmp"``, on the form of ``VectorizerAllowFPTRUNC``'s bug: a use
-    before its def in IGC's IR, stale registers in the output, unless
-    ``xevm_lane_conversions`` runs. If IGC no longer shows it without the rewrite, the
-    rewrite's removal condition may hold: see that module's docstring. The negative:
-    ``"off"`` without the rewrite."""
+    """The default, ``"cmp"``, on the form of ``VectorizerAllowFPTRUNC``'s bug: a
+    builtin's lanes, each in a block of its own, converted to bf16 as one vector. IGC
+    2.41 placed that conversion before the lanes' vector (a use before its def, stale
+    registers in the output), which an IR rewrite (``xevm_lane_conversions``) avoided;
+    IGC 2.43, the build the XPU target supports, builds the vector first. If this fails
+    after an IGC change, the bug is back: see helion-mlir-dev's
+    ``agent-wiki/upstream-repro/igc-vector-minmax/fptrunc/``."""
     monkeypatch.setenv("HELION_MLIR_COMPILE_TIMEOUT", "0")
     kernel = helion.kernel(_rounded_sine, backend="mlir", static_shapes=True)
     args = [xpu_tensor(64, 512, dtype=BF16), xpu_tensor(64, 512, dtype=BF16)]
-    rewrite = xpu_target.convert_lanes_where_computed
-    for choice, rewritten, wrong in (
-        ("cmp", False, True),
-        ("cmp", True, False),
-        ("off", False, False),
-    ):
-        directory = tmp_path / f"{choice}-{rewritten}"
-        directory.mkdir()
-        monkeypatch.setattr(
-            xpu_target,
-            "convert_lanes_where_computed",
-            rewrite if rewritten else lambda module: 0,
-        )
-        config = helion.Config(block_sizes=[32, 256], igc_vectorizer=[choice])
-        dump = _igc_dump(monkeypatch, directory, kernel, args, config)
-        assert bool(_dump_problems(dump)) == wrong, (choice, rewritten)
+    config = helion.Config(block_sizes=[32, 256], igc_vectorizer=["cmp"])
+    dump = _igc_dump(monkeypatch, tmp_path, kernel, args, config)
+    optimized = "".join(path.read_text() for path in dump.glob("*_optimized.ll"))
+    assert re.search(r"fptrunc <\d+ x float> .* to <\d+ x bfloat>", optimized)
+    assert _dump_problems(dump) == []
 
 
 _ROUNDED = ["sin", "log", "powf", "f64_sin"]
@@ -630,8 +622,8 @@ def test_compare_kernels_leave_igc_nothing_to_fold(
 ) -> None:
     """The check of the whole class: no vector ``llvm.*`` call but those IGC writes whole, and
     no element read that was never written (``llvm.fabs.v16f32``, ``llvm.abs.v16i32``: one
-    row of 16 written). ``_dump_problems``, on every problem's binary too, also has no vector
-    compare left: the static form of ``xevm_lane_compares``'s promise."""
+    row of 16 written on IGC 2.41), with the vector compares as the pipeline emits them.
+    ``_dump_problems``, on every problem's binary too, also has no vector compare left."""
     dtype = torch.int32 if name in compares.INT_ABS_KERNELS else torch.float32
     kernel = _kernel(_LANE_KERNELS[name], [32, 32])
     dump = _igc_dump(monkeypatch, tmp_path, kernel, [xpu_tensor(128, 256, dtype=dtype)])
@@ -874,3 +866,45 @@ def test_f64_narrowed_to_16_bits_matches_fp64(
         assert error <= 2**-6, (value, float(error))
         first = out if first is None else first
         assert torch.equal(out, first), value
+
+
+def _narrowing_module(body: str, args: str) -> str:
+    return f"""
+module attributes {{gpu.container_module}} {{
+  gpu.module @k [#xevm.target<O = 3>] {{
+    llvm.func spir_kernelcc @k({args}, %p: !llvm.ptr<1>) {{
+      {body}
+      llvm.return
+    }}
+  }}
+}}"""
+
+
+@pytest.mark.parametrize(
+    ("body", "args", "narrows"),
+    [
+        ("%r = llvm.fptrunc %a : f64 to f32", "%a: f64", True),
+        (
+            "%r = llvm.fptrunc %a : vector<8xf64> to vector<8xf32>",
+            "%a: vector<8xf64>",
+            True,
+        ),
+        ("%r = llvm.fptrunc %a : f32 to bf16", "%a: f32", False),
+        (
+            "%r = llvm.fptrunc %a : vector<8xf32> to vector<8xbf16>",
+            "%a: vector<8xf32>",
+            False,
+        ),
+        ("%r = llvm.fpext %a : f32 to f64", "%a: f32", False),
+    ],
+    ids=["scalar-f64", "vector-f64", "scalar-f32", "vector-f32", "widening"],
+)
+def test_narrowing_f64_turns_the_vectorizer_off(
+    body: str, args: str, narrows: bool
+) -> None:
+    """``_narrows_f64``: a module narrowing f64 compiles with ``IGCVectorizer`` off, as its
+    ``fptrunc`` of f64 still gives wrong rows on IGC 2.43 (helion-mlir-dev's
+    ``agent-wiki/upstream-repro/igc-vector-fabs/``, ``nar.ll``)."""
+    with ir.Context(), ir.Location.unknown():
+        module = ir.Module.parse(_narrowing_module(body, args))
+        assert _narrows_f64(module.operation) is narrows

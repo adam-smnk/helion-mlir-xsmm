@@ -1,5 +1,5 @@
 """What in IGC's dumps of a binary shows a miscompile that ``xpu_transforms.IGC_OPTIONS``
-and ``xevm_lane_conversions`` avoid, for the tests of ``tests/test_xpu_igc_workarounds.py``. The compile does not
+and the vectorizer choice of f64 narrowing avoid, for the tests of ``tests/test_xpu_igc_workarounds.py``. The compile does not
 check this: IGC versions differ. ``agent-tools/igc_binary_check.py`` in
 helion-mlir-dev reports the same and more for any dump.
 
@@ -7,11 +7,11 @@ helion-mlir-dev reports the same and more for any dump.
   execution size 1 into a multi-element variable: element 0 is written and the rest
   read stale registers.
 - A vector ``llvm.*`` call left in IGC's final LLVM IR, other than what its codegen handles per
-  lane: ``llvm.fabs.v16f32`` and ``llvm.abs.v16i32`` write one row of the vector
-  (``xevm_lane_compares``).
+  lane: ``llvm.fabs.v16f32`` and ``llvm.abs.v16i32`` wrote one row of the vector on
+  IGC 2.41 (compares were then split per lane in the IR); 2.43 writes all 16.
 - A value used before its def in a block of IGC's optimized LLVM IR, the signature of
-  ``VectorizerAllowFPTRUNC``'s bug: the conversion reads registers an earlier kernel
-  left.
+  ``VectorizerAllowFPTRUNC``'s bug (IGC 2.41; gone in 2.43): the conversion reads
+  registers an earlier kernel left.
 """
 
 from __future__ import annotations

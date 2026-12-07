@@ -168,39 +168,9 @@ def ops_without_layout(module: ir.Module) -> list[str]:
     ]
 
 
-def _vector_f16_fabs(op: ir.Operation) -> bool:
-    """``vector<16xf16>`` or ``vector<8xf16>`` ``fabs``, exactly: ``xevm_fabs`` leaves it
-    alone, and IGC scalarizes it, ``llvm.fabs.f16`` per lane in its final IR, and
-    ``test_math_every_pattern``'s f16 kernels match fp64. This rests on IGC's dumps (IGC 2.41,
-    helion-mlir-dev's agent-wiki/upstream-repro/igc-vector-fabs/f16-fabs-dumps.md), and
-    ``test_vector_f16_fabs_stays_scalar_in_igc`` keeps it checked. Other lane counts fail the
-    check:
-    ``xevm_fabs`` reports ``llvm.fabs.v4f16`` wrong."""
-    return op.name == "llvm.intr.fabs" and str(op.results[0].type) in (
-        "vector<16xf16>",
-        "vector<8xf16>",
-    )
-
-
-def vector_compares_and_abs(module: ir.Module) -> list[str]:
-    """Vector ``llvm.fcmp``/``icmp``/``fabs``/``abs``: IGC's vectorizer gets them wrong
-    (agent-wiki/upstream-repro/igc-vector-fabs/). Holds only after the ``xevm-*`` stages."""
-    names = ("llvm.fcmp", "llvm.icmp", "llvm.intr.fabs", "llvm.intr.abs")
-    return sorted(
-        {
-            f"{op.name} {op.results[0].type}"
-            for op in walk(module)
-            if op.name in names
-            and isinstance(op.results[0].type, ir.ShapedType)
-            and not _vector_f16_fabs(op)
-        }
-    )
-
-
 _STAGE_CHECKS: dict[str, tuple[str, Callable[[ir.Module], list[str]]]] = {
     "xegpu-wg": ("layouts", ops_without_layout),
     "xevm": ("xegpu-left", xegpu_ops_left),
-    "xevm-lane-conversions": ("vector-compare-or-abs", vector_compares_and_abs),
 }
 
 
@@ -243,16 +213,6 @@ def _checked_build(self: MLIRModuleBuilder) -> ir.Module:
     return module
 
 
-def _check_after_workaround_stages(module: ir.Module) -> None:
-    """A lowering that stops at ``xevm`` skips the ``xevm-*`` stages: they run on a copy,
-    so IR-only tests check what would become the binary."""
-    final = ir.Module.parse(str(module), module.context)
-    for _, stage in _WORKAROUND_STAGES:
-        final = stage.apply(final)
-    if found := vector_compares_and_abs(final):
-        _violation("vector-compare-or-abs", "after the xevm-* stages", found)
-
-
 def _mark_stage(text: str) -> None:
     """Under ``MARK_STAGES_VARIABLE``, on stdout unbuffered, also from a forked lowering:
     what an isolated test's output shows if it hangs."""
@@ -270,28 +230,11 @@ def _checked_apply_stage(
         check, findings = _STAGE_CHECKS[name]
         if found := findings(module):
             _violation(check, f"stage {name}", found)
-    if name == "xevm" and _WORKAROUND_STAGES:
-        _check_after_workaround_stages(module)
     return module
-
-
-def _checked_stages(
-    entry: str, kernels: object, stop_at: str, columns: object = ()
-) -> list[tuple[str, object]]:
-    """The stages of a lowering; remembers those a stop at ``xevm`` leaves out."""
-    stages = _STAGES(entry, kernels, stop_at, columns)
-    _WORKAROUND_STAGES.clear()
-    if stop_at == "xevm":
-        names = _STAGES(entry, kernels, "xevm-final", columns)
-        index = next(i for i, (name, _) in enumerate(names) if name == "xevm")
-        _WORKAROUND_STAGES.extend(names[index + 1 :])
-    return stages
 
 
 _BUILD = MLIRModuleBuilder.build
 _APPLY_STAGE = xpu_target._apply_stage
-_STAGES = xpu_target._stages
-_WORKAROUND_STAGES: list[tuple[str, object]] = []
 
 
 def valid_mode(mode: str) -> bool:
@@ -307,6 +250,5 @@ def install() -> None:
     for patcher in (
         patch.object(MLIRModuleBuilder, "build", _checked_build),
         patch.object(xpu_target, "_apply_stage", _checked_apply_stage),
-        patch.object(xpu_target, "_stages", _checked_stages),
     ):
         patcher.start()
