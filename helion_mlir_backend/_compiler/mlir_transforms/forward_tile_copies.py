@@ -31,7 +31,8 @@ Exact patterns:
 - a ``memref.copy`` between two ``memref.subview`` ops of one buffer with the same
   offsets, sizes and strides (operands and static values): it goes.
 
-- a ``vector.transfer_write`` into a ``memref`` with static shape, no mask, all
+- a ``vector.transfer_write`` into a ``memref`` with static strides in the dims it
+  keeps, no mask, all
   in bounds, whose permutation map keeps the vector's dims in order but drops a
   memref dim between two it keeps (the in-place store of a slice at a fixed
   middle index, e.g. ``x[t, h, 1, :]`` of heads ``h``): written onto the
@@ -187,8 +188,6 @@ def _rank_reduce_write(write: ir.Operation) -> bool:
     if not isinstance(base.type, ir.MemRefType):
         return False
     base_type = ir.MemRefType(base.type)
-    if not base_type.has_static_shape:
-        return False
     if not all(ir.BoolAttr(flag).value for flag in view.in_bounds):
         return False
     kept = _inner_dropped(ir.AffineMapAttr(view.permutation_map).value)
@@ -203,6 +202,11 @@ def _rank_reduce_write(write: ir.Operation) -> bool:
     except (RuntimeError, ValueError):
         return False
     dynamic = ir.ShapedType.get_dynamic_size()
+    if not base_type.has_static_shape and (
+        ir.ShapedType.get_dynamic_stride_or_offset() in [strides[d] for d in kept]
+    ):
+        # A runtime size outside the kept dims (e.g. a token count) is taken.
+        return False
     with ir.InsertionPoint(write), write.location:
         view_type = ir.MemRefType.get(
             list(vector_type.shape),
