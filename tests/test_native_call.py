@@ -490,6 +490,38 @@ def test_other_tensors_take_the_python_run(case: str, general_runs: list[str]) -
     assert bool(general_runs) == (case != "subclass")
 
 
+def test_size_one_dim_strides_run_natively(general_runs: list[str]) -> None:
+    # A size-1 dim's stride addresses nothing: ``[n, 1]`` read through
+    # strides (1, n) (e.g. a transposed ``[1, n]``) is the planned layout.
+    # (Helion binds such a tensor to a kernel of its own: a prepared call
+    # passes it to this run.)
+    x, y = torch.randn(16, 1), torch.randn(16, 1)
+    run_direct(scaled_add, [x, y])
+    run = _run(scaled_add, [x, y])
+    assert run.planned
+    before = run.native_calls
+    general_runs.clear()
+    x = torch.randn(1, 16).t()
+    assert x.stride() == (1, 16)
+    torch.testing.assert_close(run(x, y), x * 2.0 + y)
+    assert run.native_calls == before + 1
+    assert general_runs == []
+    # The stride of a dim of more than one element still decides.
+    x = torch.randn(32, 1)[::2]
+    torch.testing.assert_close(run(x, y), x * 2.0 + y)
+    assert run.native_calls == before + 1
+    assert general_runs
+
+
+def test_size_one_dim_strides_pass_in_place() -> None:
+    # call_in_place's Python checks, as the native ones.
+    same = execution._same_strides
+    assert same((1, 16), (1, 1), (16, 1))
+    assert same((2048, 1, 1), (2048, 2048, 1), (2, 1, 2048))
+    assert not same((2, 1), (1, 1), (16, 1))
+    assert not same((1, 16), (16, 1), (16, 16))
+
+
 def test_wrong_shape_and_dtype_report_the_general_errors() -> None:
     run, x, y = _planned_scaled_add()
     before = run.native_calls

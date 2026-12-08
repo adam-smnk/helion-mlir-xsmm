@@ -125,16 +125,21 @@ def test_non_contiguous_input_takes_general_path(general_calls: list[str]) -> No
     assert general_calls
 
 
-def test_unit_dim_with_other_stride_takes_general_path(
+def test_unit_dim_with_other_stride_is_passed_in_place(
     general_calls: list[str],
 ) -> None:
     x, y = torch.randn(8, 1, 16), torch.randn(8, 1, 16)
     torch.testing.assert_close(run_direct(add_rows, [x, y]), (x + y)[:, 0])
     general_calls.clear()
-    # Contiguous for torch, but not the strides the packed descriptor holds.
+    # Contiguous for torch, and the same addresses as the packed
+    # descriptor's strides: a size-1 dim's stride addresses nothing.
     odd = torch.randn(8, 16).as_strided((8, 1, 16), (16, 1, 1))
     assert odd.is_contiguous()
     torch.testing.assert_close(run_direct(add_rows, [odd, y]), (odd + y)[:, 0])
+    assert not general_calls
+    # A stride of a dim of more elements still decides.
+    wide = torch.randn(8, 1, 32)[..., ::2]
+    torch.testing.assert_close(run_direct(add_rows, [wide, y]), (wide + y)[:, 0])
     assert general_calls
 
 
