@@ -131,8 +131,11 @@ bool tensor_matches(const at::Tensor& t, at::ScalarType dtype, const Ints& sizes
     const auto t_sizes = impl->sizes();
     const auto t_strides = impl->strides();
     if (t_sizes.size() != sizes.size()) return false;
+    // A size-1 dim's stride addresses nothing (torch's contiguity ignores it
+    // too, e.g. ``x.transpose(1, 2)`` of a ``[b, n, 1]`` tensor).
     for (size_t i = 0; i < sizes.size(); ++i)
-      if (t_sizes[i] != sizes[i] || t_strides[i] != strides[i]) return false;
+      if (t_sizes[i] != sizes[i] || (t_strides[i] != strides[i] && sizes[i] != 1))
+        return false;
     if (t.is_neg() || t.is_conj()) return false;
     ptr = reinterpret_cast<int64_t>(t.data_ptr());
     return ptr != 0 && (alignment <= 1 || ptr % alignment == 0);
