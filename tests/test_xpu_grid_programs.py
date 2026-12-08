@@ -390,22 +390,18 @@ def test_vector_to_xegpu_skips_a_module_with_nothing_to_convert() -> None:
             TransformStage(xegpu.vector_to_xegpu_schedule(), context).apply(module)
 
 
-def _gpu_func(module: ir.Module) -> ir.Operation:
-    (func,) = _ops(module, "gpu.func")
-    return func
+def _plan(source: str, hints: object) -> object:
+    with ir.Context(), ir.Location.unknown():
+        module = ir.Module.parse(source)
+        (func,) = _ops(module, "gpu.func")
+        return xegpu_layouts.plan_scalar(func, hints)
 
 
 def test_a_kernel_without_tiles_takes_one_subgroup() -> None:
-    with ir.Context(), ir.Location.unknown():
-        plan = xegpu_layouts.plan_scalar(
-            _gpu_func(ir.Module.parse(_SCALAR_KERNEL)), xegpu_layouts.Hints()
-        )
-        assert (plan.grid.subgroups, plan.threads, plan.anchors) == (1, 16, [])
-        with pytest.raises(xegpu_layouts.HintError):
-            xegpu_layouts.plan_scalar(
-                _gpu_func(ir.Module.parse(_SCALAR_KERNEL)),
-                xegpu_layouts.Hints(sg_tile=(1, 16)),
-            )
+    plan = _plan(_SCALAR_KERNEL, xegpu_layouts.Hints())
+    assert (plan.grid.subgroups, plan.threads, plan.anchors) == (1, 16, [])
+    with pytest.raises(xegpu_layouts.HintError):
+        _plan(_SCALAR_KERNEL, xegpu_layouts.Hints(sg_tile=(1, 16)))
 
 
 @pytest.mark.parametrize(
@@ -421,9 +417,7 @@ def test_a_kernel_without_tiles_takes_one_subgroup() -> None:
 def test_a_kernel_with_tiles_is_not_scalar(line: str) -> None:
     """A copy or a vector is a tile for the other plans (or their refusals)."""
     source = _SCALAR_KERNEL.replace("gpu.return", line + "\n      gpu.return")
-    with ir.Context(), ir.Location.unknown():
-        func = _gpu_func(ir.Module.parse(source))
-        assert xegpu_layouts.plan_scalar(func, xegpu_layouts.Hints()) is None
+    assert _plan(source, xegpu_layouts.Hints()) is None
 
 
 # --- on the device: exact -------------------------------------------------------------
