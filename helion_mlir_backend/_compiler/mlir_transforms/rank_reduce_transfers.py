@@ -33,17 +33,25 @@ _SEGMENTS = "operandSegmentSizes"
 def _matrix_view(source: ir.Value, dropped: dict[int, ir.Value]) -> ir.Value | None:
     """The view of the ``memref`` ``source`` at the indices ``dropped`` of the
     dims they key (sizes 1 there, collapsed away), with its other dims whole;
-    ``None`` if it has no strided layout or a dynamic shape."""
+    ``None`` if it has no strided layout, or a runtime size or stride in a dim it
+    keeps (a runtime size in a dropped dim, e.g. a token count, is taken)."""
     source_type = ir.MemRefType(source.type)
     try:
-        source_type.get_strides_and_offset()
+        source_strides, _ = source_type.get_strides_and_offset()
     except (RuntimeError, ValueError):
         # No strided layout (e.g. an affine map).
         return None
-    if not source_type.has_static_shape:
+    rank, shape = source_type.rank, source_type.shape
+    if not source_type.has_static_shape and (
+        ir.ShapedType.get_dynamic_stride_or_offset() in source_strides
+        or any(
+            ir.ShapedType.is_dynamic_size(shape[dim])
+            for dim in range(rank)
+            if dim not in dropped
+        )
+    ):
         # The subview's type would need dynamic sizes spelled out.
         return None
-    rank, shape = source_type.rank, source_type.shape
     kept = [dim for dim in range(rank) if dim not in dropped]
     view = memref.subview(
         source,
