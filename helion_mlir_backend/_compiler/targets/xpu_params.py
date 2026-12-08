@@ -64,6 +64,7 @@ from mlir import ir
 from mlir.dialects import linalg
 
 from ..mlir.support.errors import XeGPUConfigError
+from ..mlir_transforms.check_programs_in_place import marked_dims
 from ..mlir_transforms.xegpu_elementwise import BLOCK_COLS
 from ..mlir_transforms.xegpu_elementwise import ElementwiseLayout
 from ..mlir_transforms.xegpu_elementwise import elementwise_layout
@@ -713,14 +714,16 @@ def _backward_slice(value: ir.Value, body: set[ir.Operation]) -> set[ir.Operatio
 
 def _elementwise_shape(loop: ir.Operation) -> ElementwiseShape | None:
     """The tiles of the elementwise grid loop ``loop``: the tensors its
-    ``tensor.parallel_insert_slice`` ops store and the slices of that shape it
+    ``tensor.parallel_insert_slice`` ops store (into a shared region, the tiles
+    stored into it: :func:`shared_region_tiles`) and the slices of that shape it
     loads (``None`` if it stores nothing)."""
     ops = _walk(loop)
-    stored = [
-        _stored_tile(op.operands[0])
-        for op in ops
-        if op.name == "tensor.parallel_insert_slice"
-    ]
+    stored = []
+    for op in ops:
+        if op.name != "tensor.parallel_insert_slice":
+            continue
+        shared = shared_region_tiles(op)
+        stored += [_stored_tile(op.operands[0])] if shared is None else shared
     shapes = {tuple(ir.ShapedType(value.type).shape) for value in stored}
     if not shapes:
         return None
@@ -746,6 +749,86 @@ def _stored_tile(value: ir.Value) -> ir.Value:
     if isinstance(value, ir.OpResult) and value.owner.name == "vector.transfer_write":
         return value.owner.operands[0]
     return value
+
+
+def shared_region_tiles(insert: ir.Operation) -> list[ir.Value] | None:
+    """The tiles a grid loop's ``tensor.parallel_insert_slice`` ``insert`` stores if it
+    writes the region of a tensor the grid's iterations share, else ``None``.
+
+    Such a tensor is stored at positions read from a tensor (its entry argument is
+    marked ``helion.programs_shared``): each iteration's region spans every position
+    and is no tile; it stays in place (``check_programs_in_place``). Its tiles are what
+    ``tensor.insert_slice`` and ``vector.transfer_write`` write into the region,
+    followed back from ``insert`` through their destinations, both branches of an
+    ``scf.if`` (a store under ``if`` or a bounds guard) and the values an ``scf.for``
+    carries. Anything else on the way counts as the region itself."""
+    region = insert.operands[1]
+    if not _marked_shared(region):
+        return None
+    tiles: list[ir.Value] = []
+    seen: set[ir.Value] = set()
+    pending = [insert.operands[0]]
+    while pending:
+        value = pending.pop()
+        if value == region or value in seen:
+            continue
+        seen.add(value)
+        if isinstance(value, ir.BlockArgument):
+            loop = value.owner.owner
+            if loop.name != "scf.for" or value.arg_number == 0:
+                return [insert.operands[0]]
+            pending.append(loop.operands[3 + value.arg_number - 1])
+            continue
+        op = value.owner
+        number = ir.OpResult(value).result_number
+        if op.name == "tensor.extract_slice" and op.operands[0] == region:
+            continue  # the iteration's part of the region, along the dims it owns
+        if op.name in ("tensor.insert_slice", "vector.transfer_write"):
+            tiles.append(op.operands[0])
+            pending.append(op.operands[1])
+        elif op.name == "scf.if":
+            pending.extend(_yielded(block, number) for block in _blocks(op))
+        elif op.name == "scf.for":
+            pending.append(op.operands[3 + number])
+            pending.append(_yielded(op.regions[0].blocks[0], number))
+        else:
+            return [insert.operands[0]]
+    return tiles
+
+
+def _marked_shared(value: ir.Value) -> bool:
+    """Whether ``value``, a forall's shared output, is an entry argument marked as
+    shared by the grid's iterations, through ``bufferization.to_tensor`` and the
+    results and shared outputs of foralls (grids one after the other)."""
+    for _ in range(1000):
+        if isinstance(value, ir.BlockArgument):
+            owner = value.owner.owner
+            if owner.name != "scf.forall":
+                return marked_dims(value) is not None
+            outputs = len(owner.results)
+            index = value.arg_number - (len(value.owner.arguments) - outputs)
+            if index < 0:
+                return False
+            value = owner.operands[len(owner.operands) - outputs + index]
+        elif value.owner.name == "bufferization.to_tensor":
+            value = value.owner.operands[0]
+        elif value.owner.name == "scf.forall":
+            owner = value.owner
+            outputs = len(owner.results)
+            number = ir.OpResult(value).result_number
+            value = owner.operands[len(owner.operands) - outputs + number]
+        else:
+            return False
+    return False
+
+
+def _blocks(op: ir.Operation) -> list[ir.Block]:
+    return [region.blocks[0] for region in op.regions if len(region.blocks)]
+
+
+def _yielded(block: ir.Block, number: int) -> ir.Value:
+    operations = block.operations
+    return operations[len(operations) - 1].operands[number]
 
 
 def _bit_width(value: ir.Value) -> int:

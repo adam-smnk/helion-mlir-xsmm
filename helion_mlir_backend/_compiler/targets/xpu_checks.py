@@ -39,6 +39,7 @@ from .xpu_params import GemmShape
 from .xpu_params import attention_shape
 from .xpu_params import is_sibling_gemms
 from .xpu_params import kernel_shape
+from .xpu_params import shared_region_tiles
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -368,31 +369,38 @@ def _check_partial_pitches(loop: ir.Operation) -> None:
 
 def _check_tile_ranks(loop: ir.Operation) -> None:
     """Every tile the grid loop slices or stores has at most two dims (after
-    unit-dim folding: at most two block sizes above 1)."""
+    unit-dim folding: at most two block sizes above 1). A region of a tensor the
+    iterations share is no tile: the tiles stored into it are checked."""
     for op in _walk(loop):
         if op.name == "tensor.extract_slice":
-            tile = op.results[0]
+            tiles = [op.results[0]]
         elif op.name == "tensor.parallel_insert_slice":
-            tile = op.operands[0]
+            shared = shared_region_tiles(op)
+            tiles = [op.operands[0]] if shared is None else shared
         else:
             continue
-        shape = ir.ShapedType(tile.type).shape
-        # A partial tile's region of an output: its leading unit dims are not in
-        # the transfer's vector.
-        if not ir.ShapedType(tile.type).has_static_shape:
-            while len(shape) > 2 and shape[0] == 1:
-                shape = shape[1:]
-        if len(shape) > 2:
-            raise UnsupportedOperationError(
-                f"{len(shape)}D tiles on XPU",
-                reason=(
-                    f"the grid loop works on {'x'.join(map(str, shape))} tiles; the "
-                    "XeGPU kernel classes take 1D or 2D tiles (unit tile dims "
-                    "are folded away, so only the last two tiled dims may have "
-                    "block sizes above 1)"
-                ),
-                alternatives=[_UNIT_LEADING_BLOCKS, _CPU],
-            )
+        for tile in tiles:
+            _check_tile_rank(tile)
+
+
+def _check_tile_rank(tile: ir.Value) -> None:
+    shape = ir.ShapedType(tile.type).shape
+    # A partial tile's region of an output: its leading unit dims are not in
+    # the transfer's vector.
+    if not ir.ShapedType(tile.type).has_static_shape:
+        while len(shape) > 2 and shape[0] == 1:
+            shape = shape[1:]
+    if len(shape) > 2:
+        raise UnsupportedOperationError(
+            f"{len(shape)}D tiles on XPU",
+            reason=(
+                f"the grid loop works on {'x'.join(map(str, shape))} tiles; the "
+                "XeGPU kernel classes take 1D or 2D tiles (unit tile dims "
+                "are folded away, so only the last two tiled dims may have "
+                "block sizes above 1)"
+            ),
+            alternatives=[_UNIT_LEADING_BLOCKS, _CPU],
+        )
 
 
 def _is_reduction(op: ir.OpView) -> bool:

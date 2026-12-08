@@ -50,6 +50,7 @@ import mlir.ir as ir
 from mlir.passmanager import PassManager
 import torch
 
+from .. import helion_transforms
 from .. import xpu_transforms
 from ..mlir.support.debug import LOWERING_WARNINGS_ATTR
 from ..mlir.support.debug import XPU_STOP_POINTS
@@ -220,7 +221,12 @@ def _stages(
         ("unit-dims", _UnitDimReads()),
         # Undoes lighthouse's native sines and cosines: see exact_trig.
         ("exact-trig", _ExactTrig()),
+        # A store's tile taken from its iteration's region again: see slice_regions.
+        ("slice-regions", helion_transforms.slice_regions()),
         ("bufferized", xegpu.bufferize_schedule(entry)),
+        # A tensor the grid's iterations share kept in place, else the grid is
+        # compiled in order (refused here): see check_programs_in_place.
+        ("programs-in-place", helion_transforms.check_programs_in_place()),
         # Two stores into one output in an iteration: see forward_tile_copies.
         ("tile-copies", _ForwardTileCopies()),
         ("partial-tiles", _FoldTileViews()),
@@ -923,6 +929,9 @@ class XpuTarget(MLIRTarget):
     stop_points = XPU_STOP_POINTS
 
     phases_see_aliases = True
+    grid_programs = _PIPELINES
+    """A grid storing at positions read from a tensor is one GPU kernel whose
+    workgroups are its iterations; in order it would be host code, refused."""
     buffer_alignment = 64
     """Tensor data is passed 64-byte aligned (misaligned views, e.g.
     ``x[1:]``, as aligned copies; ``call_entry``). The kernels need it: a 2D

@@ -176,7 +176,7 @@ def _view(value: ir.Value, depth: int = 0) -> _View:
     return _UNKNOWN
 
 
-def _marked_dims(root: object) -> list[int] | None:
+def marked_dims(root: object) -> list[int] | None:
     """The tensor-position dims of a marked entry argument, else ``None``."""
     if not isinstance(root, ir.BlockArgument):
         return None
@@ -225,7 +225,7 @@ def check_function(function: ir.Operation) -> None:
     """Raise ``ProgramsCopyError`` if a forall of bufferized ``function`` may copy a
     region of a marked argument back (see the module docstring)."""
     name = ir.StringAttr(function.attributes["sym_name"]).value
-    if not any(_marked_dims(arg) is not None for arg in _arguments(function)):
+    if not any(marked_dims(arg) is not None for arg in _arguments(function)):
         return
     for forall in _walk(function, "scf.forall"):
         for copy in _walk(forall, "memref.copy"):
@@ -235,10 +235,10 @@ def check_function(function: ir.Operation) -> None:
                     f"{name}: a copy in a parallel grid writes into a buffer the check "
                     "can't trace: it may be a tensor the iterations share"
                 )
-            dims = _marked_dims(target.root)
+            dims = marked_dims(target.root)
             if dims is None:
                 continue
-            if _marked_dims(source.root) is not None:
+            if marked_dims(source.root) is not None:
                 raise ProgramsCopyError(
                     f"{name}: an iteration of a parallel grid copies a region of a "
                     "tensor the iterations share onto it, rewriting the others' "
