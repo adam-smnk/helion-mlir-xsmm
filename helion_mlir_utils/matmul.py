@@ -753,6 +753,9 @@ def _matmul_prepacked_vnni_call(
             f"VNNI-packed RHS {tuple(b4.shape)} {b4.dtype} is incompatible with "
             f"a.shape={tuple(a.shape)} {a.dtype} and n={n}"
         )
+    if m == 0:
+        # No rows: no tile (a row tile of 0 rows divides by zero below).
+        return torch.empty((0, n), dtype=a.dtype, device=a.device)
     a3 = a.contiguous().view(m, k // 2, 2)
 
     def panels2(vector: Tensor | None) -> Tensor | None:
@@ -1814,6 +1817,8 @@ def prepacked_b_call(
     ):
         return general
     m, k = map(int, a.shape)
+    if m == 0:  # no rows: no tile to prepare; the general path returns [0, n]
+        return general
     shape, dtype = a.shape, a.dtype
     a = a.contiguous()
     if b4.shape[-1] == 2:
