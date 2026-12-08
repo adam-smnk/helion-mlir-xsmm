@@ -120,10 +120,14 @@ def _host(text: str) -> str:
 # --- one kernel, a workgroup per iteration ------------------------------------------
 
 
+_HEADS_D = [(8, 64), (8, 128), (4, 128)]
+"""KV heads and head dim of Llama-3.2-1B, Llama-3-70B and the Qwen3 MoE models."""
+
+
 @pytest.mark.isolated
-@pytest.mark.parametrize("d", [64, 128])
-def test_kv_cache_write_is_one_kernel(d: int) -> None:
-    text = lower_xpu(_kernel(reshape_and_cache), _cache_args(37, 8, d, 4))
+@pytest.mark.parametrize(("heads", "d"), _HEADS_D)
+def test_kv_cache_write_is_one_kernel(heads: int, d: int) -> None:
+    text = lower_xpu(_kernel(reshape_and_cache), _cache_args(37, heads, d, 4))
     assert text.count("gpu.launch_func") == 1
     assert "scf.for" not in _host(text)
     assert "memref.load" not in _host(text)
@@ -443,12 +447,12 @@ def _cached(
 
 @pytest.mark.xpu_runtime
 @pytest.mark.isolated
-@pytest.mark.parametrize("d", [64, 128])
-def test_kv_cache_write_runs(d: int) -> None:
+@pytest.mark.parametrize(("heads", "d"), _HEADS_D)
+def test_kv_cache_write_runs(heads: int, d: int) -> None:
     """Slots shuffled, every 7th token padding; several calls (a race shows only
     some of the time); wrong slots must differ (negative control)."""
     torch.manual_seed(0)
-    tokens, heads, blocks = 200, 8, 8
+    tokens, blocks = 200, 8
     key, value = (torch.randn(tokens, heads, d, dtype=BF16) for _ in range(2))
     caches = [torch.randn(blocks, 64, heads, d, dtype=BF16) for _ in range(2)]
     slots = _slots(tokens, blocks)
