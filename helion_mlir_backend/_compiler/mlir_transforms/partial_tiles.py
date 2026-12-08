@@ -203,10 +203,11 @@ def _partial_dims_end_surface(
 
 def _tile_region(region: ir.OpView, dim: int) -> bool:
     """The slice ``region`` of an argument's runtime size, along ``dim``, is a tile's:
-    at an unclamped offset, of a tile extent ``min(block, n - offset)`` (at least one
-    element in every tile of a loop over ``n``). Writes of a whole tile into it stop at
-    its end. A region clamped to the argument (stored into a tensor with another
-    runtime size than the loop's) may be empty, a 2D block surface of no rows."""
+    at an unclamped offset, of a tile extent ``min(block, n - offset)`` of a loop over
+    the argument's own size ``n`` (at least one element in every tile). Writes of a
+    whole tile into it stop at its end. A region clamped to the argument (stored into
+    a tensor with another runtime size than the loop's) may be empty, a 2D block
+    surface of no rows."""
     if (
         ir.RankedTensorType(region.result.type).rank
         != ir.RankedTensorType(region.source.type).rank
@@ -217,7 +218,12 @@ def _tile_region(region: ir.OpView, dim: int) -> bool:
     owner = None if isinstance(offset, int) else _owner(offset)
     if owner is not None and owner.name in ("arith.minsi", "affine.min"):
         return False
-    return not isinstance(size, int) and _extent_parts(_owner(size)) is not None
+    parts = None if isinstance(size, int) else _extent_parts(_owner(size))
+    return (
+        parts is not None
+        and not isinstance(parts[2], int)
+        and _same_runtime_size(parts[2], region.source, dim)
+    )
 
 
 def _pad_to_read(pad: tensor.PadOp) -> bool:
