@@ -312,7 +312,10 @@ def outline_kernels(
     and is outlined to the ``gpu.module`` named by :func:`kernel_module_name`. A
     missing or duplicated tag fails the schedule.
 
-    First, transfers whose permutation map drops dims (e.g. a row vector written
+    First, transfers of 2D tiles that drop dims but keep the buffer's innermost
+    one (a ``[rows, D]`` tile of one head of ``[T, H, D]``) move onto a view of
+    the buffer with the tile's rank (``rank_reduce_row_transfers``); then
+    transfers whose permutation map drops dims (e.g. a row vector written
     into a ``[rows, 1]`` column) are rewritten to minor-identity transfers of a
     reshaped vector, which the XeGPU conversion handles (scatter stores). Then
     transfers of tiles whose leading dims were unit (folded away) from
@@ -336,6 +339,7 @@ def outline_kernels(
                 op_attrs={"sym_name": ir.StringAttr.get(entry)},
             )
         )
+        ht.rank_reduce_row_transfers(func)
         with ir.InsertionPoint(transform.apply_patterns(func).patterns):
             vector_transform.apply_patterns_vector_transfer_permutation_patterns()
         ht.rank_reduce_transfers(func)

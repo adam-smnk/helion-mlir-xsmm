@@ -134,10 +134,12 @@ def _kept_dims(
     return kept
 
 
-def _rank_reduce(op: ir.Operation) -> bool:
+def _rank_reduce(op: ir.Operation, rows_only: bool = False) -> bool:
     """Move the transfer ``op`` onto its tile's matrix view if it reads or
     writes a lower-rank vector from a buffer, its permutation map dropping
-    dims and keeping the others in order (unmasked); whether it changed."""
+    dims and keeping the others in order (unmasked); whether it changed.
+    ``rows_only``: only a vector of rank 2 or more that keeps the buffer's
+    innermost dim (rows of a 2D block access)."""
     position = _TRANSFERS[op.name]
     operands = list(op.operands)
     source = operands[position]
@@ -155,6 +157,8 @@ def _rank_reduce(op: ir.Operation) -> bool:
         return False
     kept = _kept_dims(permutation, rank, vector_rank)
     if kept is None:
+        return False
+    if rows_only and (vector_rank < 2 or kept[-1] != rank - 1):
         return False
     indices = operands[position + 1 : position + 1 + rank]
     dropped = {dim: indices[dim] for dim in range(rank) if dim not in kept}
@@ -228,3 +232,34 @@ class RankReduceTransfersOp(
 def rank_reduce_transfers(target: ir.Value) -> RankReduceTransfersOp:
     """snake_case wrapper to create a RankReduceTransfersOp."""
     return RankReduceTransfersOp(target=target)
+
+
+@transform_op(modifies_payload=True)
+class RankReduceRowTransfersOp(
+    HelionTransformDialect.Operation, name="rank_reduce_row_transfers"
+):
+    """:class:`RankReduceTransfersOp` for the transfers of 2D (or higher) tiles that
+    keep the buffer's innermost dim only: e.g. a ``[rows, D]`` tile of one head
+    of a ``[T, H, D]`` buffer, written at ``[%t, %h, 0]``. Run before upstream's
+    transfer permutation patterns, which would turn such a write into one of a
+    ``[rows, 1, D]`` vector (a 3D block store). Transfers of a row vector into a
+    column (innermost dim dropped) are left to those patterns."""
+
+    target: ext.Operand[transform.AnyOpType]
+
+    @staticmethod
+    def run(
+        op: "RankReduceRowTransfersOp",
+        _rewriter: transform.TransformRewriter,
+        _results: transform.TransformResults,
+        state: transform.TransformState,
+    ) -> DiagnosedSilenceableFailure:
+        for target in state.get_payload_ops(op.target):
+            for transfer in _transfers(target.operation):
+                _rank_reduce(transfer, rows_only=True)
+        return DiagnosedSilenceableFailure.Success
+
+
+def rank_reduce_row_transfers(target: ir.Value) -> RankReduceRowTransfersOp:
+    """snake_case wrapper to create a RankReduceRowTransfersOp."""
+    return RankReduceRowTransfersOp(target=target)

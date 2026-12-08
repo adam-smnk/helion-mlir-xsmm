@@ -57,6 +57,7 @@ from .pin_amx_off_tile_sizes import AMX_OFF_ATTR_NAME
 from .pin_amx_off_tile_sizes import pin_amx_off_tile_sizes
 from .pin_transposes import pin_transposes
 from .prefetch_large_gemm import prefetch_large_gemm
+from .rank_reduce_transfers import rank_reduce_row_transfers
 from .rank_reduce_transfers import rank_reduce_transfers
 from .read_before_write import read_before_write
 from .reduce_periodic_arguments import reduce_periodic_arguments
@@ -151,6 +152,7 @@ __all__ = [
     "pin_amx_off_tile_sizes",
     "pin_transposes",
     "prefetch_large_gemm",
+    "rank_reduce_row_transfers",
     "rank_reduce_transfers",
     "read_before_write",
     "reduce_periodic_arguments",
