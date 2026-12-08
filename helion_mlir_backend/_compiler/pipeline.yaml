@@ -125,6 +125,9 @@ Pipeline:
   # Accumulators stay where the AMX rewrite takes them: in K chunk loops and, for a K
   # of one AMX step, next to the contraction.
   - schedule: "helion_transforms.py[gen=hoist_loops]"
+  ## Loop-carried values written into their iter_args, not into the empties
+  ## hoist_loops took out of the loop (else a buffer and a copy per iteration).
+  - schedule: "helion_transforms.py[gen=carried_in_place]"
   - schedule: "vectorization.py[gen=simplify_vector_ops]"
   ## Transposes (e.g. of operand packs) as shuffles, of the widest elements they keep whole.
   - schedule: "helion_transforms.py[gen=lower_transposes]"

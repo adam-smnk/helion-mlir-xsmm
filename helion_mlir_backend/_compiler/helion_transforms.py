@@ -117,6 +117,17 @@ def hoist_loops() -> ir.Module:
     return schedule
 
 
+def carried_in_place() -> ir.Module:
+    """Schedule: write the values loops carry into their iter_args, not into empties
+    (``carried_in_place``). No cleanup: a module it doesn't change stays as it is
+    (an empty it no longer writes is dead, and later canonicalization drops it)."""
+    ht.HelionTransformDialect.load()
+    with schedule_boilerplate() as (schedule, named_seq):
+        ht.carried_in_place(lh_transform.match_op(named_seq.bodyTarget, "func.func"))
+        transform.yield_()
+    return schedule
+
+
 def vectorize_pads() -> ir.Module:
     """Schedule: vectorize the pads of every function."""
     ht.HelionTransformDialect.load()

@@ -67,6 +67,17 @@ def is_linalg(owner: object) -> bool:
     return isinstance(owner, ir.OpView) and linalg.get_indexing_maps(owner) is not None
 
 
+def destination_operand(op: ir.Operation) -> int | None:
+    """The operand ``op`` writes its one result into, if it is a destination write
+    (``tensor.insert_slice``, ``vector.transfer_write`` on a tensor, a linalg op of one
+    result)."""
+    if op.name in ("tensor.insert_slice", "vector.transfer_write"):
+        return 1 if len(op.results) == 1 else None
+    if is_linalg(op) and len(op.results) == 1:
+        return len(op.operands) - 1
+    return None
+
+
 def has_static_shape(op: ir.OpView) -> bool:
     return all(
         ir.ShapedType(value.type).has_static_shape
