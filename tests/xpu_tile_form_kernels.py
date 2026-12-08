@@ -362,8 +362,27 @@ def row_dot_with_transpose(a: torch.Tensor) -> torch.Tensor:
     return out
 
 
+def one_row_linear(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+    """``x @ w.T`` of ``x: [1, K]`` and ``w: [N, K]`` (``nn.Linear`` at one token): the
+    unit dim folded, a product with the row broadcast and a row reduction over K."""
+    m, k = x.size()
+    n = w.size(0)
+    out = _out(x, m, n)
+    for tm, tn in hl.tile([m, n]):
+        acc = hl.zeros([tm, tn], dtype=F32)
+        for tk in hl.tile(k):
+            acc = torch.addmm(acc, x[tm, tk], w[tn, tk].T)
+        out[tm, tn] = acc.to(x.dtype)
+    return out
+
+
+def one_row_linear_ref(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+    return x @ w.T
+
+
 def one_row_gemm(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
-    """``a @ b`` of ``a: [1, K]``: refused, see ``test_one_row_gemm_is_refused_clearly``."""
+    """``a @ b`` of ``a: [1, K]`` and ``b: [K, N]``: refused, see
+    ``test_one_row_gemm_is_refused_clearly``."""
     m, k = a.size()
     n = b.size(1)
     out = _out(a, m, n)
@@ -642,6 +661,16 @@ def cases() -> dict[str, Case]:
                     [bm, bk],
                     [(2 * bm, 4 * bk), (n, 4 * bk)],
                 )
+    # 512 rows are refused (test_one_row_linear_of_too_many_rows_is_refused_clearly).
+    for bn in (16, 32, 64, 128, 256):
+        for bk in (32, 64, 256):
+            case(
+                "one_row_linear",
+                one_row_linear,
+                one_row_linear_ref,
+                [1, bn, bk],
+                [(1, 4 * bk), (2 * bn, 4 * bk)],
+            )
     # Ragged: partial tiles of every form that has them.
     for M, N, K in (
         (248, 248, 96),
@@ -747,6 +776,22 @@ def cases() -> dict[str, Case]:
             b_with_other_user_ref([128, 128, 128]),
             [128, 128, 128],
             [(256, 256), (256, 256)],
+            xegpu_sg_tiles=[sg],
+        )
+    # A one-row GEMM's subgroups on fewer weight rows than the rule's 8, with long K steps.
+    for blocks, sg in (
+        ([1, 16, 512], [1, 512]),
+        ([1, 16, 512], [2, 512]),
+        ([1, 16, 512], [4, 512]),
+        ([1, 32, 512], [2, 512]),
+        ([1, 64, 256], [2, 256]),
+    ):
+        case(
+            "one_row_linear",
+            one_row_linear,
+            one_row_linear_ref,
+            blocks,
+            [(1, 2048), (2 * blocks[1], 2048)],
             xegpu_sg_tiles=[sg],
         )
     for lt in ([1, 16], [2, 16], [4, 16], [8, 16], [16, 16], [32, 16]):

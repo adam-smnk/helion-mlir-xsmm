@@ -12,9 +12,12 @@ for the annotator to lay out or to refuse.
   else a plain one; one tile can't come back from one read in two of these. Also where a
   read can't be right: transposed, or split, from a buffer the kernel stores to; transposed
   with 32-bit elements.
+- :func:`split_shared_steps`: a ``vector.step`` shared by unrelated index vectors becomes
+  one per user, so it ties none of their dims together.
 - :func:`expand_elementwise_contractions`: ``sum(a * b)`` over a dim, which vectorizes to a
-  ``vector.contract`` with one indexing map for both operands, becomes the product and a
-  reduction: no XeGPU op takes the contraction.
+  ``vector.contract`` with one indexing map for both operands, or with one operand
+  broadcast over the other's leading dims (a GEMM of one row: ``x @ w.T`` of ``x: [1, K]``),
+  becomes the product and a reduction: no XeGPU op takes the contraction.
 """
 
 from __future__ import annotations
@@ -375,60 +378,71 @@ def split_reads(func: ir.Operation, *, refuse: Callable[[str], Exception]) -> bo
     return changed
 
 
+# --- vector.step --------------------------------------------------------------------
+
+
+def split_shared_steps(func: ir.Operation) -> bool:
+    """A ``vector.step`` with several users becomes one per user, next to the
+    original. The step's lanes are indices, not tile data: CSE merges equal steps of
+    unrelated gathers and scatters (a one-row GEMM's ``K`` offsets of ``x`` and ``N``
+    offsets of its output, when the two tiles are as long), and a shared one would
+    tie their dims into one class. Steps with one user are left as they are."""
+    changed = False
+    for op in _walk(func):
+        if op.name != "vector.step":
+            continue
+        uses = [(use.owner, use.operand_number) for use in op.results[0].uses]
+        for owner, number in uses[1:]:
+            clone = op.clone(ir.InsertionPoint(op))
+            owner.operands[number] = clone.results[0]
+            changed = True
+    return changed
+
+
 # --- sum(a * b) -----------------------------------------------------------------------
 
 
 def expand_elementwise_contractions(func: ir.Operation) -> bool:
-    """A float ``vector.contract`` of kind add, with one identity indexing map for both
-    operands, becomes ``arith.mulf`` and ``vector.multi_reduction <add>`` over the dims the
-    result drops. Any other contraction (a matmul's maps differ) is left as it is."""
+    """A float ``vector.contract`` of kind add whose operands are one tile and a tile
+    of its trailing dims, becomes ``arith.mulf`` and ``vector.multi_reduction <add>``
+    over the dims the result drops: ``sum(a * b)`` with one identity indexing map for
+    both operands, and ``sum(a * b)`` with ``a`` broadcast over ``b``'s leading dims.
+    The latter is a GEMM of one row, ``x @ w.T`` of ``x: [1, K]``, whose unit dim is
+    folded: ``a: vector<K>`` and ``b: vector<NxK>`` into ``vector<N>``. The broadcast
+    operand is extended first, then broadcast (``vector.broadcast`` adds leading
+    dims). Any other contraction (a matmul's maps differ, a row times ``[K, N]``
+    reduces over its leading dim) is left as it is."""
     changed = False
     for op in _walk(func):
-        if op.name != "vector.contract" or len(op.operands) != 3:
+        expansion = _expansion(op)
+        if expansion is None:
             continue
-        maps = list(ir.ArrayAttr(op.attributes["indexing_maps"]))
-        lhs, rhs, acc = op.operands
-        if (
-            str(op.attributes["kind"]) != "#vector.kind<add>"
-            or maps[0] != maps[1]
-            or lhs.type != rhs.type
-            or _kept_dims(ir.AffineMapAttr(maps[0]).value)
-            != list(range(ir.VectorType(lhs.type).rank))
-        ):
-            continue
-        element = ir.VectorType(lhs.type).element_type
-        wide = (
-            ir.VectorType(acc.type).element_type
-            if isinstance(acc.type, ir.VectorType)
-            else acc.type
-        )
-        if not (isinstance(element, ir.FloatType) and isinstance(wide, ir.FloatType)):
-            continue
-        if element.width > wide.width:
-            continue
-        rank = ir.VectorType(lhs.type).rank
-        kept = _kept_dims(ir.AffineMapAttr(maps[2]).value)
-        if kept is None:
-            continue
-        reduced = [dim for dim in range(rank) if dim not in kept]
+        full, part, wide, reduced = expansion
+        full_is_lhs = full == op.operands[0]
         with ir.InsertionPoint(op):
-            if element != wide:
+            if ir.VectorType(full.type).element_type != wide:
                 # What the contraction means by its element types (bf16 operands
                 # into an f32 accumulator).
-                wide_type = ir.VectorType.get(ir.VectorType(lhs.type).shape, wide)
-                lhs, rhs = (
+                full, part = (
                     ir.Operation.create(
-                        "arith.extf", results=[wide_type], operands=[v]
+                        "arith.extf",
+                        results=[ir.VectorType.get(ir.VectorType(v.type).shape, wide)],
+                        operands=[v],
                     ).results[0]
-                    for v in (lhs, rhs)
+                    for v in (full, part)
                 )
+            if part.type != full.type:
+                part = ir.Operation.create(
+                    _BROADCAST, results=[full.type], operands=[part]
+                ).results[0]
+            factors = [full, part] if full_is_lhs else [part, full]
             product = ir.Operation.create(
-                "arith.mulf", results=[lhs.type], operands=[lhs, rhs]
+                "arith.mulf", results=[full.type], operands=factors
             )
             reduction = ir.Operation.create(
                 "vector.multi_reduction",
                 results=[op.results[0].type],
-                operands=[product.results[0], acc],
+                operands=[product.results[0], op.operands[2]],
                 attributes={
                     "kind": op.attributes["kind"],
                     "reduction_dims": ir.DenseI64ArrayAttr.get(reduced),
@@ -438,6 +452,84 @@ def expand_elementwise_contractions(func: ir.Operation) -> bool:
         op.erase()
         changed = True
     return changed
+
+
+def reduces_rows(op: ir.Operation) -> bool:
+    """Whether ``op`` is a contraction :func:`expand_elementwise_contractions`
+    rewrites to a reduction of the innermost dim of a 2D product: a row result,
+    such as a one-row GEMM's (for :mod:`.keep_row_dims`, which runs before)."""
+    expansion = _expansion(op)
+    if expansion is None:
+        return False
+    full, _part, _wide, reduced = expansion
+    return ir.VectorType(full.type).rank == 2 and reduced == [1]
+
+
+def _expansion(
+    op: ir.Operation,
+) -> tuple[ir.Value, ir.Value, ir.Type, list[int]] | None:
+    """``(full, part, wide, reduced)`` of a contraction
+    :func:`expand_elementwise_contractions` rewrites: its operands (see
+    :func:`_full_and_trailing`), the accumulator's element type and the dims the
+    result drops; ``None`` for any other op."""
+    if op.name != "vector.contract" or len(op.operands) != 3:
+        return None
+    if str(op.attributes["kind"]) != "#vector.kind<add>":
+        return None
+    maps = [
+        ir.AffineMapAttr(m).value for m in ir.ArrayAttr(op.attributes["indexing_maps"])
+    ]
+    lhs, rhs, acc = op.operands
+    operands = _full_and_trailing(maps, lhs, rhs)
+    if operands is None:
+        return None
+    full, part = operands
+    element = ir.VectorType(full.type).element_type
+    if ir.VectorType(part.type).element_type != element:
+        return None
+    wide = (
+        ir.VectorType(acc.type).element_type
+        if isinstance(acc.type, ir.VectorType)
+        else acc.type
+    )
+    if not (isinstance(element, ir.FloatType) and isinstance(wide, ir.FloatType)):
+        return None
+    if element.width > wide.width:
+        return None
+    kept = _kept_dims(maps[2])
+    if kept is None:
+        return None
+    rank = ir.VectorType(full.type).rank
+    return full, part, wide, [dim for dim in range(rank) if dim not in kept]
+
+
+def _full_and_trailing(
+    maps: list[ir.AffineMap], lhs: ir.Value, rhs: ir.Value
+) -> tuple[ir.Value, ir.Value] | None:
+    """``(full, part)`` of a contraction's operands: ``full``'s map is the identity
+    of all its dims, ``part``'s keeps the trailing ones in order (all, or fewer and
+    at least one); ``None`` if neither operand is such a ``full`` one."""
+    for full, part, full_map, part_map in (
+        (lhs, rhs, maps[0], maps[1]),
+        (rhs, lhs, maps[1], maps[0]),
+    ):
+        if not (
+            isinstance(full.type, ir.VectorType)
+            and isinstance(part.type, ir.VectorType)
+        ):
+            return None
+        rank = ir.VectorType(full.type).rank
+        if _kept_dims(full_map) != list(range(rank)) or full_map.n_dims != rank:
+            continue
+        kept = _kept_dims(part_map)
+        if not kept or kept != list(range(rank - len(kept), rank)):
+            continue
+        if list(ir.VectorType(part.type).shape) != list(
+            ir.VectorType(full.type).shape
+        )[rank - len(kept) :]:
+            continue
+        return full, part
+    return None
 
 
 def _kept_dims(result_map: ir.AffineMap) -> list[int] | None:

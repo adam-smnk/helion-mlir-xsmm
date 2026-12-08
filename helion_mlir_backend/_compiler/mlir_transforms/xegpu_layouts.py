@@ -55,6 +55,7 @@ from .xegpu_tile_forms import buffer_root
 from .xegpu_tile_forms import expand_elementwise_contractions
 from .xegpu_tile_forms import hoist_transposes
 from .xegpu_tile_forms import split_reads
+from .xegpu_tile_forms import split_shared_steps
 from .xegpu_tile_forms import stored_buffers
 
 if TYPE_CHECKING:
@@ -420,7 +421,8 @@ def _contract_refusal(op: ir.Operation) -> str:
     message = "a 'vector.contract' that is no matmul: no XeGPU op takes it"
     if len(_shape(op.operands[0]) or ()) == 1:
         return (
-            f"{message}; a GEMM of M = 1 has a row for A: pad M to 2 rows in the model"
+            f"{message}; a GEMM of M = 1 has a row for A, which works with B stored "
+            "[N, K] (x @ w.T); with B stored [K, N], pad M to 2 rows in the model"
         )
     return message
 
@@ -1679,6 +1681,7 @@ def _refuse_transposes_the_lowering_aborts_on(func: ir.Operation) -> None:
 
 def prepare_tiles(func: ir.Operation) -> None:
     """The forms :mod:`.xegpu_tile_forms` rewrites to ones this module lays out."""
+    split_shared_steps(func)
     expand_elementwise_contractions(func)
     hoist_transposes(func)
     split_reads(func, refuse=LayoutError)

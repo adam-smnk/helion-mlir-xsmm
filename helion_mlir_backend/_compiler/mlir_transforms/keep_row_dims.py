@@ -20,7 +20,9 @@ rewrite keeps the semantics. ``xevm_lane_reductions`` refuses the reductions
 over part of a subgroup that a store this stage does not match leads to.
 
 Matched exactly: a ``vector.transfer_write`` without a mask of a rank-1 vector
-derived from a ``vector.multi_reduction`` of the innermost dim of a 2D vector
+derived from a ``vector.multi_reduction`` of the innermost dim of a 2D vector, or from
+a ``vector.contract`` that the XeGPU annotation rewrites to one (a one-row GEMM,
+:func:`.xegpu_tile_forms.reduces_rows`),
 (through elementwise ``arith``/``math`` ops and the results of ``scf.for`` loops
 that carry it), into a rank-1, static, contiguous memref (identity layout, or
 strided with stride 1: a rank-3+ kernel's row of a collapsed unit tile), with the identity permutation map, in a ``gpu.func``. Everything else
@@ -33,6 +35,8 @@ from mlir import ir
 from mlir.dialects import arith
 from mlir.dialects import memref
 from mlir.dialects import vector
+
+from .xegpu_tile_forms import reduces_rows
 
 
 def _row_result(value: ir.Value, seen: dict[ir.Value, bool] | None = None) -> bool:
@@ -55,6 +59,9 @@ def _compute_row_result(value: ir.Value, seen: dict[ir.Value, bool]) -> bool:
         terminator = owner.regions[0].blocks[0].operations[-1]
         yielded = terminator.operands[ir.OpResult(value).result_number]
         return _row_result(yielded, seen)
+    if owner.name == "vector.contract":
+        # One the XeGPU annotation rewrites to a row reduction: a one-row GEMM.
+        return reduces_rows(owner)
     if owner.name == "vector.multi_reduction":
         source = ir.VectorType(owner.operands[0].type)
         dims = [

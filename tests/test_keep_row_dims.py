@@ -46,6 +46,16 @@ module {{
 _SUM = "%s = vector.multi_reduction <add>, %x, %init [1] : vector<64x64xf32> to vector<64xf32>"
 
 
+_ONE_ROW = """%r = vector.extract %x[0] : vector<64xf32> from vector<64x64xf32>
+      %s = vector.contract {{indexing_maps = [affine_map<(d0, d1) -> (d1)>,
+          affine_map<(d0, d1) -> {tile}>, affine_map<(d0, d1) -> (d0)>],
+        iterator_types = ["parallel", "reduction"], kind = #vector.kind<add>}}
+        %r, %x, %init : vector<64xf32>, vector<64x64xf32> into vector<64xf32>"""
+"""A one-row GEMM, its unit dim folded: ``x @ w.T`` (tile ``(d0, d1)``), which the
+XeGPU annotation rewrites to a row reduction, or ``x @ w`` (``(d1, d0)``), which it
+leaves as it is."""
+
+
 def _rewrite(text: str) -> tuple[int, str, str]:
     with ir.Context() as context, ir.Location.unknown():
         context.allow_unregistered_dialects = False
@@ -73,8 +83,16 @@ def _rewrite(text: str) -> tuple[int, str, str]:
             "%out: memref<128xbf16>",
             "bf16",
         ),
+        # A one-row GEMM: a row result once the annotation rewrites it.
+        (
+            _ONE_ROW.format(tile="(d0, d1)")
+            + """
+      vector.transfer_write %s, %out[%i] {in_bounds = [true]} : vector<64xf32>, memref<128xf32>""",
+            "%out: memref<128xf32>",
+            "f32",
+        ),
     ],
-    ids=["sum", "sum-truncated"],
+    ids=["sum", "sum-truncated", "one-row-gemm"],
 )
 def test_row_results_are_stored_as_columns(body: str, args: str, element: str) -> None:
     count, _, text = _rewrite(_gpu_module(body, args))
@@ -274,6 +292,13 @@ def test_contiguous_strided_buffer_is_stored_as_a_column() -> None:
       vector.transfer_write %s, %out[%i, %i] {{in_bounds = [true]}} : vector<64xf32>, memref<128x128xf32>""",
             "%out: memref<128x128xf32>",
         ),
+        # A one-row GEMM of B stored [K, N]: no row reduction comes of it.
+        (
+            _ONE_ROW.format(tile="(d1, d0)")
+            + """
+      vector.transfer_write %s, %out[%i] {in_bounds = [true]} : vector<64xf32>, memref<128xf32>""",
+            "%out: memref<128xf32>",
+        ),
     ],
     ids=[
         "loop-yields-iter-arg",
@@ -284,6 +309,7 @@ def test_contiguous_strided_buffer_is_stored_as_a_column() -> None:
         "strided",
         "dynamic",
         "rank-2",
+        "one-row-gemm-kn",
     ],
 )
 def test_other_stores_are_untouched(body: str, args: str) -> None:

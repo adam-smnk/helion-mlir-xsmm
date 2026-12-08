@@ -445,6 +445,113 @@ def test_expand_leaves_other_contractions_alone(body: str) -> None:
     assert str(func) == before
 
 
+def test_shared_step_is_split_per_user() -> None:
+    """One ``vector.step`` for two unrelated index vectors: a copy for each, so
+    neither ties the other's dims."""
+    module, func = _func("""
+    %s = vector.step : vector<16xindex>
+    %b = vector.broadcast %c0 : index to vector<16xindex>
+    %u = arith.addi %b, %s : vector<16xindex>
+    %v = vector.shape_cast %s : vector<16xindex> to vector<16x1xindex>
+    "test.use"(%u, %v) : (vector<16xindex>, vector<16x1xindex>) -> ()
+    """)
+    assert tf.split_shared_steps(func)
+    module.operation.verify()
+    steps = [op for op in tf._walk(func) if op.name == "vector.step"]
+    assert len(steps) == 2
+    assert all(len(list(step.results[0].uses)) == 1 for step in steps)
+
+
+def test_step_of_one_user_is_left_alone() -> None:
+    _, func = _func("""
+    %s = vector.step : vector<16xindex>
+    "test.use"(%s) : (vector<16xindex>) -> ()
+    """)
+    before = str(func)
+    assert not tf.split_shared_steps(func)
+    assert str(func) == before
+
+
+_VEC = "affine_map<(d0, d1) -> (d1)>"
+
+
+def _one_row(lhs_map: str, rhs_map: str, lhs: str, rhs: str, acc: str = "vector<8xf32>") -> str:
+    return f"""
+    %x = "test.value"() : () -> {lhs}
+    %y = "test.value"() : () -> {rhs}
+    %i = "test.value"() : () -> {acc}
+    %r = vector.contract {{indexing_maps = [{lhs_map}, {rhs_map}, {_ROW}],
+      {_ITER.format(kind="add")}}} %x, %y, %i : {lhs}, {rhs} into {acc}
+    "test.use"(%r) : ({acc}) -> ()
+    """
+
+
+@pytest.mark.parametrize("row_first", [True, False], ids=["row_lhs", "row_rhs"])
+def test_expand_writes_out_a_one_row_gemm(row_first: bool) -> None:
+    """``x @ w.T`` of one row, its unit dim folded: ``x: vector<K>`` broadcast over
+    ``w: vector<NxK>``, extended first, multiplied in the operands' order and reduced
+    over K, into the accumulator."""
+    row, tile = "vector<16xbf16>", "vector<8x16xbf16>"
+    body = (
+        _one_row(_VEC, _MAP, row, tile) if row_first else _one_row(_MAP, _VEC, tile, row)
+    )
+    module, func = _func(body)
+    assert tf.expand_elementwise_contractions(func)
+    module.operation.verify()
+    ops = tf._walk(func)
+    assert "vector.contract" not in _names(func)
+    extended = [op for op in ops if op.name == "arith.extf"]
+    assert sorted(str(op.results[0].type) for op in extended) == [
+        "vector<16xf32>",
+        "vector<8x16xf32>",
+    ]
+    (broadcast,) = [op for op in ops if op.name == "vector.broadcast"]
+    assert str(broadcast.operands[0].type) == "vector<16xf32>"
+    assert str(broadcast.results[0].type) == "vector<8x16xf32>"
+    (product,) = [op for op in ops if op.name == "arith.mulf"]
+    factors = [o.owner.name for o in product.operands]
+    assert factors == (
+        ["vector.broadcast", "arith.extf"] if row_first else ["arith.extf", "vector.broadcast"]
+    )
+    (reduction,) = [op for op in ops if op.name == "vector.multi_reduction"]
+    assert list(ir.DenseI64ArrayAttr(reduction.attributes["reduction_dims"])) == [1]
+    assert str(reduction.results[0].type) == "vector<8xf32>"
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        # A row times [K, N]: the tile is the operand's transpose, no broadcast.
+        _one_row(
+            _VEC,
+            "affine_map<(d0, d1) -> (d1, d0)>",
+            "vector<16xbf16>",
+            "vector<16x8xbf16>",
+        ),
+        # Dims of the tile that aren't its trailing ones: no broadcast gives them.
+        """
+    %x = "test.value"() : () -> vector<4x16xbf16>
+    %y = "test.value"() : () -> vector<4x8x16xbf16>
+    %i = "test.value"() : () -> vector<4x8xf32>
+    %r = vector.contract {indexing_maps = [affine_map<(d0, d1, d2) -> (d0, d2)>,
+        affine_map<(d0, d1, d2) -> (d0, d1, d2)>, affine_map<(d0, d1, d2) -> (d0, d1)>],
+      iterator_types = ["parallel", "parallel", "reduction"],
+      kind = #vector.kind<add>} %x, %y, %i : vector<4x16xbf16>, vector<4x8x16xbf16>
+      into vector<4x8xf32>
+    "test.use"(%r) : (vector<4x8xf32>) -> ()
+    """,
+        # A narrower accumulator.
+        _one_row(_VEC, _MAP, "vector<16xf32>", "vector<8x16xf32>", "vector<8xbf16>"),
+    ],
+    ids=["row_times_kn", "not_trailing", "narrowing"],
+)
+def test_expand_leaves_other_one_row_contractions_alone(body: str) -> None:
+    _, func = _func(body)
+    before = str(func)
+    assert not tf.expand_elementwise_contractions(func)
+    assert str(func) == before
+
+
 def _layouts(
     fn: object,
     blocks: list[int],

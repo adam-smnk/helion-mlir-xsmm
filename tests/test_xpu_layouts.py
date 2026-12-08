@@ -520,9 +520,59 @@ def test_dot_product_row_norm_lays_out() -> None:
     assert "vector.multi_reduction <add>" in text
 
 
+@pytest.mark.parametrize(
+    "blocks", [[1, 64, 32], [1, 256, 64], [1, 64, 64], [1, 32, 32], [1, 64, 256]]
+)
+def test_one_row_linear_is_a_row_reduction(blocks: list[int]) -> None:
+    """``x @ w.T`` at ``M = 1``: its unit dim is folded, so the contraction is a row
+    times a tile, rewritten to the product with the row broadcast and a reduction
+    over K. Subgroups split the tile's rows; each keeps K whole. With as many rows
+    as K (``[1, 64, 64]``), the index steps of ``x``'s gather and the output's
+    scatter are one value after CSE, split again before the analysis."""
+    kernel = helion.kernel(
+        tile_forms.one_row_linear,
+        backend="mlir",
+        static_shapes=True,
+        config=helion.Config(block_sizes=blocks, xegpu_layouts=["ir"]),
+    )
+    args = [
+        xpu_tensor(1, 1024, dtype=torch.bfloat16),
+        xpu_tensor(2 * blocks[1], 1024, dtype=torch.bfloat16),
+    ]
+    text = str(lower_mlir(kernel, args, target="xpu", stop_at="xegpu-wg"))
+    assert "vector.contract" not in text
+    assert "xegpu.dpas" not in text
+    (reduction,) = re.findall(r"vector\.multi_reduction <add>, [^\n]*", text)
+    assert f"vector<{blocks[1]}x{blocks[2]}xf32> to vector<{blocks[1]}xf32>" in reduction
+    (layout,) = re.findall(
+        r"xegpu\.load_nd [^\n]*sg_layout = \[(\d+), (\d+)\], sg_data = \[(\d+), (\d+)\]",
+        text,
+    )
+    rows, cols, sg_rows, sg_cols = map(int, layout)
+    assert cols == 1 and sg_cols == blocks[2] and rows * sg_rows == blocks[1]
+
+
+def test_one_row_linear_of_too_many_rows_is_refused_clearly() -> None:
+    """``M = 1`` with 512 rows a workgroup: a row reduction takes 8 rows a subgroup,
+    and 64 subgroups are more than a workgroup has."""
+    kernel = helion.kernel(
+        tile_forms.one_row_linear,
+        backend="mlir",
+        static_shapes=True,
+        config=helion.Config(block_sizes=[1, 512, 32], xegpu_layouts=["ir"]),
+    )
+    args = [
+        xpu_tensor(1, 1024, dtype=torch.bfloat16),
+        xpu_tensor(1024, 1024, dtype=torch.bfloat16),
+    ]
+    with pytest.raises(UnsupportedOperationError, match="512 rows don't split"):
+        lower_mlir(kernel, args, target="xpu", stop_at="xegpu-wg")
+
+
 def test_one_row_gemm_is_refused_clearly() -> None:
-    """``M = 1``: its unit dim is folded, A is a row, and the contraction is no matmul.
-    A 1-row DPAS is what :data:`~xl.MIN_DPAS_ROWS` keeps out anyway."""
+    """``M = 1`` with B stored ``[K, N]``: its unit dim is folded, A is a row, and the
+    contraction reduces B over its leading dim: no matmul and no row reduction. A
+    1-row DPAS is what :data:`~xl.MIN_DPAS_ROWS` keeps out anyway."""
     kernel = helion.kernel(
         tile_forms.one_row_gemm,
         backend="mlir",
