@@ -248,7 +248,8 @@ def plan_slice(
             continue
 
         block_id, bias = descriptor.block_id, descriptor.bias
-        index = ctx.get_value(index_node) if block_id is None else None
+        shifted = block_id is not None and _may_begin_before(ctx, block_id, bias)
+        index = ctx.get_value(index_node) if block_id is None or shifted else None
         if index is not None and isinstance(index.type, ir.RankedTensorType):
             tensor_positions.require_integers(index_node)
             size = ctx.sizes.extent(base, dimension, name)
@@ -327,6 +328,17 @@ def _read_scalar(
     if load:
         offset = tensor_positions.nearest_inside(offset, limit)
     return DimSlice("scalar", offset, 1, 1, reduces=True, extent=extent, inside=inside)
+
+
+def _may_begin_before(ctx: BuildContext, block_id: int, bias: int) -> bool:
+    """Whether ``tile.index + bias`` (``bias < 0``) may begin before the dim:
+    its loop's begin isn't a number at least ``-bias``. Such an index is a
+    tensor of positions, one per lane, as in the reference mode; the tile's
+    window can only be clipped at its end."""
+    if bias >= 0 or block_id not in ctx.block_id_to_bounds:
+        return False
+    begin = ctx.block_id_to_bounds[block_id][0]
+    return not (isinstance(begin, int) and begin + bias >= 0)
 
 
 def _loop_tile(
