@@ -111,6 +111,7 @@ class CpuTarget(MLIRTarget):
     # Only ``opt`` runs a forall's iterations in parallel (OpenMP) and checks them;
     # ``scalar`` (lighthouse's scalar lowering) runs them in order anyway.
     grid_programs = ("opt",)
+    bounds_from_tensors = True
 
     def hardware_name(self) -> str:
         return cpu_name()

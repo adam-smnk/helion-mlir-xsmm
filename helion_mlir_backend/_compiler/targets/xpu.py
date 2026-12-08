@@ -967,6 +967,9 @@ class XpuTarget(MLIRTarget):
     grid_programs = _PIPELINES
     """A grid storing at positions read from a tensor is one GPU kernel whose
     workgroups are its iterations; in order it would be host code, refused."""
+    bounds_from_tensors = True
+    """A bound is one scalar each thread of a workgroup loads: a uniform ``scf.for``
+    bound, as one from a tile's position is."""
     buffer_alignment = 64
     """Tensor data is passed 64-byte aligned (misaligned views, e.g.
     ``x[1:]``, as aligned copies; ``call_entry``). The kernels need it: a 2D

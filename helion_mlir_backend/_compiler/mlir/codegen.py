@@ -134,6 +134,7 @@ class MLIRModuleBuilder:
         target = target if target is not None else resolve_target(env.device)
         self.context.loops_over_lanes = target.loops_over_lanes
         self.context.grid_programs = grid_programs and bool(target.grid_programs)
+        self.context.bounds_from_tensors = target.bounds_from_tensors
         self.context.lower_node_callback = functools.partial(lower_node, self.context)
 
     def build(self) -> ir.Module:

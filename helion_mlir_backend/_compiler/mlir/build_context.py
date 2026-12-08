@@ -87,6 +87,8 @@ class BuildContext:
     programs_shared_all: dict[str, set[int]] = field(default_factory=dict)
     """Host tensors any grid's iterations share, with the dims they are stored at
     positions read from a tensor (marked on the entry's arguments)."""
+    bounds_from_tensors: bool = True
+    """``MLIRTarget.bounds_from_tensors``."""
     tensor_bounds: frozenset[int] = frozenset()
     """Block ids of the loops with a bound read from a tensor."""
 

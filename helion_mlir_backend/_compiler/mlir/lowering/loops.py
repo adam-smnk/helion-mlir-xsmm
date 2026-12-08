@@ -806,10 +806,10 @@ def _tensor_bound(
     """A bound read from a tensor, or computed from one. Accesses in the loop stay
     inside of their tensors (:mod:`.tensor_positions`); a range that ends before it
     begins has no iteration."""
-    if not ctx.loops_over_lanes:
+    if not ctx.bounds_from_tensors:
         raise UnsupportedOperationError(
             "a loop bound read from a tensor",
-            reason="this target has no loops over single lanes",
+            reason="this target takes no loop bounds from tensors",
         )
     if source.meta["val"].numel() != 1:
         raise UnsupportedOperationError(

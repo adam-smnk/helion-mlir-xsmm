@@ -197,8 +197,11 @@ class MLIRTarget(abc.ABC):
 
     loops_over_lanes: bool = False
     """Whether a tile may be loaded or stored one lane after the other, at positions
-    read from a tensor, and loops may take their bounds from one. Other targets refuse
-    such stores and loops, and gather all elements at once."""
+    read from a tensor. Other targets refuse such stores and gather all elements at
+    once."""
+    bounds_from_tensors: bool = False
+    """Whether a loop may take its bounds from a tensor: one scalar, the same for
+    every lane of a kernel's iteration (e.g. a sequence length per request)."""
     phases_see_aliases: bool = False
     """Whether a kernel's loops read what earlier loops stored through an input
     sharing their elements, passed as it is: each launch takes device pointers. Other
