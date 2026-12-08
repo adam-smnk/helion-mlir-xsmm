@@ -1512,6 +1512,27 @@ def _separate_reduction_source(reduction: ir.Operation) -> None:
     reduction.operands[0] = back.results[0]
 
 
+def plan_scalar(func: ir.Operation, hints: Hints) -> Plan | None:
+    """One subgroup and no anchors for a kernel without tiles: scalar loads and
+    stores only (a token id stored at a position read from a tensor), nothing to lay
+    out. ``None`` if ``func`` has a vector value, a copy or a linalg op (tiles the
+    XeGPU stages must lower)."""
+    for op in _walk(func):
+        if (
+            op.name == "memref.copy"
+            or op.name.startswith("linalg.")
+            or any(
+                isinstance(value.type, ir.VectorType)
+                for value in [*op.operands, *op.results]
+            )
+        ):
+            return None
+    for key in _HINT_KEYS:
+        if getattr(hints, key) is not None:
+            raise HintError(key, "this kernel has no tiles")
+    return Plan(Grid(1, 1), SUBGROUP_SIZE)
+
+
 def plan_elementwise(func: ir.Operation, hints: Hints) -> Plan | None:
     """``xegpu_elementwise``'s layout, if ``func`` is an elementwise kernel."""
     tiles = find_tiles(func)
@@ -1596,7 +1617,9 @@ def plan_kernel(func: ir.Operation, hints: Hints) -> Plan:
     no legal layout without hints is a :class:`LayoutError`."""
     while True:
         try:
-            plan = None if _reads_transposed(func) else plan_elementwise(func, hints)
+            plan = plan_scalar(func, hints)
+            if plan is None and not _reads_transposed(func):
+                plan = plan_elementwise(func, hints)
             _refuse_transposes_the_lowering_aborts_on(func)
             if plan is None:
                 kernel = analyze(func)

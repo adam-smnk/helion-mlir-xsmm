@@ -34,12 +34,14 @@ from tests.test_grid_programs import slot_rows
 
 from helion_mlir_backend import compile_mlir
 from helion_mlir_backend._compiler.mlir.support.errors import UnsupportedOperationError
+from helion_mlir_backend._compiler.mlir_transforms import xegpu_layouts
 from helion_mlir_backend._compiler.mlir_transforms.check_programs_in_place import (
     ProgramsCopyError,
 )
 from helion_mlir_backend._compiler.mlir_transforms.check_programs_in_place import (
     check_function,
 )
+from helion_mlir_backend._compiler.targets import xpu as xpu_target
 from helion_mlir_backend._compiler.targets import xpu_checks
 from helion_mlir_backend._compiler.targets.xpu_params import is_shared_region
 from helion_mlir_backend._compiler.targets.xpu_params import shared_region_tiles
@@ -74,6 +76,13 @@ def scatter_rows(x: torch.Tensor, pos: torch.Tensor, out: torch.Tensor) -> None:
     """A counting sort's scatter: row ``t`` of ``x`` to row ``pos[t]``."""
     for t in hl.grid(x.size(0)):
         out[pos[t], :] = x[t, :]
+
+
+def inverse_ids(pos: torch.Tensor, ids: torch.Tensor, inv: torch.Tensor) -> None:
+    """MoE's inverse map: token id ``ids[t]`` at ``pos[t]``; one element per
+    iteration, a kernel without tiles."""
+    for t in hl.grid(pos.size(0)):
+        inv[pos[t]] = ids[t]
 
 
 def scatter_masked(
@@ -151,6 +160,19 @@ def test_slot_rows_is_one_kernel() -> None:
     assert "scf.for" not in _host(text)
 
 
+@pytest.mark.isolated
+def test_inverse_ids_is_one_kernel() -> None:
+    """Regression: lighthouse's vector-to-XeGPU conversion failed on a kernel with
+    nothing to convert ("requires exactly one target handle"), then no layout plan
+    took a kernel without tiles."""
+    args = [xpu_tensor(64, dtype=torch.int64), xpu_tensor(64, dtype=torch.int32),
+            xpu_tensor(64, dtype=torch.int32)]
+    text = lower_xpu(_kernel(inverse_ids), args, "xevm")
+    assert text.count("gpu.launch_func") == 1
+    assert "scf.for" not in _host(text)
+    assert "xegpu." not in text
+
+
 # --- in order: host code, refused ----------------------------------------------------
 
 
@@ -214,8 +236,8 @@ def test_check_takes_a_region_kept_in_place() -> None:
     ids=["read-after", "hidden"],
 )
 def test_check_refuses_a_copied_shared_region(source: str) -> None:
-    """Regression: the copy went into a ``gpu.alloc``, which the check didn't trace,
-    so it refused for that and would refuse any copy into device scratch."""
+    """Regression: the copy went into a ``gpu.alloc``, which the check didn't trace:
+    it refused for that, as it did any copy into a device buffer in such a grid."""
     with pytest.raises(ProgramsCopyError, match="writes a copy back"):
         _check_xpu(source)
 
@@ -329,6 +351,81 @@ def test_a_shared_region_slice_and_a_load_from_it() -> None:
         )
 
 
+# --- a kernel without tiles -------------------------------------------------------------
+
+_SCALAR_KERNEL = """
+module attributes {gpu.container_module} {
+  gpu.module @k_kernel {
+    gpu.func @k_kernel(%pos: memref<64xi64>, %ids: memref<64xi32>, %inv: memref<64xi32>)
+        kernel {
+      %b = gpu.block_id x
+      %p = memref.load %pos[%b] : memref<64xi64>
+      %i = arith.index_cast %p : i64 to index
+      %v = memref.load %ids[%b] : memref<64xi32>
+      memref.store %v, %inv[%i] : memref<64xi32>
+      gpu.return
+    }
+  }
+  func.func @k(%pos: memref<64xi64>, %ids: memref<64xi32>, %inv: memref<64xi32>) {
+    %c1 = arith.constant 1 : index
+    %c64 = arith.constant 64 : index
+    gpu.launch_func @k_kernel::@k_kernel blocks in (%c64, %c1, %c1)
+        threads in (%c1, %c1, %c1)
+        args(%pos : memref<64xi64>, %ids : memref<64xi32>, %inv : memref<64xi32>)
+    return
+  }
+}
+"""
+
+
+def test_vector_to_xegpu_skips_a_module_with_nothing_to_convert() -> None:
+    """The workaround (``targets.xpu._VectorToXeGPU``) and the lighthouse failure it
+    avoids, kept visible: once lighthouse's schedule takes the module, drop both."""
+    with ir.Context() as context, ir.Location.unknown():
+        module = ir.Module.parse(_SCALAR_KERNEL)
+        BackendDriver(module, "k", result_to_args=False, benchmark=False)
+        before = str(module)
+        assert str(xpu_target._VectorToXeGPU().apply(module)) == before
+        with pytest.raises(ValueError, match="exactly one target handle"):
+            TransformStage(xegpu.vector_to_xegpu_schedule(), context).apply(module)
+
+
+def _gpu_func(module: ir.Module) -> ir.Operation:
+    (func,) = _ops(module, "gpu.func")
+    return func
+
+
+def test_a_kernel_without_tiles_takes_one_subgroup() -> None:
+    with ir.Context(), ir.Location.unknown():
+        plan = xegpu_layouts.plan_scalar(
+            _gpu_func(ir.Module.parse(_SCALAR_KERNEL)), xegpu_layouts.Hints()
+        )
+        assert (plan.grid.subgroups, plan.threads, plan.anchors) == (1, 16, [])
+        with pytest.raises(xegpu_layouts.HintError):
+            xegpu_layouts.plan_scalar(
+                _gpu_func(ir.Module.parse(_SCALAR_KERNEL)),
+                xegpu_layouts.Hints(sg_tile=(1, 16)),
+            )
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "memref.copy %ids, %inv : memref<64xi32> to memref<64xi32>",
+        "%z = arith.constant 0 : i32\n"
+        "      %w = vector.transfer_read %ids[%b], %z {in_bounds = [true]}"
+        " : memref<64xi32>, vector<16xi32>",
+    ],
+    ids=["copy", "vector"],
+)
+def test_a_kernel_with_tiles_is_not_scalar(line: str) -> None:
+    """A copy or a vector is a tile for the other plans (or their refusals)."""
+    source = _SCALAR_KERNEL.replace("gpu.return", line + "\n      gpu.return")
+    with ir.Context(), ir.Location.unknown():
+        func = _gpu_func(ir.Module.parse(source))
+        assert xegpu_layouts.plan_scalar(func, xegpu_layouts.Hints()) is None
+
+
 # --- on the device: exact -------------------------------------------------------------
 
 
@@ -407,3 +504,21 @@ def test_slot_rows_runs() -> None:
             kernel(x.to("xpu"), slots.to("xpu"), got)
             torch.xpu.synchronize()
             assert torch.equal(got.cpu(), want) == right
+
+
+@pytest.mark.xpu_runtime
+@pytest.mark.isolated
+def test_inverse_ids_runs() -> None:
+    """A token id per iteration, at a shuffled position; the last stays unwritten."""
+    torch.manual_seed(0)
+    pos = torch.randperm(301)[:300]
+    ids = torch.arange(300, dtype=torch.int32)
+    want = torch.full((301,), -1, dtype=torch.int32)
+    want[pos] = ids
+    kernel = _kernel(inverse_ids)
+    for order, right in ((pos, True), (torch.roll(pos, 1), False)):
+        for _ in range(5 if right else 1):
+            inv = torch.full((301,), -1, dtype=torch.int32, device="xpu")
+            kernel(order.to("xpu"), ids.to("xpu"), inv)
+            torch.xpu.synchronize()
+            assert torch.equal(inv.cpu(), want) == right
