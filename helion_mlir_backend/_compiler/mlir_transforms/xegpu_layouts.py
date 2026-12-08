@@ -51,6 +51,8 @@ from .xegpu_elementwise import block_store_tile
 from .xegpu_elementwise import elementwise_layout
 from .xegpu_elementwise import find_tiles
 from .xegpu_elementwise import is_contiguous_1d
+from .xegpu_split_k import RANGE_ATTR
+from .xegpu_split_k import split_k
 from .xegpu_tile_forms import buffer_root
 from .xegpu_tile_forms import expand_elementwise_contractions
 from .xegpu_tile_forms import hoist_transposes
@@ -68,7 +70,8 @@ HINTS_ATTR = "xegpu_layouts.hints"
 """Dictionary on a ``gpu.func``, read and removed by :func:`annotate_layouts`:
 
 - ``sg_tile``: ``[rows, cols]``; ``[rows, 0]``: all subgroups on the rows; ``[1, cols]``
-  of a one-row tile (:func:`plan_row_reduction`);
+  of a one-row tile (:func:`plan_row_reduction`); ``[rows, cols, sg_k]`` of a GEMM split
+  along K (:mod:`.xegpu_split_k`), binding: the split's groups are its grid;
 - ``load_tiles``: ``[a_m, a_k, b_k, b_n]`` of DPAS operands, ``[m, n]`` of other
   tiles;
 - ``prefetch_tiles``: ``[a_m, a_k, b_k, b_n]``, as the operands are stored;
@@ -116,8 +119,16 @@ SHARED_PREFETCH = (16, 32)
 """The prefetch tile of an operand all subgroups read whole."""
 
 _ANCHORED = frozenset(
-    {"xegpu.dpas", "xegpu.load_nd", "xegpu.store_nd", "xegpu.prefetch_nd"}
+    {
+        "xegpu.dpas",
+        "xegpu.load_nd",
+        "xegpu.store_nd",
+        "xegpu.prefetch_nd",
+        "xegpu.load_matrix",
+        "xegpu.store_matrix",
+    }
 )
+_MATRIX = frozenset({"xegpu.load_matrix", "xegpu.store_matrix"})
 _ELEMENTWISE_PREFIXES = ("arith.", "math.")
 _NO_TILES = frozenset({"gpu.return", "scf.yield", "scf.for", "xegpu.create_nd_tdesc"})
 
@@ -345,6 +356,22 @@ def _access(op: ir.Operation) -> _Access:
     return _Access(op, value, desc.operands[0], offsets)
 
 
+def _matrix_access(op: ir.Operation) -> _Access:
+    """A ``load_matrix`` or ``store_matrix`` of shared local memory (a split's partial
+    tiles), its source the memory descriptor."""
+    if op.name == "xegpu.load_matrix":
+        value, source, dynamic = op.results[0], op.operands[0], list(op.operands)[1:]
+    else:
+        value, source, dynamic = op.operands[0], op.operands[1], list(op.operands)[2:]
+    remaining = iter(dynamic)
+    dynamic_marker = ir.ShapedType.get_dynamic_size()
+    offsets = [
+        next(remaining) if offset == dynamic_marker else offset
+        for offset in ir.DenseI64ArrayAttr(op.attributes["const_offsets"])
+    ]
+    return _Access(op, value, source, offsets)
+
+
 @dataclass
 class KernelIR:
     """What :func:`analyze` reads off a ``gpu.func``."""
@@ -359,6 +386,12 @@ class KernelIR:
     primary: ir.Value | None
     """The value that sets the grid's axes: the last 2D tile stored, else the
     first reduction's source."""
+    matrices: list[_Access] = field(default_factory=list)
+    """``load_matrix`` and ``store_matrix`` of shared local memory."""
+    exact_grid: bool = False
+    """Whether every layout must span all of the grid's subgroups: the kernel has
+    regions of upstream's ``sg_id_range`` (:mod:`.xegpu_split_k`), whose distribution
+    takes no layout of fewer subgroups than the region has."""
 
 
 def analyze(func: ir.Operation) -> KernelIR:
@@ -370,6 +403,8 @@ def analyze(func: ir.Operation) -> KernelIR:
     stores: list[_Access] = []
     reductions: list[ir.Operation] = []
     scatter_stores: list[ir.Operation] = []
+    matrices: list[_Access] = []
+    exact_grid = False
     for op in _walk(func):
         name = op.name
         if name == "xegpu.dpas":
@@ -379,6 +414,10 @@ def analyze(func: ir.Operation) -> KernelIR:
             loads.append(_access(op))
         elif name == "xegpu.store_nd":
             stores.append(_access(op))
+        elif name in _MATRIX:
+            matrices.append(_matrix_access(op))
+        elif name == "scf.if" and RANGE_ATTR in op.attributes:
+            exact_grid = True
         elif name in ("xegpu.load", "xegpu.store"):
             _tie_gather(classes, op)
             if name == "xegpu.store":
@@ -407,13 +446,22 @@ def analyze(func: ir.Operation) -> KernelIR:
                 raise LayoutError(_contract_refusal(op))
             if name != "vector.step":
                 raise LayoutError(f"'{name}' on tile vectors")
-    _tie_accesses(classes, [*loads, *stores], func)
+    _tie_accesses(classes, [*loads, *stores, *matrices], func)
     primary = next(
         (a.value for a in reversed(stores) if len(_shape(a.value)) == 2),
         reductions[0].operands[0] if reductions else None,
     )
     return KernelIR(
-        func, classes, dpas, loads, stores, reductions, scatter_stores, primary
+        func,
+        classes,
+        dpas,
+        loads,
+        stores,
+        reductions,
+        scatter_stores,
+        primary,
+        matrices,
+        exact_grid,
     )
 
 
@@ -626,7 +674,8 @@ def value_layout(kernel: KernelIR, grid: Grid, value: ir.Value) -> ValueLayout:
     """``value``'s subgroup layout on ``grid``. A dim of the primary tile's class
     takes that axis's factor; the other axis is a broadcast on a remaining dim
     (the whole dim on each subgroup: a DPAS's K), and a value on neither axis's
-    distributed dims is shared whole, ``[1, 1]``."""
+    distributed dims is shared whole, ``[1, 1]``, or, with an exact grid
+    (:attr:`KernelIR.exact_grid`), whole on each of the grid's subgroups."""
     primary = kernel.primary
     classes = kernel.classes
     shape = _shape(value)
@@ -647,7 +696,7 @@ def value_layout(kernel: KernelIR, grid: Grid, value: ir.Value) -> ValueLayout:
                         f"{factor} subgroups do not divide a dim of {shape[dim]}"
                     )
                 data[dim] = shape[dim] // factor
-    if not any(used.values()) and grid.subgroups > 1:
+    if not any(used.values()) and grid.subgroups > 1 and not kernel.exact_grid:
         return ValueLayout((1,) * rank, tuple(shape))
     # The axis this value is not distributed on is a broadcast on the other dim.
     for dim in range(rank):
@@ -658,6 +707,13 @@ def value_layout(kernel: KernelIR, grid: Grid, value: ir.Value) -> ValueLayout:
                 continue
             on_rows = classes.same((value, distributed), (primary, 0))
             factors[dim] = grid.cols if on_rows else grid.rows
+    if kernel.exact_grid and math.prod(factors) != grid.subgroups:
+        if rank != 2:
+            raise LayoutError(
+                f"a {rank}D vector of {list(shape)} in a region of {grid.subgroups} "
+                "subgroups that its layout can't span"
+            )
+        return ValueLayout((grid.rows, grid.cols), tuple(shape))
     return ValueLayout(tuple(factors), tuple(data))
 
 
@@ -912,12 +968,13 @@ def _check_block(tile: Sequence[int], data: Sequence[int], what: str) -> None:
 
 
 def _prefetch_tile(
-    shape: Sequence[int], threads: int, shared: bool
+    shape: Sequence[int], threads: int, shared: bool, exact: bool = False
 ) -> tuple[int, int] | None:
     """Lighthouse's order among legal prefetch tiles of a ``shape`` tile: most
-    threads, up to the kernel's, then the most balanced grid. Whole blocks of its
-    ``inst_data``: the tile itself if shared, else :data:`PREFETCH_INST`. ``None`` if
-    none fits: no prefetch, which is slower and not wrong."""
+    threads, up to the kernel's (all of them if ``exact``), then the most balanced
+    grid. Whole blocks of its ``inst_data``: the tile itself if shared, else
+    :data:`PREFETCH_INST`. ``None`` if none fits: no prefetch, which is slower and not
+    wrong."""
     found = []
     for rows in range(PREFETCH_ROWS[0], PREFETCH_ROWS[1] + 1):
         for cols in range(PREFETCH_COLS[0], PREFETCH_COLS[1] + 1):
@@ -928,7 +985,7 @@ def _prefetch_tile(
             ):
                 continue
             grid = (shape[0] // rows, shape[1] // cols)
-            if grid[0] * grid[1] > threads:
+            if grid[0] * grid[1] > threads or (exact and grid[0] * grid[1] != threads):
                 continue
             found.append(((rows, cols), grid[0] * grid[1], -abs(grid[0] - grid[1])))
     if not found:
@@ -971,6 +1028,10 @@ def plan_layouts(kernel: KernelIR, hints: Hints) -> Plan:
     for dpas in kernel.dpas:
         _plan_dpas(kernel, grid, dpas, plan)
     _plan_stores(kernel, grid, plan)
+    for access in kernel.matrices:
+        # Shared local memory: no block tile, upstream lowers what each lane holds.
+        layout = value_layout(kernel, grid, access.value)
+        plan.anchors.append((access.op, "layout", _layout_text(layout)))
     done: set[ir.Operation] = set()
     for dpas in kernel.dpas:
         for index, operand in enumerate(dpas.operands[:2]):
@@ -1186,7 +1247,7 @@ def _plan_operand_load(
             raise
         raise HintError("load_tiles", str(exc)) from exc
     plan.anchors.append((access.op, "layout", _layout_text(layout, tile, order)))
-    _plan_prefetch(grid, hints, access, layout, index, plan)
+    _plan_prefetch(grid, hints, access, layout, index, plan, kernel.exact_grid)
 
 
 def _has_shared_operand(kernel: KernelIR, grid: Grid) -> bool:
@@ -1221,9 +1282,11 @@ def _plan_prefetch(
     layout: ValueLayout,
     index: int,
     plan: Plan,
+    exact: bool = False,
 ) -> None:
     """A load of a DPAS operand in a loop over K steps, with its tile shared by all
-    subgroups (``[1, 1]``) or distributed."""
+    subgroups (``[1, 1]``) or distributed; with ``exact``, over all of the grid's
+    subgroups (:attr:`KernelIR.exact_grid`)."""
     parent = access.op.parent
     if parent is None or parent.name != "scf.for":
         return
@@ -1240,18 +1303,26 @@ def _plan_prefetch(
             hints.prefetch_tiles[2 * index],
             hints.prefetch_tiles[2 * index + 1],
         )
-    elif shared and all(
-        s % t == 0 for s, t in zip(shape, SHARED_PREFETCH, strict=True)
+    elif (
+        shared
+        and not exact
+        and all(s % t == 0 for s, t in zip(shape, SHARED_PREFETCH, strict=True))
     ):
         tile = SHARED_PREFETCH
     else:
-        tile = _prefetch_tile(shape, grid.subgroups, shared)
+        tile = _prefetch_tile(shape, grid.subgroups, shared, exact)
         if tile is None:
             return
     if any(s % t for s, t in zip(shape, tile, strict=True)):
         raise HintError(
             "prefetch_tiles",
             f"prefetch tile {list(tile)} does not divide {list(shape)}",
+        )
+    if exact and (shape[0] // tile[0]) * (shape[1] // tile[1]) != grid.subgroups:
+        raise HintError(
+            "prefetch_tiles",
+            f"prefetch tile {list(tile)} of {list(shape)}: in a split along K, the "
+            f"tiles of a prefetch are one for each of the {grid.subgroups} subgroups",
         )
     if not (
         PREFETCH_ROWS[0] <= tile[0] <= PREFETCH_ROWS[1]
@@ -1611,10 +1682,13 @@ def set_threads(module: ir.Operation, func: ir.Operation, threads: int) -> None:
     module.walk(visit, ir.WalkOrder.PRE_ORDER)
 
 
-def plan_kernel(func: ir.Operation, hints: Hints) -> Plan:
+def plan_kernel(
+    func: ir.Operation, hints: Hints, required: Sequence[str] = ()
+) -> Plan:
     """The kernel's plan. Hints are hints: one that can't apply, doesn't fit the IR or
-    is illegal is dropped with a log line, and the rule decides instead. A kernel with
-    no legal layout without hints is a :class:`LayoutError`."""
+    is illegal is dropped with a log line, and the rule decides instead; those named in
+    ``required`` are not, their failure is the kernel's. A kernel with no legal layout
+    without hints is a :class:`LayoutError`."""
     while True:
         try:
             plan = plan_scalar(func, hints)
@@ -1625,7 +1699,7 @@ def plan_kernel(func: ir.Operation, hints: Hints) -> Plan:
                 kernel = analyze(func)
                 plan = plan_row_reduction(kernel, hints) or plan_layouts(kernel, hints)
         except HintError as exc:
-            if getattr(hints, exc.key) is None:
+            if getattr(hints, exc.key) is None or exc.key in required:
                 raise LayoutError(str(exc)) from exc
             _log_dropped(func, exc.key, getattr(hints, exc.key), str(exc))
             hints = replace(hints, **{exc.key: None})
@@ -1633,7 +1707,11 @@ def plan_kernel(func: ir.Operation, hints: Hints) -> Plan:
         except LayoutError as exc:
             # Not traced to one hint, e.g. a forced grid that a value doesn't divide:
             # without any, the error is the kernel's own.
-            forced = [key for key in _HINT_KEYS if getattr(hints, key) is not None]
+            forced = [
+                key
+                for key in _HINT_KEYS
+                if getattr(hints, key) is not None and key not in required
+            ]
             if not forced:
                 raise
             for key in forced:
@@ -1717,7 +1795,16 @@ def annotate_layouts(module: ir.Operation, func: ir.Operation) -> Plan:
     :class:`LayoutError` if none is legal."""
     hints = Hints.of(func)
     prepare_tiles(func)
-    plan = plan_kernel(func, hints)
+    groups = 1
+    required: tuple[str, ...] = ()
+    if hints.sg_tile is not None and len(hints.sg_tile) == 3:
+        groups = split_k(func, hints.sg_tile).groups
+        hints = replace(hints, sg_tile=hints.sg_tile[:2])
+        if groups > 1:
+            # Each group's region is sized for the grid of [sg_m, sg_n].
+            required = ("sg_tile",)
+    plan = plan_kernel(func, hints, required)
+    plan.threads *= groups
     if HINTS_ATTR in func.attributes:
         del func.attributes[HINTS_ATTR]
     i64 = ir.IntegerType.get_signless(64)
@@ -1747,6 +1834,8 @@ _LAYOUT_ATTRS: dict[str, tuple[str, ...]] = {
     "xegpu.prefetch_nd": ("layout",),
     "xegpu.load": ("layout",),
     "xegpu.store": ("layout",),
+    "xegpu.load_matrix": ("layout",),
+    "xegpu.store_matrix": ("layout",),
 }
 
 

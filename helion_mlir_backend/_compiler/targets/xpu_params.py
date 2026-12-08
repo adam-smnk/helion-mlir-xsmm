@@ -9,6 +9,9 @@ shorter list -- leaves the parameter to lighthouse's inference:
   elementwise kernel; ``[rows, 0]`` of a (2D, row) reduction kernel or of an
   attention kernel (its query rows; the only parameter attention kernels take:
   lighthouse's attention layout fixes their load and prefetch tiles).
+  ``[sg_m, sg_n, sg_k]`` of a GEMM kernel splits each K step across
+  ``k_tile / sg_k`` groups of the ``[sg_m, sg_n]`` grid, which add their partial
+  tiles through shared local memory: :mod:`~..mlir_transforms.xegpu_split_k`.
 - ``xegpu_load_tiles``: ``[a_m, a_k, b_k, b_n]``, the A and B tiles a GEMM
   kernel's subgroups load per instruction (``inst_data`` of the loads);
   ``[m, n]``, the tile a 2D elementwise or (2D, row) reduction kernel's
@@ -69,6 +72,7 @@ from ..mlir_transforms.xegpu_elementwise import BLOCK_COLS
 from ..mlir_transforms.xegpu_elementwise import ElementwiseLayout
 from ..mlir_transforms.xegpu_elementwise import elementwise_layout
 from ..mlir_transforms.xegpu_reduction import reduction_tiles
+from ..mlir_transforms.xegpu_split_k import split_counts
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -147,6 +151,8 @@ _ARITY = {SG_TILES: 2, LOAD_TILES: 4, PREFETCH_TILES: 4, PREFETCH_DEPTHS: 2}
 _ELEMENTWISE_ARITY = {LOAD_TILES: (2, 1)}
 """Other entry lengths: ``[m, n]`` load tiles of 2D elementwise and reduction
 kernels, ``[n]`` of 1D elementwise kernels."""
+_SPLIT_K_ARITY = {SG_TILES: 3}
+"""``[sg_m, sg_n, sg_k]``: a GEMM kernel's subgroup tile with its K split."""
 XPU_CONFIG_KEYS = frozenset(
     {*_ARITY, NAN_IGNORING_MAXIMA, SFC_WALK, STORE_WRITE_BACK, VECTORIZER, LAYOUTS}
 )
@@ -297,6 +303,8 @@ def _entry(key: str, index: int, item: object) -> tuple[int, ...] | None:
         return (1,)
     arity = _ARITY[key]
     arities = {arity, *_ELEMENTWISE_ARITY.get(key, ())}
+    if key in _SPLIT_K_ARITY:
+        arities.add(_SPLIT_K_ARITY[key])
     if (
         not isinstance(item, (list, tuple))
         or len(item) not in arities
@@ -308,6 +316,8 @@ def _entry(key: str, index: int, item: object) -> tuple[int, ...] | None:
         elementwise = (
             " (2 for an elementwise or reduction kernel, 1 for a 1D elementwise kernel)"
             if key in _ELEMENTWISE_ARITY
+            else " (3 for a GEMM kernel split along K: [sg_m, sg_n, sg_k])"
+            if key in _SPLIT_K_ARITY
             else ""
         )
         raise XeGPUConfigError(
@@ -1025,6 +1035,15 @@ def check_params(
     specs = XeGPUSpecs.get("B70")
     for index, shape in enumerate(shapes):
         kernel = params[index] if index < len(params) else KernelParams()
+        if kernel.sg_tile is not None and len(kernel.sg_tile) == 3:
+            try:
+                _check_split_k(kernel, shape)
+            except ValueError as exc:
+                kind = f", a {shape}" if shape is not None else ""
+                raise XeGPUConfigError(
+                    f"{SG_TILES}[{index}]={list(kernel.sg_tile)}: invalid for GPU "
+                    f"kernel {index}{kind}: {exc}"
+                ) from None
         if kernel.derives_layouts:
             # Keys are hints when the layouts are derived, and these checks are
             # lighthouse's: xegpu_layouts drops what doesn't fit, with a log line.
@@ -1066,6 +1085,19 @@ def check_params(
             raise XeGPUConfigError(
                 f"{values}: invalid for GPU kernel {index}{kind}: {exc}"
             ) from None
+
+
+def _check_split_k(kernel: KernelParams, shape: KernelShape | None) -> None:
+    """A subgroup tile ``[sg_m, sg_n, sg_k]``: a GEMM kernel's, on derived layouts, and
+    within the hardware's subgroups and shared local memory (``split_counts``)."""
+    if not isinstance(shape, GemmShape):
+        raise ValueError("a split along K (a third entry, sg_k) applies to GEMM kernels")
+    if not kernel.derives_layouts:
+        raise ValueError(
+            'a split along K needs the derived layouts (xegpu_layouts "ir", the '
+            "default); lighthouse's annotation has none"
+        )
+    split_counts(shape.wg_tile, shape.k_tile, kernel.sg_tile)
 
 
 def _check_gemm(kernel: KernelParams, shape: GemmShape, specs: XeGPUSpecs) -> None:
