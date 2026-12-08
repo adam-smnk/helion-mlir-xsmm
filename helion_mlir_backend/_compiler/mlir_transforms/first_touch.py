@@ -57,6 +57,7 @@ from mlir.dialects.transform import DiagnosedSilenceableFailure
 
 from .dialect import HelionTransformDialect
 from .dialect import transform_op
+from .serial_single_iterations import SERIAL_VERSION
 from .utils import int_constant
 from .utils import payload_ops
 
@@ -736,6 +737,21 @@ def _first_user(func: ir.OpView, arg: ir.Value) -> ir.OpView | None:
     return None
 
 
+def _parallel_region(user: ir.OpView | None) -> ir.Operation | None:
+    """``user`` if it is an ``omp.parallel``; for the ``scf.if`` of a loop
+    serial_single_iterations versioned, the parallel region of its then branch
+    (the serial copy's single thread touches what it writes first anyway)."""
+    if user is None:
+        return None
+    op = user.operation
+    if op.name == "scf.if" and SERIAL_VERSION in op.attributes:
+        inner = [o.operation for o in op.regions[0].blocks[0].operations]
+        op = (
+            inner[0] if [o.name for o in inner] == ["omp.parallel", "scf.yield"] else op
+        )
+    return op if op.name == "omp.parallel" else None
+
+
 def _index(value: int) -> ir.Value:
     return arith.ConstantOp(ir.IndexType.get(), value).result
 
@@ -819,7 +835,8 @@ def _populate(arg: ir.Value, size: int, advice: int) -> None:
 class FirstTouchOutputsOp(HelionTransformDialect.Operation, name="first_touch_outputs"):
     """For each argument marked by ``mark_overwritten_args`` that is a static,
     contiguous memref of at least ``min_bytes``, whose first user in the entry
-    block of its function is an ``omp.parallel``: at the start of that region,
+    block of its function is an ``omp.parallel`` (or the ``scf.if`` of a
+    versioned one, see serial_single_iterations): at the start of that region,
     each thread ``madvise``s its contiguous share of the output's pages with
     ``advice`` (``MADV_POPULATE_WRITE``; see the module docstring), one call per
     2 MiB-aligned range in a static worksharing loop without a barrier
@@ -862,10 +879,10 @@ class FirstTouchOutputsOp(HelionTransformDialect.Operation, name="first_touch_ou
                 size = _contiguous_bytes(arg.type)
                 if size is None or size <= 0 or size < min_bytes:
                     continue
-                user = _first_user(func, arg)
-                if user is None or user.operation.name != "omp.parallel":
+                user = _parallel_region(_first_user(func, arg))
+                if user is None:
                     continue
-                regions.setdefault(user.operation, []).append((arg, size))
+                regions.setdefault(user, []).append((arg, size))
             if regions:
                 _declare_madvise(func.operation.parent)
             for region, outputs in regions.items():

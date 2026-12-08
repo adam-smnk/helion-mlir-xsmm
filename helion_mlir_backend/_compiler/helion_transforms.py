@@ -566,6 +566,17 @@ def first_touch_outputs(
     return schedule
 
 
+def serial_single_iterations() -> ir.Module:
+    """Schedule: parallel loops of runtime extent run on the calling thread
+    when they have a single iteration (OpenMP's ``if`` clause)."""
+    ht.HelionTransformDialect.load()
+    with schedule_boilerplate() as (schedule, named_seq):
+        funcs = lh_transform.match_op(named_seq.bodyTarget, "func.func")
+        ht.serial_single_iterations(funcs)
+        transform.yield_()
+    return schedule
+
+
 def hoist_allocas() -> ir.Module:
     """Schedule: hoist every function's static stack buffers out of loops."""
     ht.HelionTransformDialect.load()
