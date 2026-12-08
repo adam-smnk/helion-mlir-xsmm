@@ -34,9 +34,9 @@ adjacent in order").
   outside the loop, ``vector.transpose`` and ``arith.truncf`` from those reads to the
   DPAS's operands, the DPAS and the yield; the tiles are one K step long;
 - before the loop, no stores (all ``S * G`` subgroups run it);
-- after the loop, only elementwise math, constants, ``vector.broadcast``, descriptors,
-  ``load_nd`` and ``store_nd``: group 0 runs it alone, so nothing in it may wait for the
-  other subgroups (a reduction across subgroups waits at a barrier).
+- after the loop, only elementwise math, constants, ``vector.broadcast``, views of
+  buffers, descriptors, ``load_nd`` and ``store_nd``: group 0 runs it alone, so nothing in
+  it may wait for the other subgroups (a reduction across subgroups waits at a barrier).
 """
 
 from __future__ import annotations
@@ -71,6 +71,12 @@ _EPILOGUE = frozenset(
         "xegpu.create_nd_tdesc",
         "xegpu.load_nd",
         "xegpu.store_nd",
+        # Views of a buffer, no access: a tile's surface.
+        "memref.subview",
+        "memref.cast",
+        "memref.collapse_shape",
+        "memref.expand_shape",
+        "memref.reinterpret_cast",
     }
 )
 _ELEMENTWISE_PREFIXES = ("arith.", "math.")
