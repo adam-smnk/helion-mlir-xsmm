@@ -6,6 +6,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 import helion.language.view_ops as helion_view_ops
+from mlir.dialects import arith as arith_d
 from mlir.dialects import tensor as tensor_d
 import mlir.ir as ir
 import torch
@@ -13,6 +14,7 @@ import torch
 from ..support import UnsupportedOperationError
 from ..support import ValueNotFoundError
 from ..support import static_dim
+from ..support import torch_dtype_to_mlir
 from . import emit
 from .padding import may_be_partial
 from .registry import NOT_APPLICABLE
@@ -30,6 +32,44 @@ aten = torch.ops.aten
 def lower_view(ctx: BuildContext, node: torch.fx.Node) -> object:
     reshaped = view(ctx, node)
     return NOT_APPLICABLE if reshaped is None else reshaped
+
+
+@lowers(aten.view.dtype)
+def lower_view_dtype(ctx: BuildContext, node: torch.fx.Node) -> object:
+    """``x.view(dtype)`` of a dtype of the same width: each element's bits read as the
+    other type (``arith.bitcast``). A view to another width changes the shape (torch
+    splits or joins elements along the last dim): refused, as are bools, whose MLIR type
+    is one bit wide, and complex elements, which ``arith.bitcast`` doesn't take."""
+    source = node.args[0]
+    if not isinstance(source, torch.fx.Node):
+        return NOT_APPLICABLE
+    src_dtype = source.meta["val"].dtype
+    dst_dtype = node.meta["val"].dtype
+    if (
+        src_dtype.itemsize != dst_dtype.itemsize
+        or torch.bool in (src_dtype, dst_dtype)
+        or src_dtype.is_complex
+        or dst_dtype.is_complex
+    ):
+        raise UnsupportedOperationError(
+            "a view as a dtype of another width",
+            reason=(
+                f"{src_dtype} to {dst_dtype}: the element width changes (or is a "
+                "bool's), or a complex element (no bitcast)"
+            ),
+            alternatives=["a view between dtypes of one width, e.g. float32 and int32"],
+        )
+    value = ctx.get_value(source)
+    if value is None:
+        raise ValueNotFoundError(source, "the source of a dtype view")
+    result_type = torch_dtype_to_mlir(dst_dtype)
+    if src_dtype == dst_dtype:
+        return value
+    if not isinstance(value.type, ir.RankedTensorType):
+        return arith_d.bitcast(result_type, value)
+    return emit.elementwise(
+        [value], result_type, lambda args: arith_d.bitcast(result_type, args[0])
+    )
 
 
 @lowers(aten.constant_pad_nd.default)

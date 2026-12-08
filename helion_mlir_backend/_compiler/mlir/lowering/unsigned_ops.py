@@ -59,6 +59,7 @@ _ANY_SIGN = frozenset(
         aten.lift_fresh_copy.default,
         aten.sym_size.int,
         aten.view.default,
+        aten.view.dtype,
         aten.reshape.default,
         aten._unsafe_view.default,
         aten.expand.default,
