@@ -50,6 +50,7 @@ from mlir.dialects import bufferization as bufferization_d
 from mlir.dialects import func as func_d
 import mlir.ir as ir
 
+from ..mlir_transforms.partial_tiles import RUNTIME_SIZES
 from ..targets import resolve_target
 from .analysis.signature import KernelSignature
 from .aten_bridge import AtenHelperTable
@@ -65,6 +66,7 @@ from .support.compile_lock import compile_lock
 if TYPE_CHECKING:
     from helion._compiler.compile_environment import CompileEnvironment
     from helion._compiler.host_function import HostFunction
+    import sympy
     import torch
 
     from ..targets import MLIRTarget
@@ -210,6 +212,7 @@ class MLIRModuleBuilder:
             for t, ref in zip(tensor_types, refs, strict=True)
         ]
         arg_types += [_scalar_type(scalar) for scalar in scalars]
+        size_numbers: dict[sympy.Expr, int] = {}
         arg_attrs = [
             _arg_attr(
                 ref.name,
@@ -217,6 +220,9 @@ class MLIRModuleBuilder:
                 ref.tensor_param,
                 ref.fake.dtype,
                 shared=self.context.programs_shared_all.get(ref.name),
+                runtime_sizes=_runtime_sizes(
+                    self.context.sizes.ref(ref.name), size_numbers
+                ),
             )
             for ref in refs
         ]
@@ -340,6 +346,19 @@ def _role(ref: TensorRef) -> str:
     return "inout" if ref.written else "in"
 
 
+def _runtime_sizes(
+    sizes: list[sympy.Expr], numbers: dict[sympy.Expr, int]
+) -> list[int] | None:
+    """Per dim, the number of its runtime size in ``numbers`` (added if new), ``-1``
+    for a static size; ``None`` if every size is static."""
+    if not any(size.free_symbols for size in sizes):
+        return None
+    return [
+        numbers.setdefault(size, len(numbers)) if size.free_symbols else -1
+        for size in sizes
+    ]
+
+
 def _arg_attr(
     name: str,
     role: str,
@@ -347,6 +366,7 @@ def _arg_attr(
     dtype: torch.dtype | None = None,
     *,
     shared: set[int] | None = None,
+    runtime_sizes: list[int] | None = None,
 ) -> ir.DictAttr:
     """Entry argument metadata: host expression, role, tensor-parameter position, and
     the dtype if it is unsigned (the MLIR type has no sign)."""
@@ -356,6 +376,9 @@ def _arg_attr(
     }
     if dtype in UNSIGNED:
         attrs["helion.dtype"] = ir.StringAttr.get(str(dtype).removeprefix("torch."))
+    if runtime_sizes is not None:
+        # Dims of equal runtime sizes (the call checks them): see partial_tiles.
+        attrs[RUNTIME_SIZES] = ir.DenseI64ArrayAttr.get(runtime_sizes)
     if shared is not None:
         # Shared by a parallel grid's iterations, stored at positions read from a
         # tensor along these dims: check_programs_in_place checks it.

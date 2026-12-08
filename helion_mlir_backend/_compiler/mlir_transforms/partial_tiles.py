@@ -29,6 +29,12 @@ tile's kernel with accesses that may run out of bounds:
 Conditions of tile masks on rows go too (:func:`_drop_row_masks`). A kernel
 without partial tiles has no tile extents, and this is a no-op for it.
 
+A runtime size ``n`` (``static_shapes=False``) is a tile extent's symbol, and a
+surface's runtime-sized dim ends where the tile loop does if it is the dim ``n``
+was taken from, or a dim of another argument with the same size
+(:data:`RUNTIME_SIZES`, which the call checks): the last tile of a runtime ``n``
+is partial like a static one.
+
 Partial M on a rank-3 tensor reaches plane bases that are no multiple of 64 bytes
 (bf16 ``(3, 253, 248)``: 48 off), which ``MLIRTarget.buffer_alignment`` calls
 undefined. Right on the B50 (``scale_rank3_planes``); unchecked on the B70.
@@ -47,6 +53,9 @@ from mlir.dialects import vector
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
+RUNTIME_SIZES = "helion.runtime_sizes"
+"""Entry argument attribute: per dim, a number for a runtime size (equal numbers,
+equal sizes at every call), ``-1`` for a static one."""
 
 def _walk(op: ir.Operation) -> list[ir.Operation]:
     found: list[ir.Operation] = []
@@ -64,13 +73,15 @@ def _owner(value: ir.Value) -> ir.Operation | None:
     return None if isinstance(value.owner, ir.Block) else value.owner
 
 
-_EXTENT_EXPR = re.compile(r"^(?:-d0|d0 \* -(\d+)) \+ (\d+)$")
+_EXTENT_EXPR = re.compile(r"^(?:-d0|d0 \* -(\d+)) \+ (\d+|s0)$")
 
 
-def _extent_parts(op: ir.Operation | None) -> tuple[int, int, int] | None:
+def _extent_parts(
+    op: ir.Operation | None,
+) -> tuple[int, int, int | ir.Value] | None:
     """``(block, step, n)`` of a tile extent ``affine.min (d0) -> (block, n - step *
     d0)``, in either order; ``d0`` is the tile's offset or, with a ``step``, its
-    number."""
+    number. A runtime ``n`` is the map's one symbol: ``(d0)[s0]``, ``n`` its value."""
     if op is None or op.name != "affine.min":
         return None
     results = ir.AffineMapAttr(op.attributes["map"]).value.results
@@ -83,6 +94,11 @@ def _extent_parts(op: ir.Operation | None) -> tuple[int, int, int] | None:
     match = _EXTENT_EXPR.match(str(others[0]))
     if match is None:
         return None
+    if match[2] == "s0":
+        extent_map = ir.AffineMapAttr(op.attributes["map"]).value
+        if extent_map.n_dims != 1 or extent_map.n_symbols != 1:
+            return None
+        return constants[0].value, int(match[1] or 1), op.operands[1]
     return constants[0].value, int(match[1] or 1), int(match[2])
 
 
@@ -156,10 +172,12 @@ def _partial_dims_end_surface(
     access of the full tile reads zeros and drops writes. Elsewhere it would touch
     real elements past the tile. A runtime-sized ``surface`` is a slice of an outer
     tile, itself checked when it is written back. An offset clamped to the surface
-    is a tile that may lie wholly past it, which nothing proves in range."""
+    is a tile that may lie wholly past it, which nothing proves in range. A
+    runtime size of an argument is checked as a static one."""
     for dim, short in enumerate(partial, leading):
-        if not short or ir.ShapedType.is_dynamic_size(
-            ir.ShapedType(surface.type).shape[dim]
+        if not short or (
+            ir.ShapedType.is_dynamic_size(ir.ShapedType(surface.type).shape[dim])
+            and _argument_dim(surface, dim) is None
         ):
             continue
         offset = _at(view.static_offsets, view.offsets, dim)
@@ -399,7 +417,12 @@ def _ends_with_source(
         return isinstance(offset, int) and offset + size == source
     extent = _owner(size)
     parts = _extent_parts(extent)
-    if parts is None or parts[2] != source:
+    if parts is None:
+        return False
+    if isinstance(parts[2], int):
+        if parts[2] != source:
+            return False
+    elif not _same_runtime_size(parts[2], surface, dim):
         return False
     number = extent.operands[0]
     if parts[1] == 1:
@@ -412,6 +435,74 @@ def _ends_with_source(
         and str(ir.AffineMapAttr(apply.attributes["map"]).value.results[0])
         == f"d0 * {parts[1]}"
     )
+
+
+def _argument_dim(value: ir.Value, dim: int) -> tuple[ir.BlockArgument, int] | None:
+    """The function argument whose runtime-sized dim ``dim`` is ``value``'s dim
+    ``dim``, through ops and loop-carried values that keep its size; ``None`` if
+    there is none."""
+    while True:
+        owner = value.owner
+        if isinstance(owner, ir.Block):
+            parent = owner.owner
+            number = ir.BlockArgument(value).arg_number
+            if parent.name == "func.func":
+                break
+            if parent.name == "scf.forall":
+                outputs = list(parent.opview.outputs)
+                carried = number - (len(owner.arguments) - len(outputs))
+                if carried < 0:
+                    return None
+                value = outputs[carried]
+            elif parent.name == "scf.for" and number > 0:
+                value = parent.operands[3 + number - 1]
+            else:
+                return None
+        elif owner.name in (
+            "bufferization.to_tensor",
+            "bufferization.to_buffer",
+            "tensor.cast",
+            "memref.cast",
+        ):
+            value = owner.operands[0]
+        else:
+            return None
+    shaped = ir.ShapedType(value.type)
+    if dim >= shaped.rank or not ir.ShapedType.is_dynamic_size(shaped.shape[dim]):
+        return None
+    return ir.BlockArgument(value), dim
+
+
+def _runtime_size_id(argument: ir.BlockArgument, dim: int) -> int | None:
+    """``argument``'s :data:`RUNTIME_SIZES` number of dim ``dim``, if it has one."""
+    func = argument.owner.owner
+    if "arg_attrs" not in func.attributes:
+        return None
+    attrs = ir.DictAttr(ir.ArrayAttr(func.attributes["arg_attrs"])[argument.arg_number])
+    if RUNTIME_SIZES not in attrs:
+        return None
+    number = list(ir.DenseI64ArrayAttr(attrs[RUNTIME_SIZES]))[dim]
+    return None if number < 0 else number
+
+
+def _same_runtime_size(size: ir.Value, surface: ir.Value, dim: int) -> bool:
+    """``size`` is the runtime size of ``surface``'s dim ``dim``: a ``dim`` op of
+    the same argument's dim, or of an argument's dim with the same
+    :data:`RUNTIME_SIZES` number."""
+    owner = _owner(size)
+    if owner is None or owner.name not in ("memref.dim", "tensor.dim"):
+        return False
+    index = _owner(owner.operands[1])
+    if index is None or index.name != "arith.constant":
+        return False
+    measured = _argument_dim(owner.operands[0], ir.IntegerAttr(index.attributes["value"]).value)
+    target = _argument_dim(surface, dim)
+    if measured is None or target is None:
+        return False
+    if measured == target:
+        return True
+    number = _runtime_size_id(*measured)
+    return number is not None and number == _runtime_size_id(*target)
 
 
 def fold_tile_views(module: ir.Module) -> None:

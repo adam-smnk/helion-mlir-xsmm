@@ -233,15 +233,26 @@ def _parent_named(op: ir.Operation, name: str) -> ir.Operation | None:
 
 
 def _check_static_arguments(func: ir.Operation) -> None:
+    """Runtime sizes only outside the rows of 2D block accesses: the last dim of a
+    tensor of two or more dims sets their row width and pitch, which must be a
+    multiple of 16 bytes (a dim of a 1D tensor is read by gathers)."""
     arg_types = ir.FunctionType(ir.TypeAttr(func.attributes["function_type"]).value)
     if any(
-        isinstance(arg_type, ir.ShapedType) and not arg_type.has_static_shape
+        isinstance(arg_type, ir.ShapedType)
+        and arg_type.rank >= 2
+        and ir.ShapedType.is_dynamic_size(arg_type.shape[-1])
         for arg_type in arg_types.inputs
     ):
         raise UnsupportedOperationError(
-            "dynamic shapes on XPU",
-            reason="the XeGPU pipeline compiles static shapes only",
-            alternatives=["@helion.kernel(static_shapes=True)", _CPU],
+            "a runtime size in a tensor's last dim on XPU",
+            reason=(
+                "the XeGPU pipeline needs static rows: a runtime size is taken in "
+                "the other dims (e.g. a token count)"
+            ),
+            alternatives=[
+                "hl.specialize() of the last dim, or static_shapes=True",
+                _CPU,
+            ],
         )
 
 
