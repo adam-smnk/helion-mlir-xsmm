@@ -132,8 +132,9 @@ def test_unaligned_rows_are_refused(name: str) -> None:
 
 @pytest.mark.isolated
 def test_dynamic_shapes_stay_refused() -> None:
-    """Dynamic memrefs never reach the transfers: upstream's surface check skips
-    them, so a wrong pitch would be silent."""
+    """A runtime size in the rows' dim (the pitch) never reaches the transfers:
+    upstream's surface check skips dynamic memrefs, so a wrong pitch would be
+    silent. Runtime row counts are taken (test_xpu_runtime_sizes)."""
     case = pk.CASES["scale_f32_cols"]
     kernel = pk.helion.kernel(
         backend="mlir",
@@ -141,7 +142,9 @@ def test_dynamic_shapes_stay_refused() -> None:
         config=pk.helion.Config(block_sizes=case.blocks),
     )(case.fn)
     args = [torch.randn(256, 508), torch.randn(256, 508)]
-    with pytest.raises(UnsupportedOperationError, match="dynamic shapes on XPU"):
+    with pytest.raises(
+        UnsupportedOperationError, match="a runtime size in a tensor's last dim on XPU"
+    ):
         lower_xpu(kernel, args)
 
 
