@@ -505,9 +505,16 @@ def test_bounds_must_be_signed_integers() -> None:
         generate_mlir(range_sums, [q, torch.randn(40)])
 
 
-def test_targets_without_loops_over_lanes_refuse_them() -> None:
+def test_targets_without_bounds_from_tensors_refuse_them() -> None:
+    """A target's ``bounds_from_tensors`` decides, not ``loops_over_lanes`` (lane-wise
+    stores): the XPU takes such bounds and refuses those stores."""
     with (
-        mock.patch.object(CpuTarget, "loops_over_lanes", False),
+        mock.patch.object(CpuTarget, "bounds_from_tensors", False),
         pytest.raises(UnsupportedOperationError, match="loop bound read from a tensor"),
     ):
+        generate_mlir(range_sums, [offsets(0, 3), torch.randn(40)])
+
+
+def test_bounds_do_not_need_loops_over_lanes() -> None:
+    with mock.patch.object(CpuTarget, "loops_over_lanes", False):
         generate_mlir(range_sums, [offsets(0, 3), torch.randn(40)])
