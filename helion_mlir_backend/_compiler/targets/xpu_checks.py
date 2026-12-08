@@ -38,6 +38,7 @@ from .xpu_params import ElementwiseShape
 from .xpu_params import GemmShape
 from .xpu_params import attention_shape
 from .xpu_params import is_sibling_gemms
+from .xpu_params import is_shared_region
 from .xpu_params import kernel_shape
 from .xpu_params import shared_region_tiles
 
@@ -373,6 +374,8 @@ def _check_tile_ranks(loop: ir.Operation) -> None:
     iterations share is no tile: the tiles stored into it are checked."""
     for op in _walk(loop):
         if op.name == "tensor.extract_slice":
+            if is_shared_region(op):
+                continue
             tiles = [op.results[0]]
         elif op.name == "tensor.parallel_insert_slice":
             shared = shared_region_tiles(op)

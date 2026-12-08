@@ -763,7 +763,7 @@ def shared_region_tiles(insert: ir.Operation) -> list[ir.Value] | None:
     ``scf.if`` (a store under ``if`` or a bounds guard) and the values an ``scf.for``
     carries. Anything else on the way counts as the region itself."""
     region = insert.operands[1]
-    if not _marked_shared(region):
+    if shared_dims(region) is None:
         return None
     tiles: list[ir.Value] = []
     seen: set[ir.Value] = set()
@@ -796,19 +796,33 @@ def shared_region_tiles(insert: ir.Operation) -> list[ir.Value] | None:
     return tiles
 
 
-def _marked_shared(value: ir.Value) -> bool:
-    """Whether ``value``, a forall's shared output, is an entry argument marked as
-    shared by the grid's iterations, through ``bufferization.to_tensor`` and the
-    results and shared outputs of foralls (grids one after the other)."""
+def is_shared_region(slice_op: ir.Operation) -> bool:
+    """Whether ``tensor.extract_slice`` ``slice_op`` is an iteration's region of a
+    tensor the grid's iterations share (:func:`shared_dims`): whole along the dims
+    they store at positions read from a tensor (a load there takes one position)."""
+    dims = shared_dims(slice_op.operands[0])
+    if dims is None:
+        return False
+    sizes = list(ir.DenseI64ArrayAttr(slice_op.attributes["static_sizes"]))
+    shape = ir.RankedTensorType(slice_op.operands[0].type).shape
+    return all(sizes[dim] == shape[dim] > 1 for dim in dims)
+
+
+def shared_dims(value: ir.Value) -> list[int] | None:
+    """If ``value``, a forall's shared output, is an entry argument marked as shared
+    by the grid's iterations (``helion.programs_shared``), through
+    ``bufferization.to_tensor`` and the results and shared outputs of foralls (grids
+    one after the other): the dims they store it at positions read from a tensor.
+    Else ``None``."""
     for _ in range(1000):
         if isinstance(value, ir.BlockArgument):
             owner = value.owner.owner
             if owner.name != "scf.forall":
-                return marked_dims(value) is not None
+                return marked_dims(value)
             outputs = len(owner.results)
             index = value.arg_number - (len(value.owner.arguments) - outputs)
             if index < 0:
-                return False
+                return None
             value = owner.operands[len(owner.operands) - outputs + index]
         elif value.owner.name == "bufferization.to_tensor":
             value = value.owner.operands[0]
@@ -818,8 +832,8 @@ def _marked_shared(value: ir.Value) -> bool:
             number = ir.OpResult(value).result_number
             value = owner.operands[len(owner.operands) - outputs + number]
         else:
-            return False
-    return False
+            return None
+    return None
 
 
 def _blocks(op: ir.Operation) -> list[ir.Block]:
