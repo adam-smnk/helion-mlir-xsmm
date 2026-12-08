@@ -102,6 +102,7 @@ _READS_BUFFERS = frozenset(
         "memref.transpose",
         "memref.extract_aligned_pointer_as_index",
         "memref.extract_strided_metadata",
+        "vector.transfer_read",
     }
 )
 _VIEWS = frozenset(
