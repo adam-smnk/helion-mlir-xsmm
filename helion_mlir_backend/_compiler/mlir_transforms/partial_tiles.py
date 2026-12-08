@@ -174,12 +174,22 @@ def _partial_dims_end_surface(
     real elements past the tile. A runtime-sized ``surface`` is a slice of an outer
     tile, itself checked when it is written back. An offset clamped to the surface
     is a tile that may lie wholly past it, which nothing proves in range. A
-    runtime size of an argument is checked as a static one."""
+    runtime size of an argument is checked as a static one, and so is a slice of
+    one (:func:`_tile_region`)."""
     for dim, short in enumerate(partial, leading):
-        if not short or (
-            ir.ShapedType.is_dynamic_size(ir.ShapedType(surface.type).shape[dim])
-            and _argument_dim(surface, dim) is None
+        if not short:
+            continue
+        if ir.ShapedType.is_dynamic_size(ir.ShapedType(surface.type).shape[dim]) and (
+            _argument_dim(surface, dim) is None
         ):
+            region = _owner(surface)
+            if (
+                region is not None
+                and region.name == "tensor.extract_slice"
+                and _argument_dim(region.opview.source, dim) is not None
+                and not _tile_region(region.opview, dim)
+            ):
+                return False
             continue
         offset = _at(view.static_offsets, view.offsets, dim)
         owner = None if isinstance(offset, int) else _owner(offset)
@@ -188,6 +198,25 @@ def _partial_dims_end_surface(
         ):
             return False
     return True
+
+
+def _tile_region(region: ir.OpView, dim: int) -> bool:
+    """The slice ``region`` of an argument's runtime size, along ``dim``, is a tile's:
+    at an unclamped offset, of a tile extent ``min(block, n - offset)`` (at least one
+    element in every tile of a loop over ``n``). Writes of a whole tile into it stop at
+    its end. A region clamped to the argument (stored into a tensor with another
+    runtime size than the loop's) may be empty, a 2D block surface of no rows."""
+    if (
+        ir.RankedTensorType(region.result.type).rank
+        != ir.RankedTensorType(region.source.type).rank
+    ):
+        return False
+    offset = _at(region.static_offsets, region.offsets, dim)
+    size = _at(region.static_sizes, region.sizes, dim)
+    owner = None if isinstance(offset, int) else _owner(offset)
+    if owner is not None and owner.name in ("arith.minsi", "affine.min"):
+        return False
+    return not isinstance(size, int) and _extent_parts(_owner(size)) is not None
 
 
 def _pad_to_read(pad: tensor.PadOp) -> bool:

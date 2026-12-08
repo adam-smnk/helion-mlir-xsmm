@@ -70,9 +70,10 @@ def check_xegpu_capabilities(
     out is refused there, by IR property."""
     func = _function(module, entry)
     _check_static_arguments(func)
+    runtime_sizes = _has_runtime_sizes(func)
     loops = _grid_loops(func)
     for index, loop in enumerate(loops):
-        _check_full_tiles(loop)
+        _check_full_tiles(loop, runtime_sizes)
         _check_tile_ranks(loop)
         _check_kernel_class(
             loop, ir_layouts[index] if index < len(ir_layouts) else ir_layouts_default
@@ -258,6 +259,14 @@ def _check_static_arguments(func: ir.Operation) -> None:
         )
 
 
+def _has_runtime_sizes(func: ir.Operation) -> bool:
+    arg_types = ir.FunctionType(ir.TypeAttr(func.attributes["function_type"]).value)
+    return any(
+        isinstance(arg_type, ir.ShapedType) and not arg_type.has_static_shape
+        for arg_type in arg_types.inputs
+    )
+
+
 _RUNTIME_SIZED_REGION_OPS = frozenset(
     {
         "tensor.extract_slice",
@@ -275,7 +284,7 @@ of an output, written and read by out-of-bounds transfers
 (:mod:`~..mlir_transforms.partial_tiles`). All computation is on static tiles."""
 
 
-def _check_full_tiles(loop: ir.Operation) -> None:
+def _check_full_tiles(loop: ir.Operation, runtime_sizes: bool = False) -> None:
     """Every computation in a grid loop is on static tiles. A partial tile needs
     its accesses as out-of-bounds transfers (``partial_tiles.to_transfers``):
     other pads, runtime-sized math or a runtime-sized tile are refused."""
@@ -288,6 +297,14 @@ def _check_full_tiles(loop: ir.Operation) -> None:
                 for value in [*op.operands, *op.results]
             )
         ):
+            alternatives = ["block sizes that divide the sizes they tile", _CPU]
+            if runtime_sizes:
+                # A store clamped to a tensor of another runtime size than the loop's.
+                alternatives.insert(
+                    0,
+                    "torch._check(t.size(d) == n) for a tensor stored at the tiles "
+                    "of a loop over the runtime size n",
+                )
             raise UnsupportedOperationError(
                 "partial tiles on XPU",
                 reason=(
@@ -295,7 +312,7 @@ def _check_full_tiles(loop: ir.Operation) -> None:
                     "the XeGPU pipeline cannot express as out-of-bounds block "
                     "accesses of a full tile"
                 ),
-                alternatives=["block sizes that divide the sizes they tile", _CPU],
+                alternatives=alternatives,
             )
     _check_partial_pitches(loop)
 
