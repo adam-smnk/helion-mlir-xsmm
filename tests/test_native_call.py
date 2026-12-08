@@ -370,11 +370,18 @@ def test_fresh_tensor_strides_match_the_python_run() -> None:
 # -- the extension build -------------------------------------------------------
 
 
+def _unload(monkeypatch: pytest.MonkeyPatch, cache) -> None:
+    """native.module() as on first use, building into ``cache``; the loaded
+    module and its error come back with ``monkeypatch``'s undo."""
+    monkeypatch.setattr(native, "_loaded", [])
+    monkeypatch.setattr(native, "_load_error", [])
+    monkeypatch.setenv(native.NATIVE_CACHE_ENV, str(cache))
+
+
 @pytest.fixture
 def unloaded(monkeypatch: pytest.MonkeyPatch, tmp_path) -> object:
     """native.module() as on first use, building into an empty cache."""
-    monkeypatch.setattr(native, "_loaded", [])
-    monkeypatch.setenv(native.NATIVE_CACHE_ENV, str(tmp_path))
+    _unload(monkeypatch, tmp_path)
     return tmp_path
 
 
@@ -415,6 +422,17 @@ def test_failed_build_falls_back_to_the_python_paths(
     for _ in range(2):
         assert torch.equal(run_direct(scaled_mul, [x, y]), x * y)
     assert type(_run(scaled_mul, [x, y])).__name__ == "function"
+
+
+def test_failed_build_leaves_no_load_error_behind(tmp_path) -> None:
+    """A failed build under ``unloaded`` leaves the process's extension and
+    its (absent) load error as they were. Regression: the error stayed, and
+    later tests in the same process were told the extension is unavailable."""
+    with pytest.MonkeyPatch.context() as monkeypatch:
+        _unload(monkeypatch, tmp_path)
+        monkeypatch.setenv("CXX", _fake_compiler(tmp_path, "exit 1"))
+        assert native.module() is None and native.load_error() is not None
+    assert native.module() is not None and native.load_error() is None
 
 
 def test_build_lock_timeout_falls_back(

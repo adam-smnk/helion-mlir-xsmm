@@ -53,11 +53,43 @@ def install() -> bool:
     _key_ints_read_at_compile_time(BoundKernel, MLIRBackend)
     _fast_key_functions_and_constexpr(MLIRBackend)
     _check_module_lookups(MLIRBackend)
+    _specialize_marked_static_dims(BoundKernel, MLIRBackend)
     size_variants.install(Kernel, BoundKernel, MLIRBackend)
     call_trace.install(MLIRBackend)
     install_trace_mode()
     install_original_args_capture()
     return True
+
+
+def _specialize_marked_static_dims(BoundKernel: type, MLIRBackend: type) -> None:
+    """Dims marked by ``torch._dynamo.mark_static`` become static sizes, as
+    ``hl.specialize`` makes them, for ``static_shapes=False`` kernels.
+
+    Helion adds such a size to ``specialized_vars`` and keys on it, which the
+    Triton backend substitutes in its generated code; the lowering here reads
+    the shape environment's replacements, so the size stayed a runtime size
+    (right, but slower: unknown trip counts and masks). Taking its value as an
+    int, as ``hl.specialize`` does, records the replacement. Helion's key
+    already holds the size (``_specialize_extra``)."""
+    original = BoundKernel._apply_mark_static
+    if getattr(original, "_helion_mlir_specialized", False):
+        return
+
+    def apply(self: object, args: tuple[object, ...]) -> None:
+        original(self, args)
+        if not isinstance(self.env.backend, MLIRBackend):  # type: ignore[attr-defined]
+            return
+        import torch
+
+        for arg, fake in zip(args, self.fake_args, strict=True):  # type: ignore[attr-defined]
+            if isinstance(arg, torch.Tensor) and isinstance(fake, torch.Tensor):
+                for dim in getattr(arg, "_dynamo_static_indices", ()):
+                    size = fake.size(dim)
+                    if isinstance(size, torch.SymInt):
+                        int(size)
+
+    apply._helion_mlir_specialized = True  # type: ignore[attr-defined]
+    BoundKernel._apply_mark_static = apply
 
 
 def _accept_mlir_module_globals() -> None:

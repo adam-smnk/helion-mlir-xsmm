@@ -1,0 +1,433 @@
+"""Kernels with runtime sizes (a token count) on the native call paths.
+
+- A ``static_shapes=False`` kernel whose runtime sizes are plain symbols runs as a
+  native ``KernelRun``: each call binds the symbols from its arguments, checks
+  the arguments that share one, allocates fresh tensors of the call's sizes. Any
+  other call takes the Python run, with its results and errors unchanged.
+- ``prepared_call`` takes views and a result shape with one -1 for such kernels,
+  and refuses (``None``) a kernel whose trace assumes more of the sizes than its
+  plan checks.
+- A first call that can't be planned (strides, an empty dim) leaves later calls
+  to plan: one bound kernel serves every size.
+- A runtime scalar that is a runtime size gets its value from the call's sizes.
+"""
+
+from __future__ import annotations
+
+import helion
+import helion.language as hl
+import pytest
+import torch
+
+import helion_mlir_backend
+from helion_mlir_backend._compiler import native
+from helion_mlir_backend._compiler.mlir import driver
+
+
+def _cfg(*block_sizes: int) -> helion.Config:
+    return helion.Config(block_sizes=list(block_sizes))
+
+
+needs_native = pytest.mark.skipif(
+    native.module() is None, reason="the native extension could not be built"
+)
+
+
+@helion.kernel(backend="mlir", static_shapes=False, config=_cfg(4, 16))
+def scale_rows(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+    m, n = x.shape
+    n = hl.specialize(n)
+    out = torch.empty([m, n], dtype=x.dtype, device=x.device)
+    for tm, tn in hl.tile([m, n]):
+        out[tm, tn] = x[tm, tn] * w[tn][None, :]
+    return out
+
+
+@helion.kernel(backend="mlir", static_shapes=False, config=_cfg(4, 16))
+def add_same_rows(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+    m, n = x.shape
+    n = hl.specialize(n)
+    torch._check(y.size(0) == m)  # one symbol for both
+    out = torch.empty([m, n], dtype=x.dtype, device=x.device)
+    for tm, tn in hl.tile([m, n]):
+        out[tm, tn] = x[tm, tn] + y[tm, tn]
+    return out
+
+
+@helion.kernel(backend="mlir", static_shapes=False, config=_cfg(4, 16))
+def gated(halves: torch.Tensor, out: torch.Tensor) -> None:
+    rows, _, cols = halves.shape
+    cols = hl.specialize(cols)
+    hl.specialize(halves.size(1))
+    for r, c in hl.tile([rows, cols]):
+        out[r, c] = halves[r, 0, c] * halves[r, 1, c]
+
+
+@helion.kernel(backend="mlir", static_shapes=False, config=_cfg(4, 16))
+def plain_dynamic(x: torch.Tensor) -> torch.Tensor:
+    out = torch.empty_like(x)
+    for tm, tn in hl.tile(x.size()):
+        out[tm, tn] = x[tm, tn] + 1.0
+    return out
+
+
+@helion.kernel(backend="mlir", static_shapes=False, config=_cfg(4, 16))
+def branch_on_rows(x: torch.Tensor) -> torch.Tensor:
+    m, n = x.shape
+    n = hl.specialize(n)
+    out = torch.empty([m, n], dtype=x.dtype, device=x.device)
+    scale = 2.0 if m > 2 else 3.0  # a branch on a runtime size: a guard
+    for tm, tn in hl.tile([m, n]):
+        out[tm, tn] = x[tm, tn] * scale
+    return out
+
+
+def _run(kernel: helion.Kernel, args: tuple[object, ...]) -> object:
+    return kernel.bind(args)._run
+
+
+# -- the native run of runtime sizes -----------------------------------------
+
+
+@needs_native
+def test_runtime_rows_run_natively() -> None:
+    w = torch.randn(32)
+    for m in (2, 3, 7, 64, 3, 100):
+        x = torch.randn(m, 32)
+        assert torch.equal(scale_rows(x, w), x * w)
+    run = _run(scale_rows, (x, w))
+    assert type(run).__name__ == "KernelRun" and run.planned
+    assert run.native_calls >= 5
+    assert run.refusals == (0, 0, 0, 0, 0, 0)
+
+
+@needs_native
+def test_native_result_matches_python_run_bit_for_bit() -> None:
+    w = torch.randn(32)
+    x = torch.randn(9, 32)
+    scale_rows(x, w)
+    run = _run(scale_rows, (x, w))
+    for m in (5, 17):
+        x = torch.randn(m, 32)
+        assert torch.equal(run(x, w), run.general(x, w))
+
+
+@needs_native
+def test_host_check_of_sizes_keeps_python_run() -> None:
+    """A ``torch._check`` in the host code is more than metadata: no native run,
+    and the reason names the host code."""
+    x, y = torch.randn(6, 32), torch.randn(6, 32)
+    assert torch.equal(add_same_rows(x, y), x + y)
+    assert "host code" in str(helion_mlir_backend.explain(add_same_rows, x, y))
+    with pytest.raises(Exception):  # noqa: B017 - the check's own error
+        add_same_rows(torch.randn(6, 32), torch.randn(7, 32))
+
+
+@needs_native
+def test_empty_rows_take_python_run() -> None:
+    w = torch.randn(32)
+    scale_rows(torch.randn(4, 32), w)
+    x = torch.randn(0, 32)
+    out = scale_rows(x, w)
+    assert out.shape == (0, 32)
+
+
+@needs_native
+def test_strided_runtime_rows_take_python_run() -> None:
+    w = torch.randn(32)
+    scale_rows(torch.randn(4, 32), w)
+    base = torch.randn(10, 64)
+    x = base[:, :32]  # not contiguous
+    assert torch.equal(scale_rows(x, w), x * w)
+
+
+def _new_scale_rows() -> helion.Kernel:
+    """A fresh ``scale_rows`` (no first call yet)."""
+
+    @helion.kernel(backend="mlir", static_shapes=False, config=_cfg(4, 16))
+    def scale_rows_fresh(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+        m, n = x.shape
+        n = hl.specialize(n)
+        out = torch.empty([m, n], dtype=x.dtype, device=x.device)
+        for tm, tn in hl.tile([m, n]):
+            out[tm, tn] = x[tm, tn] * w[tn][None, :]
+        return out
+
+    return scale_rows_fresh
+
+
+@needs_native
+@pytest.mark.parametrize(
+    "first",
+    [
+        pytest.param(lambda: torch.randn(6, 32)[::2], id="strided"),
+        pytest.param(lambda: torch.randn(32, 1).t(), id="one-row-size1-stride"),
+        pytest.param(lambda: torch.randn(0, 32), id="zero-rows"),
+    ],
+)
+def test_first_call_does_not_fix_general_path(first) -> None:
+    """A first call that can't be planned (strided rows, a size-1 dim with
+    another stride, no rows) leaves later calls of other sizes native: one
+    bound kernel serves every size. Regression: such a first call took every
+    later call to the Python run."""
+    k = _new_scale_rows()
+    w = torch.randn(32)
+    x0 = first()
+    assert torch.equal(k(x0, w), x0 * w)
+    for m in (2, 5, 9):
+        x = torch.randn(m, 32)
+        assert torch.equal(k(x, w), x * w)
+    run = _run(k, (x, w))
+    assert run.planned and run.native_calls >= 2, (run.planned, run.native_calls)
+
+
+@needs_native
+def test_many_empty_first_calls_leave_planning_open() -> None:
+    """Calls without rows can't be planned, but say nothing of later calls:
+    however many come first, the next call with rows plans, and until then
+    the reason names the empty tensor. Regression: each took one of a fixed
+    number of retries, after which the kernel never planned and its reason
+    blamed the result tensor."""
+    k = _new_scale_rows()
+    w = torch.randn(32)
+    for _ in range(12):
+        x0 = torch.randn(0, 32)
+        assert k(x0, w).shape == (0, 32)
+    assert "an empty tensor" in str(helion_mlir_backend.explain(k, x0, w))
+    for m in (2, 5, 9):
+        x = torch.randn(m, 32)
+        assert torch.equal(k(x, w), x * w)
+    run = _run(k, (x, w))
+    assert run.planned and run.native_calls >= 2, (run.planned, run.native_calls)
+
+
+@needs_native
+def test_fully_dynamic_kernel_runs_natively() -> None:
+    for shape in ((3, 5), (7, 40), (2, 2)):
+        x = torch.randn(*shape)
+        assert torch.equal(plain_dynamic(x), x + 1.0)
+    assert _run(plain_dynamic, (x,)).native_calls >= 2
+
+
+def test_computed_sizes_have_no_dynamic_native_call() -> None:
+    """A runtime size computed from a symbol (``n // 2``) keeps the Python run's
+    checks: no symbol table."""
+    import sympy
+
+    class Arg:
+        def __init__(self, name: str, shape: tuple[int, ...]) -> None:
+            self.name, self.shape, self.role = name, shape, "in"
+
+    class Entry:
+        args = (Arg("x", (-1, 4)), Arg("y", (-1,)))
+        scalar_exprs: tuple = ()
+        scalar_indices: tuple = ()
+
+    n = sympy.Symbol("n", integer=True, positive=True)
+    assert driver._runtime_size_symbols(
+        Entry(), {"x": [n, sympy.Integer(4)], "y": [n]}
+    ) == [
+        [0, -1],
+        [0],
+    ]
+    assert (
+        driver._runtime_size_symbols(
+            Entry(), {"x": [n, sympy.Integer(4)], "y": [n // 2]}
+        )
+        is None
+    )
+    # A runtime scalar that is a runtime size: its symbol; any other: none.
+    Entry.args = (Arg("x", (-1, 4)), Arg("s", ()))
+    Entry.args[1].role, Entry.args[1].dtype = "scalar", torch.int64
+    Entry.scalar_exprs = ((n, "s"),)
+    assert driver._runtime_size_symbols(
+        Entry(), {"x": [n, sympy.Integer(4)], "s": []}
+    ) == [
+        [0, -1],
+        [0],
+    ]
+    Entry.scalar_exprs = ((sympy.Symbol("k"), "s"),)
+    assert (
+        driver._runtime_size_symbols(Entry(), {"x": [n, sympy.Integer(4)], "s": []})
+        is None
+    )
+    Entry.scalar_exprs, Entry.scalar_indices = ((n, "s"),), ("an index check",)
+    assert (
+        driver._runtime_size_symbols(Entry(), {"x": [n, sympy.Integer(4)], "s": []})
+        is None
+    )
+
+
+@helion.kernel(backend="mlir", static_shapes=False, config=_cfg(4, 16))
+def half_columns(x: torch.Tensor) -> torch.Tensor:
+    m, n = x.shape
+    out = torch.empty([m, n // 2], dtype=x.dtype, device=x.device)
+    for tm, tn in hl.tile([m, n // 2]):
+        out[tm, tn] = x[tm, tn] * 2.0
+    return out
+
+
+@helion.kernel(backend="mlir", static_shapes=False, config=_cfg(4, 16))
+def scale_by(x: torch.Tensor, s: float) -> torch.Tensor:
+    m, n = x.shape
+    n = hl.specialize(n)
+    out = torch.empty([m, n], dtype=x.dtype, device=x.device)
+    for tm, tn in hl.tile([m, n]):
+        out[tm, tn] = x[tm, tn] * s
+    return out
+
+
+@needs_native
+def test_no_native_reason_names_the_cause() -> None:
+    """The reason a kernel with runtime sizes gets no native run names its
+    cause: a computed size, or a runtime scalar that is no size. Regression:
+    both gave one three-way message."""
+    x = torch.randn(6, 32)
+    assert torch.equal(half_columns(x), x[:, :16] * 2.0)
+    assert torch.equal(scale_by(x, 1.5), x * 1.5)
+    computed = str(helion_mlir_backend.explain(half_columns, x))
+    scalar = str(helion_mlir_backend.explain(scale_by, x, 1.5))
+    assert (
+        "a size computed from symbols" in computed and "runtime scalar" not in computed
+    )
+    assert "runtime scalar" in scalar and "computed from symbols" not in scalar
+
+
+# -- prepared calls ------------------------------------------------------------
+
+
+@needs_native
+def test_prepared_call_with_runtime_rows() -> None:
+    w = torch.randn(32)
+    x = torch.randn(4, 32)
+    scale_rows(x, w)
+    bound = scale_rows.bind((x, w))
+    call = helion_mlir_backend.prepared_call(bound, (x, w), [0], lambda v: "fallback")
+    assert call is not None
+    for m in (1, 2, 9, 200):
+        x = torch.randn(m, 32)
+        out = call(x)
+        assert not isinstance(out, str) and torch.equal(out, x * w)
+    assert call(torch.randn(5, 16)) == "fallback"
+    assert call(torch.randn(5, 32).to(torch.float64)) == "fallback"
+
+
+@needs_native
+def test_prepared_call_view_and_result_shape_with_open_dim() -> None:
+    x = torch.randn(4, 32)
+    halves = x.unflatten(-1, (2, -1))
+    out = torch.empty(4, 16)
+    gated(halves, out)  # the first call records the plan
+    bound = gated.bind((halves, out))
+    call = helion_mlir_backend.prepared_call(
+        bound, (halves, out), [0, 1], lambda *v: "fallback", views=[(-1, 32), None]
+    )
+    assert call is not None
+    for m in (1, 3, 33):
+        x, out = torch.randn(m, 32), torch.empty(m, 16)
+        assert call(x, out) is None
+        torch.testing.assert_close(out, x[:, :16] * x[:, 16:], rtol=0, atol=0)
+    assert call(torch.randn(3, 30), torch.empty(3, 16)) == "fallback"
+    # The view's count must fit the static dims (2 x 16).
+    assert call(torch.randn(3, 33), torch.empty(3, 16)) == "fallback"
+
+
+@needs_native
+def test_prepared_result_shape_with_open_dim() -> None:
+    w = torch.randn(32)
+    x = torch.randn(4, 32)
+    scale_rows(x, w)
+    bound = scale_rows.bind((x, w))
+    call = helion_mlir_backend.prepared_call(
+        bound, (x, w), [0], lambda v: "fallback", result_shape=(1, -1, 32)
+    )
+    for m in (1, 6):
+        x = torch.randn(m, 32)
+        out = call(x)
+        assert out.shape == (1, m, 32) and torch.equal(out[0], x * w)
+
+
+@needs_native
+def test_prepared_call_refused_when_trace_assumes_sizes() -> None:
+    x = torch.randn(5, 32)
+    torch.testing.assert_close(branch_on_rows(x), x * 2.0)
+    bound = branch_on_rows.bind((x,))
+    assert helion_mlir_backend.prepared_call(bound, (x,), [0], lambda v: None) is None
+    # The kernel itself still turns to a variant for the other branch.
+    x = torch.randn(2, 32)
+    torch.testing.assert_close(branch_on_rows(x), x * 3.0)
+
+
+@needs_native
+def test_prepared_call_of_a_size_one_variant_takes_only_one_row() -> None:
+    """A first call of one row may fix that size: the plan then checks it."""
+    w = torch.randn(32)
+
+    @helion.kernel(backend="mlir", static_shapes=False, config=_cfg(4, 16))
+    def rows_from_one(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+        m, n = x.shape
+        n = hl.specialize(n)
+        out = torch.empty([m, n], dtype=x.dtype, device=x.device)
+        for tm, tn in hl.tile([m, n]):
+            out[tm, tn] = x[tm, tn] * w[tn][None, :]
+        return out
+
+    x = torch.randn(1, 32)
+    rows_from_one(x, w)  # the first call records the plan
+    bound = rows_from_one.bind((x, w))
+    call = helion_mlir_backend.prepared_call(bound, (x, w), [0], lambda v: "fallback")
+    assert call is not None
+    assert torch.equal(call(x), x * w)
+    for m in (2, 5):
+        xm = torch.randn(m, 32)
+        out = call(xm)
+        # The fallback, or the right values (not only the shape).
+        assert out == "fallback" or torch.equal(out, xm * w)
+
+
+# -- a runtime size as a runtime scalar ---------------------------------------------
+
+
+@helion.kernel(backend="mlir", static_shapes=False, config=_cfg(16))
+def rows_per_worker(x: torch.Tensor, out: torch.Tensor) -> None:
+    """Worker ``g`` takes its rows one by one: ``per`` is a loop bound of the
+    device code, so the entry takes it as a runtime scalar (as top-k/top-p's
+    kernel in AI-bench)."""
+    workers, per, n = x.shape
+    n = hl.specialize(n)
+    for g in hl.grid(workers):
+        for it in hl.tile(per, block_size=1):
+            r = it.begin
+            for c in hl.tile(n):
+                out[g, r, c] = x[g, r, c] * 2.0
+
+
+@needs_native
+def test_size_scalar_runs_natively() -> None:
+    shapes = ((2, 3), (1, 1), (4, 2), (3, 5), (2, 3))
+    for workers, per in shapes:
+        x = torch.randn(workers, per, 32)
+        out = torch.empty_like(x)
+        rows_per_worker(x, out)
+        assert torch.equal(out, x * 2.0), (workers, per)
+    roles = [arg.role for arg in _last_entry(rows_per_worker, (x, out)).args]
+    assert "scalar" in roles
+    assert _run(rows_per_worker, (x, out)).native_calls >= 3
+
+
+def _last_entry(kernel: helion.Kernel, args: tuple[object, ...]) -> object:
+    seen: list[object] = []
+    original = driver.call_entry
+
+    def spy(entry, values, sizes=None):
+        seen.append(entry)
+        return original(entry, values, sizes)
+
+    driver.call_entry = spy
+    try:
+        native.set_native_call(False)
+        kernel(*args)
+    finally:
+        native.set_native_call(True)
+        driver.call_entry = original
+    return seen[-1]

@@ -9,10 +9,12 @@ from __future__ import annotations
 
 import bisect
 import difflib
+from enum import IntEnum
 from itertools import pairwise
 from itertools import starmap
 import keyword
 import operator
+import re
 from typing import TYPE_CHECKING
 import warnings
 
@@ -44,6 +46,16 @@ if TYPE_CHECKING:
     from ..execution import CompiledEntry
     from ..execution import EntryArg
     from ..targets import MLIRTarget
+
+
+class Source(IntEnum):
+    """Where a native plan takes an entry argument or the result from (call.cpp's
+    ``Source``): a parameter of the call, a fresh tensor the run allocates, or,
+    for a runtime scalar that is a runtime size, that size's value."""
+
+    PARAM = 0
+    FRESH = 1
+    SYMBOL = 2
 
 
 _SPELLING_CUTOFF = 0.8
@@ -183,22 +195,120 @@ def compile_kernel(
     return _native_run(run, entry, host_function, arg_sources, symbolic_sizes)
 
 
+def _runtime_size_symbols(
+    entry: CompiledEntry,
+    sizes: dict[str, list[sympy.Expr]],
+    why: list[str] | None = None,
+) -> list[list[int]] | None:
+    """Per entry argument, per dim, the number of the symbol that is its runtime
+    size (``-1`` for a static size), if every runtime size is a plain symbol: a
+    native call binds each from the first argument with it and checks the others
+    (as :func:`_check_sizes`). An int64 runtime scalar that is such a size (a
+    loop's bound) has the row ``[symbol]``: the call passes its value. ``None``
+    if the entry takes other runtime scalars or checks runtime positions, has an
+    empty static dim or a size computed from symbols (``n // 2``); the reason
+    goes to ``why``."""
+    why = [] if why is None else why
+    symbols: dict[sympy.Symbol, int] = {}
+    table: list[list[int]] = []
+    scalar_exprs = {host: expr for expr, host in entry.scalar_exprs}
+    for arg in entry.args:
+        if arg.role == "scalar":
+            table.append([])
+            continue
+        exprs = sizes.get(arg.name)
+        if exprs is None or len(exprs) != len(arg.shape):
+            why.append(f"entry argument {arg.name}: no sizes from the trace")
+            return None
+        row = []
+        for size, expr in zip(arg.shape, exprs, strict=True):
+            if size == -1:
+                if not isinstance(expr, sympy.Symbol):
+                    why.append(
+                        f"entry argument {arg.name}: a size computed from symbols ({expr})"
+                    )
+                    return None
+                row.append(symbols.setdefault(expr, len(symbols)))
+            elif size == 0:
+                why.append(f"entry argument {arg.name}: an empty dim")
+                return None
+            elif getattr(expr, "free_symbols", None):
+                why.append(f"entry argument {arg.name}: a static size given as {expr}")
+                return None
+            else:
+                row.append(-1)
+        table.append(row)
+    for index, arg in enumerate(entry.args):
+        if arg.role != "scalar":
+            continue
+        expr = scalar_exprs.get(arg.name)
+        if entry.scalar_indices:
+            why.append("the entry checks runtime positions")
+            return None
+        if (
+            arg.dtype != torch.int64
+            or not isinstance(expr, sympy.Symbol)
+            or expr not in symbols
+        ):
+            why.append(
+                f"the entry takes a runtime scalar ({arg.name} = {expr}, {arg.dtype}) that is no runtime size"
+            )
+            return None
+        table[index] = [symbols[expr]]
+    if not symbols:
+        why.append("no runtime size")
+        return None
+    return table
+
+
+def _dynamic_native_call(
+    entry: CompiledEntry, sizes: dict[str, list[sympy.Expr]]
+) -> object | None:
+    """The native ``EntryCall`` of an entry with runtime sizes, for its
+    ``KernelRun``, or ``None`` (see :func:`_runtime_size_symbols`)."""
+    if not entry.target.native_in_place or (extension := native.module()) is None:
+        return None
+    table = _runtime_size_symbols(entry, sizes)
+    if table is None:
+        return None
+    import ctypes
+
+    address = ctypes.cast(entry._func, ctypes.c_void_p).value
+    return extension.EntryCall(
+        address,
+        [(arg.shape, arg.dtype, arg.role == "inout") for arg in entry.args],
+        entry.target.buffer_alignment,
+        table,
+    )
+
+
 def _native_run(
     run: Callable[..., object],
     entry: CompiledEntry,
     host_function: Callable[..., object],
     arg_sources: list[tuple[str | None, object]],
-    symbolic_sizes: object,
+    symbolic_sizes: dict[str, list[sympy.Expr]] | None,
 ) -> Callable[..., object]:
     """``run``, or a native ``KernelRun`` in front of it if the kernel
     qualifies: its first call records a plan (:func:`_plan`); later calls
     whose arguments match it run natively, all others take ``run``. The first
-    call decides: one that can't be planned leaves every call on ``run``."""
+    call decides: one that can't be planned leaves every call on ``run``; with
+    runtime sizes, one that can't be planned for its own arguments only
+    (:func:`_per_call_reason`) leaves the next call to plan.
+    Runtime sizes qualify if each is a plain symbol
+    (:func:`_runtime_size_symbols`): the native call binds and checks them."""
     run.__name__ = entry.name  # names it in the call trace
     native_call = getattr(entry, "_native", None)
     if (
         native_call is None
-        or symbolic_sizes is not None
+        and symbolic_sizes is not None
+        and native.enabled()
+        and getattr(host_function, "_helion_mlir_metadata_only", False)
+    ):
+        native_call = _dynamic_native_call(entry, symbolic_sizes)
+    if (
+        native_call is None
+        or (symbolic_sizes is not None and not native_call.dynamic_sizes)
         or not getattr(host_function, "_helion_mlir_metadata_only", False)
         or any(name is None for name, _ in arg_sources)
         or (extension := native.module()) is None
@@ -215,7 +325,15 @@ def _native_run(
 
     def planner(native_run: object, *args: object) -> object:
         return _plan(
-            native_run, run, entry, native_call, host_function, names, defaults, args
+            native_run,
+            run,
+            entry,
+            native_call,
+            host_function,
+            names,
+            defaults,
+            args,
+            symbolic_sizes,
         )
 
     return extension.KernelRun(run, planner)
@@ -235,6 +353,13 @@ def _no_native_reason(
         return "native calls are off (set_native_call, HELION_MLIR_NATIVE_CALL)"
     if (error := native.load_error()) is not None:
         return f"the native extension is unavailable: {error}"
+    if not getattr(host_function, "_helion_mlir_metadata_only", False):
+        refusal = getattr(host_function, "_helion_mlir_host_refusal", None)
+        return f"host code does more than read metadata: {refusal}"
+    if getattr(entry, "_native", None) is None and symbolic_sizes is not None:
+        why: list[str] = []
+        _runtime_size_symbols(entry, symbolic_sizes, why)  # type: ignore[arg-type]
+        return why[0] if why else "the entry has no native call with runtime sizes"
     if getattr(entry, "_native", None) is None:
         static = getattr(entry, "_static", None)
         if static is None:
@@ -243,16 +368,39 @@ def _no_native_reason(
             names = ", ".join(str(host) for _, host in entry.scalar_exprs)
             return f"the entry takes run-time scalars ({names})"
         return "the entry has no native call"
-    if symbolic_sizes is not None:
-        return "array sizes are computed from symbols and checked per call"
-    if not getattr(host_function, "_helion_mlir_metadata_only", False):
-        refusal = getattr(host_function, "_helion_mlir_host_refusal", None)
-        return f"host code does more than read metadata: {refusal}"
     names = [str(expr) for name, expr in arg_sources if name is None]
     return f"an entry argument is not a host local: {', '.join(names)}"
 
 
 _ScalarTypes = (int, float, bool, str, type(None))
+
+
+def _per_call_reason(args: tuple[object, ...]) -> str | None:
+    """Why this call of an entry with runtime sizes can't be planned while a
+    later one can (one bound kernel serves every size): an empty tensor
+    argument (its data pointer is no one's), a NaN scalar, or one object
+    passed for two arguments; ``None`` if none of these."""
+    seen: set[int] = set()
+    for index, arg in enumerate(args):
+        if type(arg) in (torch.Tensor, torch.nn.Parameter) and arg.numel() == 0:
+            return f"argument {index}: an empty tensor"
+        if type(arg) is float and arg != arg:
+            return f"argument {index}: NaN"
+        if isinstance(arg, torch.Tensor):
+            if id(arg) in seen:
+                return f"argument {index}: the same tensor as an earlier argument"
+            seen.add(id(arg))
+    return None
+
+
+def _no_plan(
+    native_run: object, run: Callable[..., object], reason: str, retry: bool
+) -> None:
+    """No plan from this call: for good, or, with ``retry`` (a reason of this
+    call only, :func:`_per_call_reason`), until a later call plans."""
+    call_trace.set_no_plan(run, reason)
+    if retry:
+        native_run.retry()  # type: ignore[attr-defined]
 
 
 def _plan(
@@ -264,6 +412,7 @@ def _plan(
     names: list[str],
     defaults: tuple[object, ...],
     args: tuple[object, ...],
+    sizes: dict[str, list[sympy.Expr]] | None = None,
 ) -> object:
     """The first call: as ``run``, recording which argument or fresh host
     tensor each entry argument is and what is returned. Installs that plan in
@@ -272,6 +421,9 @@ def _plan(
     tensor (not a default argument), tensor arguments are plain CPU tensors
     and other arguments immutable scalars, scalar ``hl.constexpr`` values or
     functions. Without a plan, every call takes ``run``."""
+    if sizes is not None and (reason := _per_call_reason(args)) is not None:
+        _no_plan(native_run, run, f"{reason} (a later call plans)", retry=True)
+        return run(*args)
     why: list[str] = []
     try:
         params = _plan_params(args, why)
@@ -279,7 +431,12 @@ def _plan(
         params = None
         why.append(f"reading the arguments raised {type(exc).__name__}: {exc}")
     if params is None:
-        call_trace.set_no_plan(run, why[0] if why else "the arguments can't be planned")
+        _no_plan(
+            native_run,
+            run,
+            why[0] if why else "the arguments can't be planned",
+            retry=False,
+        )
         return run(*args)
     host = host_function(*args)
     try:
@@ -288,18 +445,23 @@ def _plan(
             # Not a host local after all (run evaluates it): no plan.
             host.close()
             missing = [name for name in names if name not in local_vars]
-            call_trace.set_no_plan(run, f"not host locals: {', '.join(missing)}")
+            _no_plan(
+                native_run, run, f"not host locals: {', '.join(missing)}", retry=False
+            )
             return run(*args)
         values = [local_vars[name] for name in names]
-        call_entry(entry, values)
+        call_entry(entry, values, sizes)
         next(host)
     except StopIteration as done:
         result = done.value
     else:
         raise AssertionError("the host function yields once")
-    plan = _plan_sources(args, values, result, defaults, names, why)
+    scalars = {i for i, arg in enumerate(entry.args) if arg.role == "scalar"}
+    plan = _plan_sources(args, values, result, defaults, names, why, scalars)
+    if plan is not None and sizes is not None:
+        plan = _runtime_size_plan(entry, native_call, params, plan, why)
     if plan is None:
-        call_trace.set_no_plan(run, why[0] if why else "the plan's sources")
+        _no_plan(native_run, run, why[0] if why else "the plan's sources", retry=False)
     else:
         from ..targets.base import MLIRTarget
 
@@ -307,6 +469,75 @@ def _plan(
         native_run.install(native_call, hooks, params, *plan)  # type: ignore[attr-defined]
         call_trace.set_plan_params(run, params)
     return result
+
+
+def _runtime_size_plan(
+    entry: CompiledEntry,
+    native_call: object,
+    params: list[tuple[object, ...]],
+    plan: tuple[
+        list[tuple[Source, int]],
+        list[tuple[torch.dtype, tuple[int, ...]]],
+        tuple[Source, int],
+    ],
+    why: list[str],
+) -> tuple | None:
+    """``plan`` for an entry with runtime sizes: each tensor parameter that is an
+    entry argument with a runtime size takes any size there (-1, contiguous,
+    whatever this call's strides; ``params`` is changed in place), and each
+    fresh tensor gets its sizes from its entry argument's symbols. ``None``
+    (reason in ``why``) if a fresh tensor isn't an entry argument, or a fresh
+    size has a symbol no parameter binds."""
+    from ..execution import _contiguous_strides
+
+    sources, fresh, result = plan
+    table = native_call.symbols
+    patterns: dict[tuple[Source, int], list[int]] = {}
+    for (kind, index), arg, syms in zip(sources, entry.args, table, strict=True):
+        if kind == Source.SYMBOL:
+            continue
+        pattern = [
+            -1 if sym >= 0 else size for size, sym in zip(arg.shape, syms, strict=True)
+        ]
+        if patterns.setdefault((kind, index), pattern) != pattern:
+            why.append(f"entry argument {arg.name}: two entry arguments of one tensor")
+            return None
+    bound = {
+        sym
+        for (kind, _), syms in zip(sources, table, strict=True)
+        if kind == Source.PARAM
+        for sym in syms
+        if sym >= 0
+    }
+    for index, param in enumerate(params):
+        pattern = patterns.get((Source.PARAM, index))
+        if param[0] != 0 or pattern is None or -1 not in pattern:
+            continue
+        # Any size there, contiguous, whatever this call's strides: one bound
+        # kernel serves every size, so its first call's layout is no rule.
+        _, dtype, shape, _ = param
+        params[index] = (0, dtype, tuple(pattern), _contiguous_strides(shape))
+    fresh_syms = []
+    for index, (dtype, shape) in enumerate(fresh):
+        at = [i for i, source in enumerate(sources) if source == (Source.FRESH, index)]
+        if not at:
+            why.append("a fresh tensor that is no entry argument, with runtime sizes")
+            return None
+        syms = table[at[0]]
+        if any(sym >= 0 and sym not in bound for sym in syms):
+            why.append("a fresh tensor's runtime size that no argument gives")
+            return None
+        fresh_syms.append(
+            (
+                dtype,
+                tuple(
+                    -1 if sym >= 0 else size
+                    for size, sym in zip(shape, syms, strict=True)
+                ),
+                tuple(syms),
+            )
+        )
+    return sources, fresh_syms, result
 
 
 def _plan_params(
@@ -379,18 +610,20 @@ def _plan_sources(
     defaults: tuple[object, ...],
     names: list[str] | None = None,
     why: list[str] | None = None,
+    scalars: set[int] = frozenset(),
 ) -> (
     tuple[
-        list[tuple[int, int]],
+        list[tuple[Source, int]],
         list[tuple[torch.dtype, tuple[int, ...]]],
-        tuple[int, int],
+        tuple[Source, int],
     ]
     | None
 ):
     """``(sources, fresh, result)`` for ``KernelRun.install``: per entry
-    argument and for the result, ``(0, argument index)`` or ``(1, fresh
-    index)`` (``(0, -1)``: returns None); ``None``: no plan, with the reason
-    appended to ``why``."""
+    argument and for the result, ``(Source.PARAM, argument index)`` or
+    ``(Source.FRESH, fresh index)`` (``(Source.PARAM, -1)``: returns None; a
+    runtime scalar that is a size: ``(Source.SYMBOL, -1)``); ``None``: no plan,
+    with the reason appended to ``why``."""
     from ..execution import _contiguous_strides
 
     fresh: list[torch.Tensor] = []
@@ -404,10 +637,10 @@ def _plan_sources(
         matches = [index for index, arg in enumerate(args) if value is arg]
         if matches:
             # The same object for two arguments: a later call may pass two.
-            return (0, matches[0]) if len(matches) == 1 else None
+            return (Source.PARAM, matches[0]) if len(matches) == 1 else None
         for index, tensor in enumerate(fresh):
             if value is tensor:
-                return (1, index)
+                return (Source.FRESH, index)
         if (
             type(value) is torch.Tensor
             and not any(value is default for default in defaults)
@@ -421,7 +654,7 @@ def _plan_sources(
             and not value.requires_grad
         ):
             fresh.append(value)
-            return (1, len(fresh) - 1)
+            return (Source.FRESH, len(fresh) - 1)
         return None
 
     def refused(what: str, value: object) -> str:
@@ -432,8 +665,12 @@ def _plan_sources(
             f"tensor at offset 0 (e.g. a view, or a default argument)"
         )
 
-    sources = [source(value) for value in values]
-    result_source = (0, -1) if result is None else source(result)
+    # A runtime scalar of a dynamic plan is its size symbol's value.
+    sources = [
+        (Source.SYMBOL, -1) if i in scalars else source(value)
+        for i, value in enumerate(values)
+    ]
+    result_source = (Source.PARAM, -1) if result is None else source(result)
     if result_source is None or any(s is None for s in sources):
         if why is not None:
             why.extend(
@@ -746,6 +983,28 @@ def _byte_span(t: torch.Tensor) -> tuple[int, int]:
     return start, start + (last + 1) * t.element_size()
 
 
+_PARAMETER_SIZE = re.compile(r"([A-Za-z_][A-Za-z_0-9]*)\.size\((\d+)\)")
+
+
+def _checked_by_plan(bound_kernel: BoundKernel) -> bool:
+    """Whether every size the trace of ``bound_kernel`` assumes is checked by its
+    native plan: a prepared call skips ``Kernel.bind``, which turns to a variant
+    for sizes the trace ruled out. A plan checks every static size of a tensor
+    parameter, so a size the trace fixed to a number (``hl.specialize``) is
+    checked; other assumptions (two sizes equal, a branch on a size) are not."""
+    from ..size_variants import _takes_any_size
+    from ..size_variants import assumed_sizes
+
+    if _takes_any_size(bound_kernel):
+        return True
+    names = set(bound_kernel.kernel.signature.parameters)
+    for what, _, expected in assumed_sizes(bound_kernel).conditions():
+        match = _PARAMETER_SIZE.fullmatch(what)
+        if match is None or match[1] not in names or not isinstance(expected, int):
+            return False
+    return True
+
+
 def prepared_call(
     bound_kernel: BoundKernel,
     args: Sequence[object],
@@ -768,12 +1027,20 @@ def prepared_call(
     argument's shape (e.g. ``x`` for ``x.view(m, k // 2, 2)``).
     ``result_shape``: the result, a fresh tensor of the host code, is
     allocated with that shape (as ``result.view(result_shape)``). Neither may
-    change the element count. The first native call happens after the kernel
-    ran once (its plan is recorded on its first call)."""
+    change the element count. A kernel with runtime sizes: a view of an
+    argument with one runtime size, and ``result_shape``, may hold one -1,
+    found from the element count per call; its prepared call is ``None`` if
+    its trace assumes anything of the sizes (``size_variants``). The first
+    native call happens after the kernel ran once (its plan is recorded on its
+    first call)."""
     if bound_kernel._run is None:
         bound_kernel.ensure_config_exists(tuple(args))
     run = bound_kernel._run
     if native.module() is None or type(run).__name__ != "KernelRun":
+        return None
+    if not bound_kernel.kernel.settings.static_shapes and not _checked_by_plan(
+        bound_kernel
+    ):
         return None
     varying = list(varying)
     bound = tuple(None if i in varying else arg for i, arg in enumerate(args))
