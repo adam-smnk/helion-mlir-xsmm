@@ -1728,6 +1728,96 @@ def test_split_contraction_operands_of_a_dim_of_one_operand() -> None:
     assert after.count("linalg.generic") == 1
 
 
+def test_split_contraction_operands_scaled_operand() -> None:
+    # A binary op of an operand and a constant of the body: split with the constant.
+    body = """    %cst = arith.constant 2.0 : f32
+    %e = arith.mulf %x, %cst : f32
+    %m = arith.mulf %e, %y : f32
+    %r = arith.addf %acc, %m : f32"""
+    split, raised = _split_and_raise(_contraction(body))
+    assert (
+        "outs(%0 : tensor<4x8xf32>)" in split and split.count("arith.constant 2.0") == 1
+    )
+    assert _contract_inputs(raised) == "tensor<4x8xf32>, tensor<8x16xf32>"
+
+
+def test_split_contraction_operands_operand_graph() -> None:
+    # An fp8 (e4m3) decode of B as fused into the contraction: bit operations that read
+    # the byte twice, a bitcast and a scale by a constant from outside the body.
+    source = _contraction(
+        """    %w = arith.extui %y : i8 to i32
+    %lo = arith.andi %w, %c127 : i32
+    %ls = arith.shli %lo, %c20 : i32
+    %hi = arith.andi %w, %c128 : i32
+    %hs = arith.shli %hi, %c24 : i32
+    %o = arith.ori %hs, %ls : i32
+    %f = arith.bitcast %o : i32 to f32
+    %e = arith.mulf %f, %scale : f32
+    %m = arith.mulf %x, %e : f32
+    %r = arith.addf %acc, %m : f32""",
+        b="i8",
+    ).replace(
+        "  %0 = linalg.generic",
+        """  %c127 = arith.constant 127 : i32
+  %c20 = arith.constant 20 : i32
+  %c128 = arith.constant 128 : i32
+  %c24 = arith.constant 24 : i32
+  %scale = arith.constant 1.329228e+36 : f32
+  %0 = linalg.generic""",
+    )
+    split, raised = _split_and_raise(source)
+    # The decode over B's 8x16 elements, then an f32 x f32 contraction.
+    assert "outs(%0 : tensor<8x16xf32>)" in split and split.count("arith.ori") == 1
+    assert _contract_inputs(raised) == "tensor<4x8xf32>, tensor<8x16xf32>"
+
+
+def test_split_contraction_operands_shared_constant() -> None:
+    # Both operands scaled by one body constant (as CSE leaves it): each split
+    # generic gets its own copy.
+    body = """    %cst = arith.constant 2.0 : f32
+    %e = arith.mulf %x, %cst : f32
+    %f = arith.mulf %y, %cst : f32
+    %m = arith.mulf %e, %f : f32
+    %r = arith.addf %acc, %m : f32"""
+    split, raised = _split_and_raise(_contraction(body))
+    assert split.count("linalg.generic") == 3
+    assert split.count("arith.constant 2.0") == 2
+    assert _contract_inputs(raised) == "tensor<4x8xf32>, tensor<8x16xf32>"
+
+
+def _fp8_decode(byte: str, out: str) -> str:
+    """An fp8 (e4m3) decode of ``byte`` into ``out`` with the body constants below."""
+    return f"""    %{out}w = arith.extui %{byte} : i8 to i32
+    %{out}lo = arith.andi %{out}w, %c127 : i32
+    %{out}ls = arith.shli %{out}lo, %c20 : i32
+    %{out}hi = arith.andi %{out}w, %c128 : i32
+    %{out}hs = arith.shli %{out}hi, %c24 : i32
+    %{out}o = arith.ori %{out}hs, %{out}ls : i32
+    %{out}f = arith.bitcast %{out}o : i32 to f32
+    %{out} = arith.mulf %{out}f, %scale : f32
+"""
+
+
+def test_split_contraction_operands_fp8_times_fp8() -> None:
+    # Both operands fp8, decoded in the body with the same (CSE'd) body constants:
+    # both decodes split, then an f32 x f32 contraction.
+    body = (
+        """    %c127 = arith.constant 127 : i32
+    %c20 = arith.constant 20 : i32
+    %c128 = arith.constant 128 : i32
+    %c24 = arith.constant 24 : i32
+    %scale = arith.constant 1.329228e+36 : f32
+"""
+        + _fp8_decode("x", "da")
+        + _fp8_decode("y", "db")
+        + """    %m = arith.mulf %da, %db : f32
+    %r = arith.addf %acc, %m : f32"""
+    )
+    split, raised = _split_and_raise(_contraction(body, a="i8", b="i8"))
+    assert split.count("linalg.generic") == 3 and split.count("arith.ori") == 2
+    assert _contract_inputs(raised) == "tensor<4x8xf32>, tensor<8x16xf32>"
+
+
 def test_split_contraction_operands_keeps_integer_products_whole() -> None:
     # |a * b| isn't |a| * |b| if a * b wraps.
     body = """    %m = arith.muli %x, %y : i32
@@ -1823,10 +1913,36 @@ _SPLIT_UNCHANGED = {
     %m = arith.mulf %e, %e : f32
     %r = arith.addf %acc, %m : f32"""
     ),
-    # A binary op of a captured value: no contraction body upstream raises.
-    "scaled": _contraction(
+    # An operand graph that reads the accumulator too.
+    "graph_reads_accumulator": _contraction(
+        """    %e = arith.mulf %x, %acc : f32
+    %m = arith.mulf %e, %y : f32
+    %r = arith.addf %acc, %m : f32"""
+    ),
+    # An op of an operand graph read elsewhere (by the result).
+    "graph_op_with_other_use": _contraction(
+        """    %cst = arith.constant 2.0 : f32
+    %s = arith.mulf %x, %cst : f32
+    %e = arith.addf %s, %x : f32
+    %m = arith.mulf %e, %y : f32
+    %t = arith.addf %acc, %m : f32
+    %r = arith.addf %t, %s : f32"""
+    ),
+    # An operand graph with an op of another dialect.
+    # A body constant of an operand graph that the result reads too: no
+    # contraction body upstream raises (the result's chain isn't unary).
+    "graph_constant_read_by_result": _contraction(
         """    %cst = arith.constant 2.0 : f32
     %e = arith.mulf %x, %cst : f32
+    %m = arith.mulf %e, %y : f32
+    %t = arith.addf %acc, %m : f32
+    %r = arith.mulf %t, %cst : f32"""
+    ),
+    "graph_with_linalg_index": _contraction(
+        """    %i = linalg.index 0 : index
+    %j = arith.index_cast %i : index to i32
+    %f = arith.sitofp %j : i32 to f32
+    %e = arith.mulf %x, %f : f32
     %m = arith.mulf %e, %y : f32
     %r = arith.addf %acc, %m : f32"""
     ),
