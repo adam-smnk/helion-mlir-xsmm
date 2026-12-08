@@ -26,6 +26,7 @@ from .fold_pad_unit_inserts import fold_pad_unit_inserts
 from .fold_region_inserts import fold_region_inserts
 from .fold_slice_unit_dims import fold_slice_unit_dims
 from .fold_unit_dim_collapses import fold_unit_dim_collapses
+from .fold_unit_reshape_pairs import fold_unit_reshape_pairs
 from .forward_rows import forward_rows
 from .hoist_allocas import hoist_allocas
 from .hoist_invariant_scalars import hoist_invariant_scalars
@@ -117,6 +118,7 @@ __all__ = [
     "fold_region_inserts",
     "fold_slice_unit_dims",
     "fold_unit_dim_collapses",
+    "fold_unit_reshape_pairs",
     "forward_rows",
     "hoist_allocas",
     "hoist_invariant_scalars",

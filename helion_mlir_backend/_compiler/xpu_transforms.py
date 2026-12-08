@@ -110,6 +110,7 @@ def prepare_for_xegpu() -> ir.Module:
         with ir.InsertionPoint(transform.apply_patterns(module).patterns):
             structured.apply_patterns_linalg_fold_unit_extent_dims_via_reshapes()
             tensor_transform.apply_patterns_tensor_reassociative_reshape_folding()
+        ht.fold_unit_reshape_pairs(module)
         ht.fold_loop_unit_dims(module)
         with ir.InsertionPoint(transform.apply_patterns(module).patterns):
             tensor_transform.apply_patterns_tensor_reassociative_reshape_folding()
