@@ -57,6 +57,7 @@ RUNTIME_SIZES = "helion.runtime_sizes"
 """Entry argument attribute: per dim, a number for a runtime size (equal numbers,
 equal sizes at every call), ``-1`` for a static one."""
 
+
 def _walk(op: ir.Operation) -> list[ir.Operation]:
     found: list[ir.Operation] = []
 
@@ -495,7 +496,9 @@ def _same_runtime_size(size: ir.Value, surface: ir.Value, dim: int) -> bool:
     index = _owner(owner.operands[1])
     if index is None or index.name != "arith.constant":
         return False
-    measured = _argument_dim(owner.operands[0], ir.IntegerAttr(index.attributes["value"]).value)
+    measured = _argument_dim(
+        owner.operands[0], ir.IntegerAttr(index.attributes["value"]).value
+    )
     target = _argument_dim(surface, dim)
     if measured is None or target is None:
         return False

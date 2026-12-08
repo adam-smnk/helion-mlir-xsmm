@@ -4,9 +4,11 @@ naming the gap, not a transform failure deep in lighthouse.
 
 The gates are conservative, by IR property (not by kernel):
 
-- static shapes, and computation on static tiles in every grid loop: a partial
-  tile is a full tile with out-of-bounds accesses (``partial_tiles``), on rows
-  of a multiple of 16 bytes if it is 2D;
+- static shapes but runtime sizes outside a tensor's last dim (e.g. a token
+  count: :func:`_check_static_arguments`), and computation on static tiles in
+  every grid loop: a partial tile is a full tile with out-of-bounds accesses
+  (``partial_tiles``, also of a runtime size), on rows of a multiple of 16 bytes
+  if it is 2D;
 - 1D or 2D tiles: the checks run after ``prepare`` folded unit tile dims away,
   so a rank-3+ tile with block size 1 on its leading (e.g. batch) dims is 2D
   here, and only tiles with more than two non-unit dims are rejected;

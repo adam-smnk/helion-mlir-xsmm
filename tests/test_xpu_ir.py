@@ -1821,7 +1821,10 @@ def test_dynamic_shapes_are_unsupported() -> None:
     dynamic = helion.kernel(backend="mlir", static_shapes=False, config=GEMM)(matmul.fn)
     # Real tensors: Helion keeps the sizes of fake ones static.
     args = [torch.randn(N, 512).half(), torch.randn(512, 2 * N).half()]
-    with pytest.raises(UnsupportedOperationError, match="dynamic shapes on XPU"):
+    # Runtime row counts are taken (test_xpu_runtime_sizes), runtime last dims not.
+    with pytest.raises(
+        UnsupportedOperationError, match="a runtime size in a tensor's last dim on XPU"
+    ):
         lower_xpu(dynamic, args)
 
 

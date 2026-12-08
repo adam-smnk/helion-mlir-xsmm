@@ -177,3 +177,16 @@ func.func @f(%buf: {buffer}, %b: index) -> {vector} {{
 def test_rank_reduce_transfers_leaves_dynamic_shapes() -> None:
     source = _read("memref<?x?x32xf32>")
     assert _apply(source) == _parsed(source)
+
+
+def test_rank_reduce_transfers_runtime_dropped_dim() -> None:
+    """A runtime size in the dim the indices drop (a token count) is taken: the
+    view's sizes are static."""
+    text = _apply(_read("memref<?x64x32xf32>"))
+    assert "into memref<64x32xf32, strided<[32, 1], offset: ?>>" in text
+    assert "vector.transfer_read %collapse_shape[%c0, %c0]" in text
+
+
+def test_rank_reduce_transfers_leaves_runtime_kept_dim() -> None:
+    source = _read("memref<8x?x32xf32>")
+    assert _apply(source) == _parsed(source)

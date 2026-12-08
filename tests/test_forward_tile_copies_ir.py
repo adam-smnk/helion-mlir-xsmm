@@ -109,3 +109,36 @@ def test_forward(name: str) -> None:
         assert "memref.copy" not in text
         assert "memref.alloc" not in text
         assert "permutation_map" not in text
+
+
+RUNTIME_ROWS = """
+#drop2 = affine_map<(d0, d1, d2, d3) -> (d1, d3)>
+func.func @f(%o: {buffer}, %v: vector<8x32xbf16>, %i: index, %h: index) {{
+  %c0 = arith.constant 0 : index
+  %c1 = arith.constant 1 : index
+  vector.transfer_write %v, %o[%i, %h, %c1, %c0] {{in_bounds = [true, true], permutation_map = #drop2}} : vector<8x32xbf16>, {buffer}
+  return
+}}
+"""
+
+
+@pytest.mark.parametrize(
+    ("buffer", "expected"),
+    [("memref<?x48x2x32xbf16>", 1), ("memref<16x48x2x?xbf16>", 0)],
+    ids=["runtime_tokens", "runtime_kept_stride"],
+)
+def test_forward_runtime_sizes(buffer: str, expected: int) -> None:
+    """The slice store at a fixed middle index of a buffer with a runtime token count
+    goes onto its rank-reduced view (static strides in the dims it keeps); with a
+    runtime size in the last dim, the kept dims' strides are runtime: left alone."""
+    with ir.Context():
+        module = ir.Module.parse(RUNTIME_ROWS.format(buffer=buffer))
+        before = str(module)
+        assert forward_tile_copies(module) == expected
+        assert module.operation.verify()
+        text = str(module)
+    if expected:
+        assert "memref<8x32xbf16, strided<[64, 1], offset: ?>>" in text
+        assert "permutation_map" not in text
+    else:
+        assert text == before
