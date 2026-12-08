@@ -444,7 +444,7 @@ def _argument_dim(value: ir.Value, dim: int) -> tuple[ir.BlockArgument, int] | N
     while True:
         owner = value.owner
         if isinstance(owner, ir.Block):
-            parent = owner.owner
+            parent = owner.owner.operation
             number = ir.BlockArgument(value).arg_number
             if parent.name == "func.func":
                 break
