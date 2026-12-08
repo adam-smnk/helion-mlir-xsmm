@@ -171,7 +171,6 @@ def test_off_the_grid_runs_in_order(monkeypatch: pytest.MonkeyPatch) -> None:
         lower_xpu(_kernel(reshape_and_cache), _cache_args(37, 8, 64, 4))
 
 
-@pytest.mark.isolated
 def test_a_refused_grid_is_compiled_in_order_and_refused(
     caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
 ) -> None:
