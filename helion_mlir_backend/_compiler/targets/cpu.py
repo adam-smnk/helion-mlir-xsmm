@@ -108,6 +108,9 @@ class CpuTarget(MLIRTarget):
     # passes_in_place (anything else takes the Python paths).
     native_in_place = True
     loops_over_lanes = True
+    # Only ``opt`` runs a forall's iterations in parallel (OpenMP) and checks them;
+    # ``scalar`` (lighthouse's scalar lowering) runs them in order anyway.
+    grid_programs = ("opt",)
 
     def hardware_name(self) -> str:
         return cpu_name()

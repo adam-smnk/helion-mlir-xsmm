@@ -646,6 +646,7 @@ def _lower(
             # Already logged, in this process.
             _take_lowering_log(lowered)
             _warn_from_lowering(lowered)
+            _raise_refusal(lowered)
             return lowered
     receiver, sender = multiprocessing.Pipe(duplex=False)
     with _anonymous_file() as stderr:
@@ -687,6 +688,7 @@ def _lower(
     for line in _take_lowering_log(lowered):
         log.warning("%s", line)
     _warn_from_lowering(lowered)
+    _raise_refusal(lowered)
     return lowered
 
 
@@ -733,6 +735,13 @@ def _warn_from_lowering(module: ir.Module) -> None:
     for line in ir.ArrayAttr(attributes[LOWERING_WARNINGS_ATTR]):
         warn_on_each_compile(ir.StringAttr(line).value)
     del attributes[LOWERING_WARNINGS_ATTR]
+
+
+def _raise_refusal(module: ir.Module) -> None:
+    """Fail the compile if a lowering check refused the module (it can't raise)."""
+    from .mlir_transforms.check_programs_in_place import raise_refusal
+
+    raise_refusal(module)
 
 
 def _death_message(exitcode: int | None, output: str) -> str:

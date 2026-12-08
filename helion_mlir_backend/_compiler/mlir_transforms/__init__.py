@@ -7,6 +7,7 @@ dialect only registers the ops defined before it is loaded."""
 from .align_operand_rows import align_operand_rows
 from .broadcast_reduced_scalars import broadcast_reduced_scalars
 from .carried_in_place import carried_in_place
+from .check_programs_in_place import check_programs_in_place
 from .clamp_loops_to_buffers import clamp_loops_to_buffers
 from .copy_overwritten_sources import copy_overwritten_sources
 from .dialect import HelionTransformDialect
@@ -50,6 +51,7 @@ from .serial_single_iterations import serial_single_iterations
 from .shield_effects import shield_effects
 from .sink_accumulator_reads import sink_accumulator_reads
 from .sink_copies_into_branches import sink_copies_into_branches
+from .slice_regions import slice_regions
 from .split_contraction_operands import split_contraction_operands
 from .split_copies import split_copies
 from .split_large_moves import split_large_moves
@@ -74,6 +76,7 @@ __all__ = [
     "align_operand_rows",
     "broadcast_reduced_scalars",
     "carried_in_place",
+    "check_programs_in_place",
     "clamp_loops_to_buffers",
     "copy_overwritten_sources",
     "drop_contraction_read_unit_dims",
@@ -113,6 +116,7 @@ __all__ = [
     "shield_effects",
     "sink_accumulator_reads",
     "sink_copies_into_branches",
+    "slice_regions",
     "split_contraction_operands",
     "split_copies",
     "split_large_moves",

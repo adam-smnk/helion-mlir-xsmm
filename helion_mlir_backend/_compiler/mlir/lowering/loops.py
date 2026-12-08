@@ -10,6 +10,7 @@ in the terminator; an ``scf.for`` carries the tensors its body writes.
 from __future__ import annotations
 
 import logging
+import os
 from typing import TYPE_CHECKING
 
 from helion.language import memory_ops as hl_memory
@@ -27,6 +28,7 @@ from ..analysis.tensor_effects import accessed_tensor
 from ..analysis.tensor_effects import is_loop_node
 from ..analysis.tensor_effects import subgraph_ids
 from ..analysis.tensor_positions import is_tensor_position
+from ..analysis.tensor_positions import position_blocks
 from ..analysis.tensor_positions import stores_where_tensors_say
 from ..aten_bridge import original_args
 from ..support import NodeLoweringError
@@ -103,9 +105,13 @@ def _lower_root(ctx: BuildContext, graph_id: int, grid_ids: list[int]) -> None:
     unowned = [
         (name, block_id)
         for name in names
+        if not _independent_programs(ctx, name, accesses)
         for block_id in grid_ids
         if block_id not in {dim.block_id for dim in owned[name].values()}
     ]
+    ctx.programs_dims = {
+        name: _tensor_position_dims(ctx, name, accesses) for name in names
+    }
     graph = ctx.host_function.device_ir.graphs[graph_id].graph
     loops = list(zip(grid_ids, bounds, trips, strict=True))
     if not unowned:
@@ -124,6 +130,63 @@ def _lower_root(ctx: BuildContext, graph_id: int, grid_ids: list[int]) -> None:
         return
     _report_sequential(ctx, accesses, trips, unowned[0][0])
     _emit_sequential(ctx, graph, loops, names)
+
+
+_GRID_PROGRAMS_ENV = "HELION_MLIR_GRID_PROGRAMS"
+PROGRAMS_SHARED = "helion.programs_shared"
+
+
+def _independent_programs(
+    ctx: BuildContext, name: str, accesses: list[torch.fx.Node]
+) -> bool:
+    """Whether the grid's iterations share host tensor ``name`` as Helion's programs
+    do: it is stored at positions read from a tensor, which no grid index can own.
+    Helion's rule: the top-level grid's iterations have no order (only ``hl.barrier``
+    orders the grid), so iterations that store the same element race, as in Triton.
+    Each iteration then works on the whole of it along the dims it doesn't own, in
+    place (``check_programs_in_place`` refuses a grid that bufferization would copy
+    it in). ``HELION_MLIR_GRID_PROGRAMS=0`` runs such grids in order (for A/B checks)."""
+    if not ctx.grid_programs:
+        return False
+    if os.environ.get(_GRID_PROGRAMS_ENV, "").strip().lower() in {"0", "false", "off"}:
+        return False
+    mine = [node for node in accesses if accessed_tensor(node) == name]
+    return _any_store_where_tensors_say(ctx, mine) and not any(
+        _rewrites_others(node) for node in mine
+    )
+
+
+def _tensor_position_dims(
+    ctx: BuildContext, name: str, accesses: list[torch.fx.Node]
+) -> set[int]:
+    """The dims of host tensor ``name`` its stores index at positions read from a
+    tensor (an iteration stores one element or a tile there, never the whole dim)."""
+    dims: set[int] = set()
+    for node in accesses:
+        if node.target is not hl_memory.store or accessed_tensor(node) != name:
+            continue
+        index_nodes = [item for item in node.args[1] if item is not None]
+        for dim, index in enumerate(index_nodes):
+            if isinstance(index, slice):
+                continue
+            if is_tensor_position(index) or (
+                position_blocks(ctx.host_function, index) & ctx.tensor_bounds
+            ):
+                dims.add(dim)
+    return dims
+
+
+def _rewrites_others(node: torch.fx.Node) -> bool:
+    """A store that writes back elements it doesn't store: one with ``extra_mask``,
+    lowered as the tile's old values where the mask is off (``memory_ops.lower_store``,
+    ``indexed_access._insert_where``). An element the mask turns off may be another
+    iteration's, whose store this one would undo, so such a tensor keeps the grid in
+    order. Stores without a mask write only their own elements (a partial tile its
+    real part, a store under ``if`` the tile or nothing)."""
+    if node.target is not hl_memory.store:
+        return False
+    mask = node.args[3] if len(node.args) > 3 else node.kwargs.get("extra_mask")
+    return mask is not None
 
 
 def _any_store_where_tensors_say(
@@ -223,6 +286,11 @@ def _emit_forall(
         [1] * rank,
         shared_outs=[ctx.tensors.value(name) for name in names],
     )
+    ctx.programs_shared = set(_mark_shared(grid_ids, names, owned))
+    for name in ctx.programs_shared:
+        ctx.programs_shared_all.setdefault(name, set()).update(
+            ctx.programs_dims.get(name, ())
+        )
     with ir.InsertionPoint(forall.body):
         for block_id, bound, trip_iv in zip(
             grid_ids, bounds, forall.induction_variables, strict=True
@@ -235,16 +303,40 @@ def _emit_forall(
         region_values = {
             name: emit.extract_slice(shared[name], *regions[name]) for name in names
         }
-        partial = [
-            block_id for block_id in grid_ids if block_id in ctx.block_id_to_valid
-        ]
+        partial = _versioned(ctx, grid_ids)
         values = _lower_tile(ctx, graph, inner, region_values, owned, partial)
         in_parallel = scf_d.InParallelOp()
         with ir.InsertionPoint(in_parallel.block):
             for name, value in zip(names, values, strict=True):
                 emit.parallel_insert_slice(value, shared[name], *regions[name])
+    ctx.programs_shared = set()
     for name, result in zip(names, forall.results, strict=True):
         ctx.tensors.bind(name, result)
+
+
+def _versioned(ctx: BuildContext, grid_ids: list[int]) -> list[int]:
+    """The grid dims whose tile is versioned on being full (``_lower_tile``): those
+    that may be partial, unless the iterations share a tensor. Each version would take
+    the shared region as a value of its own, which bufferization copies in and writes
+    back whole, undoing the others' stores."""
+    if ctx.programs_shared:
+        return []
+    return [block_id for block_id in grid_ids if block_id in ctx.block_id_to_valid]
+
+
+def _mark_shared(
+    grid_ids: list[int],
+    names: list[str],
+    owned: dict[str, dict[int, OwnedDim]],
+) -> list[str]:
+    """The shared outputs no iteration owns all of: their entry arguments are marked
+    (``check_programs_in_place`` checks they stay in place in every forall)."""
+    positions = [
+        position
+        for position, name in enumerate(names)
+        if not set(grid_ids) <= {dim.block_id for dim in owned[name].values()}
+    ]
+    return [names[position] for position in positions]
 
 
 def _lower_tile(

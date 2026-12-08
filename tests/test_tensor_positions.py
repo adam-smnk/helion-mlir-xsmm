@@ -1,5 +1,8 @@
 """Loads and stores at positions read from a tensor, ``out[idx[t]] = v[t]``: one store
-per lane in order, only of real lanes whose mask holds. Outside of the dim a store is
+per lane in order within a loop's iteration, and the iterations of loops inside the
+grid in order; the top-level grid's iterations have no order (Helion's rule), so what
+two of them store at one position isn't tested. Only real lanes whose mask holds
+store. Outside of the dim a store is
 skipped and a load takes the nearest element, as in Helion's reference mode."""
 
 from __future__ import annotations
@@ -86,6 +89,15 @@ def put_in_grid_row(
 def add_at(idx: torch.Tensor, v: torch.Tensor, x: torch.Tensor) -> torch.Tensor:
     for t in hl.tile(idx.size(0)):
         x[idx[t]] = x[idx[t]] + v[t]
+    return x
+
+
+@kernel(8)
+def add_at_inside(idx: torch.Tensor, v: torch.Tensor, x: torch.Tensor) -> torch.Tensor:
+    """``add_at`` in a loop inside a grid of one iteration: its tiles in order."""
+    for _ in hl.grid(1):
+        for t in hl.tile(idx.size(0)):
+            x[idx[t]] = x[idx[t]] + v[t]
     return x
 
 
@@ -193,7 +205,8 @@ def test_store_in_rows() -> None:
 
 
 def test_last_of_repeated_positions_stays() -> None:
-    idx = torch.randint(0, 6, (60,))
+    """Repeated within a tile (one iteration); the tiles' positions don't meet."""
+    idx = torch.arange(60) // 8 * 5 + torch.randint(0, 3, (60,))
     v = torch.arange(60.0)
     out = torch.full((40,), -1.0)
     assert torch.equal(put(idx, v, out.clone()), stored(out, idx, v))
@@ -210,11 +223,11 @@ def test_read_modify_write() -> None:
 
 def test_read_modify_write_of_a_repeated_position() -> None:
     """A tile reads before it stores: one of its values is added, not their sum. The
-    next tile reads what this one stored."""
+    next tile of the loop inside reads what this one stored."""
     idx = torch.tensor([5] * 8 + [5] * 4)
     v = 2.0 ** torch.arange(12)
     x = torch.zeros(40)
-    add_at(idx, v, x)
+    add_at_inside(idx, v, x)
     assert x[5] == v[7] + v[11]
 
 
@@ -245,7 +258,7 @@ def test_no_lane_stores() -> None:
 
 
 def test_elementwise_mask_of_rows() -> None:
-    idx, v = torch.randint(0, 12, (20,)), torch.randn(20, 37)
+    idx, v = torch.randperm(40)[:20], torch.randn(20, 37)
     mask = torch.rand(20, 37) > 0.4
     mask[7] = False
     idx[7] = 1000
@@ -254,6 +267,24 @@ def test_elementwise_mask_of_rows() -> None:
     reachable[7] = 0
     expected = stored(out, reachable, v, mask)
     assert torch.equal(put_rows_masked(idx, v, mask, out), expected)
+
+
+def test_masked_off_elements_of_another_iteration_stay() -> None:
+    """Lanes 3 (first tile) and 15 (second tile) store into one row, on the even and
+    the odd columns: each tile's masked-off elements are the other's (valid Helion,
+    as each element is stored once). Neither may undo the other's."""
+    idx, v = torch.randperm(40)[:20], torch.randn(20, 37)
+    idx[15] = idx[3]
+    mask = torch.rand(20, 37) > 0.4
+    mask[3] = torch.arange(37) % 2 == 0
+    mask[15] = ~mask[3]
+    out = torch.randn(40, 37)
+    expected = stored(out, idx, v, mask)
+    # A masked store writes the old values back where the mask is off: the grid stays
+    # in order (races show only some of the time, so the order is what's checked).
+    assert "scf.forall" not in str(generate_mlir(put_rows_masked, [idx, v, mask, out]))
+    for _ in range(20):
+        assert torch.equal(put_rows_masked(idx, v, mask, out.clone()), expected)
 
 
 def test_lane_mask_of_rows() -> None:
@@ -462,12 +493,14 @@ def test_scalar_rows() -> None:
 def keep_old(
     idx: torch.Tensor, v: torch.Tensor, x: torch.Tensor, out: torch.Tensor
 ) -> None:
-    for t in hl.tile(idx.size(0)):
-        tile = x[t]
-        lanes = x[idx[t]]
-        x[idx[t]] = v[t]
-        out[0, t] = tile
-        out[1, t] = lanes
+    """A loop inside a grid of one iteration: its tiles in order."""
+    for _ in hl.grid(1):
+        for t in hl.tile(idx.size(0)):
+            tile = x[t]
+            lanes = x[idx[t]]
+            x[idx[t]] = v[t]
+            out[0, t] = tile
+            out[1, t] = lanes
 
 
 @kernel(8)
@@ -688,9 +721,10 @@ def test_runtime_shape_of_a_read_modify_write_of_rows() -> None:
 def test_rows_run_in_parallel() -> None:
     idx, v = torch.zeros(70, 20, dtype=torch.int64), torch.zeros(70, 20)
     text = str(generate_mlir(put_in_row, [idx, v, torch.zeros(70, 40)]))
-    assert re.search(r"scf\.forall \(%arg\d+\) in \(70\)", text)
+    assert re.search(r"scf\.forall \(%arg\d+, %arg\d+\) in \(70, 3\)", text)
+    # The grid's iterations share ``out`` (Helion's rule: they have no order).
     text = str(generate_mlir(put, [idx[0], v[0], torch.zeros(40)]))
-    assert "scf.forall" not in text
+    assert "scf.forall" in text
 
 
 # --- refused --------------------------------------------------------------------------------

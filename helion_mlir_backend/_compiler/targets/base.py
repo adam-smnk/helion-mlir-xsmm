@@ -189,6 +189,12 @@ class MLIRTarget(abc.ABC):
     :meth:`passes_in_place`; any other tensor takes the Python paths
     (default: no native paths)."""
 
+    grid_programs: tuple[str, ...] = ()
+    """The pipelines in which the top-level grid's iterations may share a tensor
+    stored at positions read from a tensor and run in parallel (Helion's rule: they
+    have no order). Each runs ``check_programs_in_place`` after bufferization; other
+    pipelines and targets run such grids in order."""
+
     loops_over_lanes: bool = False
     """Whether a tile may be loaded or stored one lane after the other, at positions
     read from a tensor, and loops may take their bounds from one. Other targets refuse
