@@ -170,6 +170,17 @@ def _defining(value: ir.Value) -> ir.Operation | None:
     return owner.operation if isinstance(owner, ir.OpView) else None
 
 
+def _defined_outside(value: ir.Value, loop: ir.Operation) -> bool:
+    """Whether ``value`` is defined outside of ``loop`` (and of its body)."""
+    owner = value.owner
+    op = owner.operation if isinstance(owner, ir.OpView) else owner.owner
+    while op is not None:
+        if op.operation == loop.operation:
+            return False
+        op = op.parent
+    return True
+
+
 class DimClasses:
     """A union-find over ``(value, dim)`` of a kernel's tile vectors."""
 
@@ -1286,9 +1297,13 @@ def _plan_prefetch(
 ) -> None:
     """A load of a DPAS operand in a loop over K steps, with its tile shared by all
     subgroups (``[1, 1]``) or distributed; with ``exact``, over all of the grid's
-    subgroups (:attr:`KernelIR.exact_grid`)."""
+    subgroups (:attr:`KernelIR.exact_grid`). Not a load whose buffer the loop picks
+    (e.g. a block by an id read in the loop): upstream's ``insert_prefetch`` moves
+    its descriptor before the loop, where that buffer isn't defined yet."""
     parent = access.op.parent
     if parent is None or parent.name != "scf.for":
+        return
+    if not _defined_outside(access.source, parent):
         return
     depth = 1
     if hints.prefetch_depths is not None:
