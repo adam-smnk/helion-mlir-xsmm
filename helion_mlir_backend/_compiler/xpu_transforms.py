@@ -81,6 +81,9 @@ def prepare_for_xegpu() -> ir.Module:
     - Loop-carried tensors updated elementwise into a fresh tensor (e.g. the
       running sum of a flash-attention kernel) are updated in place
       (``carry_loop_inits``), so vectorization carries them as vectors.
+    - A gather at an index uniform across the tile (a table row at a position
+      loaded from another tensor) reads a slice of the table at that index
+      (``slice_uniform_gathers``): vectorization doesn't take the gather.
     - A tile stored unchanged (a copy, or ``a * 1.0`` folded to one) is
       stored through a ``linalg.copy`` (``materialize_tile_copies``): the
       kernel has a linalg op to vectorize like an elementwise one.
@@ -112,6 +115,9 @@ def prepare_for_xegpu() -> ir.Module:
         lh_transform.cleanup(module)
         # After the cleanup, which leaves the collapses of unit-dim slices.
         ht.fold_slice_unit_dims(module)
+        lh_transform.cleanup(module)
+        ht.slice_uniform_gathers(module)
+        # A gathered tile stored unchanged is a copy now (for the next two).
         lh_transform.cleanup(module)
         ht.carry_loop_inits(module)
         ht.materialize_tile_copies(module)

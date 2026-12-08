@@ -61,6 +61,7 @@ from ..mlir.support.errors import XeGPUConfigError
 from ..mlir_transforms import partial_tiles
 from ..mlir_transforms import xegpu_layouts
 from ..mlir_transforms.exact_trig import restore_exact_trig
+from ..mlir_transforms.forward_tile_copies import forward_tile_copies
 from ..mlir_transforms.keep_row_dims import keep_row_dims
 from ..mlir_transforms.legalize_host_ops import HOST_OPS_ERROR
 from ..mlir_transforms.legalize_host_ops import KERNEL_ARGUMENT
@@ -219,6 +220,8 @@ def _stages(
         # Undoes lighthouse's native sines and cosines: see exact_trig.
         ("exact-trig", _ExactTrig()),
         ("bufferized", xegpu.bufferize_schedule(entry)),
+        # Two stores into one output in an iteration: see forward_tile_copies.
+        ("tile-copies", _ForwardTileCopies()),
         ("partial-tiles", _FoldTileViews()),
         ("host-legalized", xpu_transforms.legalize_host_ops()),
         ("grid-mappings", _StripGridMappings()),
@@ -408,6 +411,15 @@ class _UnitDimReads(Stage):
 
     def apply(self, module: ir.Module) -> ir.Module:
         drop_unit_dim_reads(module)
+        return module
+
+
+class _ForwardTileCopies(Stage):
+    """Scratch tiles copied into an output's view written into the view, and
+    copies of a view onto itself dropped (:mod:`forward_tile_copies`)."""
+
+    def apply(self, module: ir.Module) -> ir.Module:
+        forward_tile_copies(module)
         return module
 
 

@@ -1445,6 +1445,7 @@ def test_stage_dumps(monkeypatch: pytest.MonkeyPatch) -> None:
         "unit-dims",
         "exact-trig",
         "bufferized",
+        "tile-copies",
         "partial-tiles",
         "host-legalized",
         "grid-mappings",

@@ -63,6 +63,7 @@ from .schedule_amx_loads import schedule_amx_loads
 from .serial_single_iterations import serial_single_iterations
 from .shield_effects import shield_effects
 from .sink_accumulator_reads import sink_accumulator_reads
+from .slice_uniform_gathers import slice_uniform_gathers
 from .sink_copies_into_branches import sink_copies_into_branches
 from .slice_regions import slice_regions
 from .split_contraction_operands import split_contraction_operands
@@ -157,6 +158,7 @@ __all__ = [
     "sink_copies_into_branches",
     "skip_padding_contractions",
     "slice_regions",
+    "slice_uniform_gathers",
     "split_contraction_operands",
     "split_copies",
     "split_large_moves",
