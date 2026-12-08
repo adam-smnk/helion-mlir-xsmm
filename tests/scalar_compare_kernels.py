@@ -5,9 +5,9 @@ from __future__ import annotations
 import importlib.util
 import math
 import operator
+import os
 from pathlib import Path
 import sys
-import tempfile
 from typing import TYPE_CHECKING
 
 import helion.language as hl
@@ -93,9 +93,17 @@ def compare_kernel(
     return _load(source)
 
 
+SOURCES_ENV = "HELION_TEST_SCALAR_COMPARE_SOURCES"
+"""Where :func:`_load` writes the kernels' sources (Helion reads a kernel's source
+file when it traces it): a test's own directory, set by its ``sources`` fixture
+(an environment variable, so an isolated test's child process has it too)."""
+
+
 def _load(source: str) -> Callable[..., object]:
-    directory = Path(tempfile.mkdtemp(prefix="scalar_compare_"))
-    path = directory / f"compare_{abs(hash(source))}.py"
+    directory = os.environ.get(SOURCES_ENV)
+    if not directory:
+        raise RuntimeError(f"{SOURCES_ENV} is not set (the sources fixture)")
+    path = Path(directory) / f"compare_{abs(hash(source))}.py"
     path.write_text(source)
     spec = importlib.util.spec_from_file_location(path.stem, path)
     module = importlib.util.module_from_spec(spec)
