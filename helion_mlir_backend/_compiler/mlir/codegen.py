@@ -350,11 +350,16 @@ def _runtime_sizes(
     sizes: list[sympy.Expr], numbers: dict[sympy.Expr, int]
 ) -> list[int] | None:
     """Per dim, the number of its runtime size in ``numbers`` (added if new), ``-1``
-    for a static size; ``None`` if every size is static."""
+    for a static size, ``-2`` for one computed from runtime sizes (``n // 2``);
+    ``None`` if every size is static."""
     if not any(size.free_symbols for size in sizes):
         return None
     return [
-        numbers.setdefault(size, len(numbers)) if size.free_symbols else -1
+        -1
+        if not size.free_symbols
+        else numbers.setdefault(size, len(numbers))
+        if size.is_Symbol
+        else -2
         for size in sizes
     ]
 

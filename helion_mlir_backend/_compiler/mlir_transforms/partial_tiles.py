@@ -55,7 +55,8 @@ if TYPE_CHECKING:
 
 RUNTIME_SIZES = "helion.runtime_sizes"
 """Entry argument attribute: per dim, a number for a runtime size (equal numbers,
-equal sizes at every call), ``-1`` for a static one."""
+equal sizes at every call), ``-1`` for a static one, ``-2`` for one computed from
+runtime sizes."""
 
 
 def _walk(op: ir.Operation) -> list[ir.Operation]:

@@ -19,6 +19,8 @@ from tests import xpu_runtime_size_kernels as rk
 from tests.harness import lower_xpu
 from tests.harness import lower_xpu_stages
 
+from helion_mlir_backend._compiler.execution import EntryArg
+from helion_mlir_backend._compiler.execution import _StaticCall
 from helion_mlir_backend._compiler.mlir.support import UnsupportedOperationError
 from helion_mlir_backend._compiler.mlir.support import XeGPUConfigError
 from helion_mlir_backend._compiler.mlir_transforms import partial_tiles
@@ -201,6 +203,49 @@ def test_partial_tile_of_a_runtime_extent_moves_to_its_surface(
     assert ("%subview[" in write or "%tile[" in write) is not folded
 
 
+# --- In-place calls with runtime sizes -------------------------------------
+
+
+def _entry_args() -> tuple[EntryArg, ...]:
+    """``out[?, 8]``, ``x[?, 4]`` of one runtime size (number 0), ``w[8, 4]``."""
+    return (
+        EntryArg("out", "inout", None, (-1, 8), torch.float32, (0, -1)),
+        EntryArg("x", "in", 0, (-1, 4), torch.float32, (0, -1)),
+        EntryArg("w", "in", 1, (8, 4), torch.float32),
+    )
+
+
+def test_in_place_call_plans_plain_runtime_sizes() -> None:
+    static = _StaticCall.build(_entry_args(), runtime=True)
+    assert static is not None and static.runtime
+    assert _StaticCall.build(_entry_args(), runtime=False) is None
+    computed = (
+        EntryArg("out", "inout", None, (-1, 8), torch.float32, (-2, -1)),
+        *_entry_args()[1:],
+    )
+    assert _StaticCall.build(computed, runtime=True) is None
+
+
+def test_in_place_call_checks_runtime_sizes() -> None:
+    static = _StaticCall.build(_entry_args(), runtime=True)
+    w = torch.zeros(8, 4)
+
+    def sizes(out: torch.Tensor, x: torch.Tensor) -> list[int] | None:
+        return static.runtime_sizes([out, x, w], lambda _: True)
+
+    assert sizes(torch.zeros(5, 8), torch.zeros(5, 4)) == [160, 80, 128]
+    assert sizes(torch.zeros(5, 8), torch.zeros(6, 4)) is None  # number 0 differs
+    assert sizes(torch.zeros(0, 8), torch.zeros(0, 4)) is None  # empty
+    assert sizes(torch.zeros(5, 9), torch.zeros(5, 4)) is None  # static dim
+    assert sizes(torch.zeros(8, 5).T, torch.zeros(5, 4)) is None  # strided
+    assert sizes(torch.zeros(5, 8, dtype=torch.float64), torch.zeros(5, 4)) is None
+    out, x = torch.zeros(3, 8), torch.zeros(3, 4)
+    static.write_sizes([out, x, w])
+    first, second = static.slots[:2]
+    assert list(static.buffer[first + 3 : first + 7]) == [3, 8, 8, 1]
+    assert list(static.buffer[second + 3 : second + 7]) == [3, 4, 4, 1]
+
+
 # --- Device ----------------------------------------------------------------
 
 DEVICE = "xpu"
@@ -226,6 +271,38 @@ def _guarded(rows: torch.Tensor, fill: float) -> tuple[torch.Tensor, torch.Tenso
     )
     base[: rows.shape[0]].copy_(rows.to(DEVICE))
     return base, base[: rows.shape[0]]
+
+
+@pytest.mark.xpu_runtime
+@pytest.mark.isolated
+def test_runtime_rows_calls_go_in_place(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Calls of other row counts take the packed in-place call (sizes written into
+    the descriptors), not the general path, and stay right; a call whose tied rows
+    disagree takes the general path, which raises."""
+    from helion_mlir_backend._compiler.mlir import driver
+
+    general: list[int] = []
+    check_sizes = driver._check_sizes
+
+    def counted(*args: object) -> None:
+        general.append(1)
+        check_sizes(*args)
+
+    monkeypatch.setattr(driver, "_check_sizes", counted)
+    kernel = _runtime(rk.linear_into, GEMMS["few16"])
+    w = (torch.randn(3072, 2048) / 2048**0.5).to(BF16)
+    wd = w.to(DEVICE)
+    for m in (3, 17, 3, 9):
+        x = torch.randn(m, 2048).to(BF16)
+        base, out = _guarded(torch.zeros(m, 3072, dtype=BF16), SENTINEL)
+        kernel(x.to(DEVICE), wd, out)
+        torch.xpu.synchronize()
+        assert _rel(out, x.double() @ w.double().T) < 2**-7, m
+        assert bool((base[m:].cpu() == SENTINEL).all()), m
+    assert general == []
+    # Refused by the host code's torch._check or the general path's size check.
+    with pytest.raises((RuntimeError, ValueError)):
+        kernel(torch.zeros(4, 2048, dtype=BF16, device=DEVICE), wd, out)
 
 
 @pytest.mark.xpu_runtime

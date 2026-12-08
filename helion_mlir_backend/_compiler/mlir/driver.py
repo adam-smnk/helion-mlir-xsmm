@@ -752,8 +752,9 @@ def call_entry(
     """
     if entry.scalar_indices:
         _check_scalar_indices(entry, values)
-    if sizes is None and (inouts := entry.call_in_place(values)) is not None:
-        return inouts
+    if sizes is None or entry.sizes_in_place:
+        if (inouts := entry.call_in_place(values)) is not None:
+            return inouts
     target = entry.target
     tensors = [
         _checked_tensor(target, arg, value)

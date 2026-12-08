@@ -52,6 +52,7 @@ from helion_mlir_backend._compiler.mlir.support.debug import compile_timeout
 from helion_mlir_backend._compiler.mlir.support.errors import CompileTimeoutError
 from helion_mlir_backend._compiler.mlir.support.errors import LoweringStoppedError
 from helion_mlir_backend._compiler.mlir.support.type_utils import mlir_dtype_to_torch
+from helion_mlir_backend._compiler.mlir_transforms.partial_tiles import RUNTIME_SIZES
 from helion_mlir_backend._compiler.mlir_transforms.prints import warn_on_each_compile
 from helion_mlir_backend._compiler.targets import resolve_target
 from helion_mlir_backend._compiler.targets.base import MLIRTarget
@@ -122,6 +123,9 @@ class EntryArg:
     """The stride of dim 0 of a memref of dense rows held apart (its other
     dims contiguous): a number, or -1 for one given per call; 0 for a
     contiguous memref."""
+    runtime_sizes: tuple[int, ...] = ()
+    """Per dim of a runtime size, its ``helion.runtime_sizes`` number (equal numbers,
+    equal sizes; ``-2`` a size computed from them); ``()`` without runtime sizes."""
 
 
 _LAMBDIFY = [
@@ -155,7 +159,11 @@ class CompiledEntry:
         object.__setattr__(
             self, "_func", self.runner.engine.lookup(entry_symbol(self.name))
         )
-        object.__setattr__(self, "_static", _StaticCall.build(self.args))
+        object.__setattr__(
+            self,
+            "_static",
+            _StaticCall.build(self.args, runtime=not self.target.native_in_place),
+        )
         object.__setattr__(self, "_native", self._native_call())
         object.__setattr__(self, "arg_names", tuple(arg.name for arg in self.args))
         object.__setattr__(self, "index_checks", self._index_checks())
@@ -187,7 +195,9 @@ class CompiledEntry:
         """The native ``EntryCall`` of a static entry on a target with native
         paths, if the extension is available."""
         static = self._static
-        if static is None or static.scalars or not self.target.native_in_place:
+        if static is None or static.runtime or static.scalars:
+            return None
+        if not self.target.native_in_place:
             return None
         if (extension := native.module()) is None:
             return None
@@ -200,6 +210,13 @@ class CompiledEntry:
             ],
             self.target.buffer_alignment,
         )
+
+    @property
+    def sizes_in_place(self) -> bool:
+        """Whether :meth:`call_in_place` checks the entry's runtime sizes itself (each
+        a plain size whose arguments must agree), so a caller holding size
+        expressions to check may call it first."""
+        return self._static is not None and self._static.runtime
 
     def call_in_place(self, values: Sequence[object]) -> list[torch.Tensor] | None:
         """Call the entry and return its inout tensors if every argument but
@@ -240,26 +257,32 @@ class CompiledEntry:
         alignment = target.buffer_alignment
         scalars = static.scalars
         tensors = [values[i] for i in static.tensors] if scalars else values
-        for value, shape, strides, dtype in zip(
-            tensors, static.shapes, static.strides, static.dtypes, strict=True
-        ):
-            if not (
-                isinstance(value, torch.Tensor)
-                and value.dtype is dtype
-                and value.shape == shape
-                and _same_strides(value.stride(), strides, shape)
-                and not value.is_neg()
-                and not value.is_conj()
-                and passes(value)
-            ):
+        if static.runtime:
+            sized = static.runtime_sizes(tensors, passes)
+            if sized is None:
                 return None
+        else:
+            sized = None
+            for value, shape, strides, dtype in zip(
+                tensors, static.shapes, static.strides, static.dtypes, strict=True
+            ):
+                if not (
+                    isinstance(value, torch.Tensor)
+                    and value.dtype is dtype
+                    and value.shape == shape
+                    and _same_strides(value.stride(), strides, shape)
+                    and not value.is_neg()
+                    and not value.is_conj()
+                    and passes(value)
+                ):
+                    return None
         pointers = [value.data_ptr() for value in tensors]  # type: ignore[union-attr]
         for i, stand_in in static.stand_ins:
             # No elements: the entry's stand-in (as _packed_args passes one).
             pointers[i] = stand_in
         if alignment != 1 and any(pointer % alignment for pointer in pointers):
             return None
-        overlaps = static.overlaps(pointers)
+        overlaps = static.overlaps(pointers, sized)
         if overlaps and overlaps not in static.passed_as_is:
             return None
         numbers = [python_type(values[i]) for i, _, python_type in scalars]
@@ -274,6 +297,8 @@ class CompiledEntry:
             for slot, pointer in zip(static.slots, pointers, strict=True):
                 buffer[slot] = pointer
                 buffer[slot + 1] = pointer
+            if sized is not None:
+                static.write_sizes(tensors)
             for (_, storage, _), number in zip(scalars, numbers, strict=True):
                 storage.value = number
             self._func(static.packed)
@@ -295,7 +320,12 @@ class CompiledEntry:
         static = self._static
         if static is not None:
             pointers = [value.data_ptr() for value in values]
-            if overlaps := static.overlaps(pointers):
+            nbytes = (
+                [value.numel() * value.element_size() for value in values]
+                if static.runtime
+                else None
+            )
+            if overlaps := static.overlaps(pointers, nbytes):
                 static.passed_as_is.add(overlaps)
 
     def __call__(self, values: Sequence[torch.Tensor | float | int | bool]) -> None:
@@ -320,10 +350,19 @@ class _StaticCall:
     per call. ``shapes`` and the like are per tensor argument, in order. A
     memref of no elements gets the pointer of a zeroed stand-in tensor of its
     shape with each size at least 1, kept here (as :func:`_packed_args`
-    passes one per call)."""
+    passes one per call).
+
+    With ``runtime``, memrefs may also have runtime sizes that are plain sizes
+    (:attr:`EntryArg.runtime_sizes` numbers) of contiguous memrefs: each call
+    checks that the tensors agree on each number's size (none empty) and are
+    contiguous, and writes their sizes and strides into the descriptors."""
 
     def __init__(self, args: Sequence[EntryArg]) -> None:
         memrefs = [arg for arg in args if arg.role != "scalar"]
+        self.runtime = any(-1 in arg.shape for arg in memrefs)
+        self.numbers = tuple(
+            arg.runtime_sizes or (-1,) * len(arg.shape) for arg in memrefs
+        )
         self.tensors = tuple(i for i, arg in enumerate(args) if arg.role != "scalar")
         self.scalars = tuple(
             (i, _SCALAR_CTYPES[arg.dtype][0](), _SCALAR_CTYPES[arg.dtype][1])
@@ -372,17 +411,19 @@ class _StaticCall:
         """Results of :meth:`overlaps` the general path passed as they are."""
         self._last_overlaps: tuple[list[int] | None, int] = (None, 0)
 
-    def overlaps(self, pointers: list[int]) -> int:
+    def overlaps(self, pointers: list[int], nbytes: list[int] | None = None) -> int:
         """Which tensor arguments at ``pointers`` overlap an inout: a bitmask with
         one bit per pair of their positions, whatever their addresses. Zero: none.
         A kernel's fresh tensors tend to be at the same addresses from call to
-        call, which skips the sweep."""
+        call, which skips the sweep. ``nbytes``: the tensors' sizes in bytes, if
+        they have runtime sizes."""
         last, mask = self._last_overlaps
-        if pointers == last:
+        key = pointers if nbytes is None else (pointers, nbytes)
+        if key == last:
             return mask
         count = len(pointers)
         order = sorted(range(count), key=pointers.__getitem__)
-        nbytes = self.nbytes
+        nbytes = self.nbytes if nbytes is None else nbytes
         written = self.written
         mask = 0
         for position, i in enumerate(order):
@@ -393,12 +434,70 @@ class _StaticCall:
                     break
                 if written[i] or written[j]:
                     mask |= 1 << (min(i, j) * count + max(i, j))
-        self._last_overlaps = (pointers, mask)
+        self._last_overlaps = (key, mask)
         return mask
 
+    def runtime_sizes(
+        self, tensors: Sequence[object], passes: Callable[[torch.Tensor], bool]
+    ) -> list[int] | None:
+        """The tensors' sizes in bytes if they fit the entry's memrefs: dtype, rank,
+        static sizes, one non-zero size per runtime size number, contiguous (else
+        ``None``: the general path checks and reports)."""
+        bound: dict[int, int] = {}
+        nbytes = []
+        for value, shape, numbers, dtype in zip(
+            tensors, self.shapes, self.numbers, self.dtypes, strict=True
+        ):
+            if not (
+                isinstance(value, torch.Tensor)
+                and value.dtype is dtype
+                and value.dim() == len(shape)
+                and not value.is_neg()
+                and not value.is_conj()
+                and value.is_contiguous()
+                and passes(value)
+            ):
+                return None
+            for size, expected, number in zip(value.shape, shape, numbers, strict=True):
+                if expected == -1:
+                    if not size or bound.setdefault(number, size) != size:
+                        return None
+                elif size != expected:
+                    return None
+            nbytes.append(value.numel() * value.element_size())
+        return nbytes
+
+    def write_sizes(self, tensors: Sequence[torch.Tensor]) -> None:
+        """The tensors' sizes and strides into their descriptors."""
+        buffer = self.buffer
+        for slot, value in zip(self.slots, tensors, strict=True):
+            rank = value.dim()
+            buffer[slot + 3 : slot + 3 + rank] = list(value.shape)
+            buffer[slot + 3 + rank : slot + 3 + 2 * rank] = list(value.stride())
+
     @classmethod
-    def build(cls, args: Sequence[EntryArg]) -> _StaticCall | None:
-        if not args or any(-1 in arg.shape for arg in args):
+    def build(
+        cls, args: Sequence[EntryArg], runtime: bool = False
+    ) -> _StaticCall | None:
+        """``None`` for an entry with runtime sizes, unless ``runtime`` and every
+        one is a plain size with a number of a contiguous memref."""
+        if not args:
+            return None
+        if any(-1 in arg.shape for arg in args) and not (
+            runtime
+            and all(
+                arg.runtime_sizes
+                and not arg.row_stride
+                and all(
+                    number >= 0
+                    for size, number in zip(arg.shape, arg.runtime_sizes, strict=True)
+                    if size == -1
+                )
+                for arg in args
+                if -1 in arg.shape
+            )
+        ):
+            return None
             return None
         return cls(args)
 
@@ -532,6 +631,9 @@ def entry_args(module: ir.Module, entry: str) -> tuple[EntryArg, ...]:
                 shape,
                 dtype,
                 row_stride,
+                tuple(ir.DenseI64ArrayAttr(attrs[RUNTIME_SIZES]))
+                if RUNTIME_SIZES in attrs
+                else (),
             )
         )
     return tuple(args)
