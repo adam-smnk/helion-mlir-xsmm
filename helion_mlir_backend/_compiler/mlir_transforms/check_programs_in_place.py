@@ -159,7 +159,8 @@ def _view(value: ir.Value, depth: int = 0) -> _View:
     if op.name in _RESHAPES:
         inner = _view(op.operands[0], depth + 1)
         return _View(inner.root, None)
-    if op.name in ("memref.alloc", "memref.alloca"):
+    if op.name in ("memref.alloc", "memref.alloca", "gpu.alloc"):
+        # gpu.alloc: the XPU pipeline's bufferization allocates device buffers.
         return _View(op, None)
     if op.name == "scf.for":
         return _view(op.operands[3 + result.result_number], depth + 1)
