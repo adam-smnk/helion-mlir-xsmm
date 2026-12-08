@@ -106,6 +106,7 @@ def prepare_for_xegpu() -> ir.Module:
         ht.fold_region_inserts(module)
         module = apply_registered_pass(module, "linalg-fuse-elementwise-ops")
         ht.split_masked_operands(module)
+        ht.scalarize_rank0(module)
         with ir.InsertionPoint(transform.apply_patterns(module).patterns):
             structured.apply_patterns_linalg_fold_unit_extent_dims_via_reshapes()
             tensor_transform.apply_patterns_tensor_reassociative_reshape_folding()

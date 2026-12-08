@@ -59,6 +59,7 @@ from .prefetch_large_gemm import prefetch_large_gemm
 from .rank_reduce_transfers import rank_reduce_transfers
 from .read_before_write import read_before_write
 from .reduce_periodic_arguments import reduce_periodic_arguments
+from .scalarize_rank0 import scalarize_rank0
 from .schedule_amx_loads import schedule_amx_loads
 from .serial_single_iterations import serial_single_iterations
 from .shield_effects import shield_effects
@@ -151,6 +152,7 @@ __all__ = [
     "rank_reduce_transfers",
     "read_before_write",
     "reduce_periodic_arguments",
+    "scalarize_rank0",
     "schedule_amx_loads",
     "serial_single_iterations",
     "shield_effects",
