@@ -1,7 +1,9 @@
 """``legalize_for_llvm``: the vector ops upstream's LLVM lowering rejects or gets
 wrong become per-element scalar loads and stores: 0-d transfers (lowered only on
 memrefs of unit inner stride) and i1 transfers (LLVM packs i1 vectors into bits,
-while a memref holds one byte per i1). Contractions with operands narrower than
+while a memref holds one byte per i1). A local i1 buffer that only transfers, loads
+and stores access becomes a buffer of i8 first, so its transfers stay vectors: they
+extend on writes and truncate on reads. Contractions with operands narrower than
 the accumulator (folded extensions, for x86 dot-product and AMX patterns) that
 no x86 pattern took get their operands extended again. One that adds up the rows of a
 product (``(x * y).sum(0)``) does it row by row: the lowering would go through the
@@ -22,6 +24,7 @@ from mlir.dialects.transform import DiagnosedSilenceableFailure
 
 from .dialect import HelionTransformDialect
 from .dialect import transform_op
+from .utils import opview
 from .utils import payload_ops
 
 
@@ -105,6 +108,92 @@ def _scalarize(
         rewriter.replace_op(transfer, [result])
     else:
         rewriter.erase_op(transfer)
+
+
+_BUFFER_ACCESSES = (
+    vector.TransferReadOp,
+    vector.TransferWriteOp,
+    memref.LoadOp,
+    memref.StoreOp,
+    memref.DeallocOp,
+)
+
+
+def _vector_rank(op: ir.OpView) -> int:
+    if isinstance(op, vector.TransferReadOp):
+        return ir.VectorType(op.result.type).rank
+    if isinstance(op, vector.TransferWriteOp):
+        return ir.VectorType(op.valueToStore.type).rank
+    return 0
+
+
+def _widen_bool_buffer(
+    alloc: memref.AllocaOp | memref.AllocOp, rewriter: transform.TransformRewriter
+) -> None:
+    """Store a local i1 buffer as i8 when only transfers, loads and stores (and its
+    dealloc) use it, one of them a transfer of a vector: an i8 memref holds the
+    same one byte per element, and vector transfers of i8 lower correctly."""
+    bool_type = ir.IntegerType.get_signless(1)
+    old_type = ir.MemRefType(alloc.memref.type)
+    if old_type.element_type != bool_type:
+        return
+    users = [opview(use.owner) for use in alloc.memref.uses]
+    if not all(isinstance(user, _BUFFER_ACCESSES) for user in users):
+        return
+    # Without a vector transfer every access is scalar either way.
+    if not any(_vector_rank(user) for user in users):
+        return
+    byte = ir.IntegerType.get_signless(8)
+    with ir.InsertionPoint(alloc), alloc.location:
+        new_type = ir.MemRefType.get(
+            old_type.shape, byte, old_type.layout, old_type.memory_space
+        )
+        buffer = type(alloc)(
+            new_type,
+            alloc.dynamicSizes,
+            alloc.symbolOperands,
+            alignment=alloc.alignment,
+        ).memref
+    for user in users:
+        with ir.InsertionPoint(user), user.location:
+            if isinstance(user, vector.TransferReadOp):
+                old_vector = ir.VectorType(user.result.type)
+                read = vector.TransferReadOp(
+                    ir.VectorType.get(old_vector.shape, byte),
+                    buffer,
+                    user.indices,
+                    user.permutation_map,
+                    arith.ExtUIOp(byte, user.padding).result,
+                    user.in_bounds,
+                    mask=user.mask,
+                ).result
+                rewriter.replace_op(user, [arith.TruncIOp(old_vector, read).result])
+            elif isinstance(user, vector.TransferWriteOp):
+                old_vector = ir.VectorType(user.valueToStore.type)
+                wide = arith.ExtUIOp(
+                    ir.VectorType.get(old_vector.shape, byte), user.valueToStore
+                ).result
+                vector.TransferWriteOp(
+                    None,
+                    wide,
+                    buffer,
+                    user.indices,
+                    user.permutation_map,
+                    user.in_bounds,
+                    mask=user.mask,
+                )
+                rewriter.erase_op(user)
+            elif isinstance(user, memref.LoadOp):
+                load = memref.LoadOp(buffer, user.indices).result
+                rewriter.replace_op(user, [arith.TruncIOp(bool_type, load).result])
+            elif isinstance(user, memref.StoreOp):
+                wide = arith.ExtUIOp(byte, user.value).result
+                memref.StoreOp(wide, buffer, user.indices)
+                rewriter.erase_op(user)
+            else:
+                memref.DeallocOp(buffer)
+                rewriter.erase_op(user)
+    rewriter.erase_op(alloc)
 
 
 def _extend_contraction(
@@ -236,7 +325,8 @@ def _gather_contiguous(
 
 @transform_op(modifies_payload=True)
 class LegalizeForLLVMOp(HelionTransformDialect.Operation, name="legalize_for_llvm"):
-    """Rewrite every 0-d or i1 minor-identity memref transfer in the target as
+    """Store every local i1 buffer of the target that only transfers, loads and
+    stores use as i8, then rewrite every 0-d or i1 minor-identity memref transfer as
     per-element scalar loads or stores, every floating-point contraction with
     operands narrower than its accumulator as one of extended operands, every one that
     adds up rows of a product as one addition per row, and every gather along a strided
@@ -251,6 +341,8 @@ class LegalizeForLLVMOp(HelionTransformDialect.Operation, name="legalize_for_llv
         _results: transform.TransformResults,
         state: transform.TransformState,
     ) -> DiagnosedSilenceableFailure:
+        for alloc in payload_ops(state, op.target, (memref.AllocaOp, memref.AllocOp)):
+            _widen_bool_buffer(alloc, rewriter)
         transfer_types = (vector.TransferReadOp, vector.TransferWriteOp)
         for transfer in payload_ops(state, op.target, transfer_types):
             _scalarize(transfer, rewriter)

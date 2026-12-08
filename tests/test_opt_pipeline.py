@@ -1114,6 +1114,75 @@ def test_legalize_0d_transfers() -> None:
     assert "memref.store" in text
 
 
+# A local mask written whole and read back in pieces, as a mask with two
+# consumers is after bufferization; {extra} adds another use of the buffer.
+BOOL_BUFFER = """
+func.func @f(%x: vector<64xf32>, %i: index, %b: i1) -> (vector<16xi1>, i1) {{
+  %c0 = arith.constant 0 : index
+  %c16 = arith.constant 16 : index
+  %false = arith.constant false
+  %zero = arith.constant 0.0 : f32
+  %splat = vector.broadcast %zero : f32 to vector<64xf32>
+  %buf = {alloc}() alignment = 64 : memref<64xi1>
+  %mask = arith.cmpf oeq, %x, %splat : vector<64xf32>
+  vector.transfer_write %mask, %buf[%c0] {{in_bounds = [true]}} : vector<64xi1>, memref<64xi1>
+  memref.store %b, %buf[%i] : memref<64xi1>
+  %part = vector.transfer_read %buf[%c16], %false {{in_bounds = [true]}} : memref<64xi1>, vector<16xi1>
+  %one = memref.load %buf[%i] : memref<64xi1>
+  {extra}
+  return %part, %one : vector<16xi1>, i1
+}}
+"""
+
+
+@pytest.mark.parametrize("alloc", ["memref.alloca", "memref.alloc"])
+def test_local_bool_buffers_are_stored_as_bytes(alloc: str) -> None:
+    extra = "memref.dealloc %buf : memref<64xi1>" if alloc == "memref.alloc" else ""
+    text = _apply(legalize_for_llvm, BOOL_BUFFER.format(alloc=alloc, extra=extra))
+    assert "xi1>" not in text.replace("vector<64xi1>", "").replace("vector<16xi1>", "")
+    assert f"{alloc}() alignment = 64 : memref<64xi8>" in text
+    # The transfers stay vectors (no per-element loads and stores).
+    assert "vector<64xi8>, memref<64xi8>" in text
+    assert "memref<64xi8>, vector<16xi8>" in text
+    assert "arith.extui" in text and "arith.trunci" in text
+    assert text.count("memref.store") == 1 and text.count("memref.load") == 1
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        # A view, a copy and a call keep the buffer's element type.
+        "%v = memref.subview %buf[0] [16] [1] : memref<64xi1> to memref<16xi1, strided<[1]>>",
+        "memref.copy %buf, %buf : memref<64xi1> to memref<64xi1>",
+        "func.call @g(%buf) : (memref<64xi1>) -> ()",
+    ],
+)
+def test_bool_buffers_with_other_uses_are_scalarized(extra: str) -> None:
+    source = BOOL_BUFFER.format(alloc="memref.alloca", extra=extra)
+    source += "func.func private @g(memref<64xi1>)\n"
+    text = _apply(legalize_for_llvm, source)
+    assert "memref<64xi8>" not in text
+    assert "vector.transfer" not in text
+    assert text.count("memref.store") == 65 and text.count("memref.load") == 17
+
+
+SCALAR_BOOL_BUFFER = """
+func.func @f(%v: vector<i1>) -> i1 {
+  %buf = memref.alloca() alignment = 64 : memref<i1>
+  vector.transfer_write %v, %buf[] : vector<i1>, memref<i1>
+  %r = memref.load %buf[] : memref<i1>
+  return %r : i1
+}
+"""
+
+
+def test_bool_buffers_of_scalar_accesses_stay_i1() -> None:
+    text = _apply(legalize_for_llvm, SCALAR_BOOL_BUFFER)
+    assert "memref<i1>" in text
+    assert "i8" not in text
+    assert "vector.transfer" not in text
+
+
 CONTRACTION = """
 func.func @f(%lhs: vector<{lhs}>, %rhs: vector<{rhs}>, %acc: {acc}) -> {acc} {{
   %r = vector.contract {{
