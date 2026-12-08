@@ -1454,6 +1454,7 @@ def test_stage_dumps(monkeypatch: pytest.MonkeyPatch) -> None:
         "row-results",
         "bool-casts",
         "xegpu-initial",
+        "select-conditions",
         "xegpu-wg",
     ]
 

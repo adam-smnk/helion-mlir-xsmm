@@ -118,6 +118,19 @@ def test_qk_norm_rope_lowers() -> None:
 
 
 @pytest.mark.isolated
+def test_qk_norm_rope_one_head_tiles_lower() -> None:
+    """Regression: with one head per tile the q/k weight choice is a select of
+    vectors on a scalar condition, which reached XeVM as a cast of a one-element
+    vector (``select_conditions``)."""
+    args = [xpu_tensor(16, 40, 2, 64, dtype=BF16), xpu_tensor(16, dtype=torch.int64),
+            xpu_tensor(40960, 2, 64, dtype=BF16), xpu_tensor(2, 64, dtype=BF16), xpu_tensor(2, 64, dtype=BF16),
+            hl.constexpr(32), hl.constexpr(36), hl.constexpr(1e-6)]
+    ir = lower_xpu(_kernel(qk_norm_rope, [1, 1, 64]), args, stop_at="xevm")
+    assert "xegpu." not in ir
+    assert "unrealized_conversion_cast" not in ir.split("gpu.module")[1]
+
+
+@pytest.mark.isolated
 def test_gather_copy_is_still_unsupported() -> None:
     """Limit, kept visible: a gathered row stored unchanged leaves no linalg op
     for the XeGPU stages (``materialize_tile_copies`` takes no rank-reducing
@@ -156,8 +169,8 @@ def test_rope_runs(tokens: int, q: int, kv: int, d: int, block: int) -> None:
 
 @pytest.mark.xpu_runtime
 @pytest.mark.isolated
-@pytest.mark.parametrize("tokens", [1, 16, 128])
-def test_qk_norm_rope_runs(tokens: int) -> None:
+@pytest.mark.parametrize(("tokens", "block"), [(1, 4), (16, 4), (128, 4), (16, 1)])
+def test_qk_norm_rope_runs(tokens: int, block: int) -> None:
     torch.manual_seed(0)
     q, kv, d, eps = 32, 4, 128, 1e-6
     x4 = torch.randn(tokens, q + 2 * kv, 2, d // 2, dtype=BF16, device="xpu")
@@ -169,7 +182,7 @@ def test_qk_norm_rope_runs(tokens: int) -> None:
     w = torch.cat([wq.double().cpu().expand(q, d), wk.double().cpu().expand(kv, d)])
     y = (x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + eps) * w).view(tokens, q + kv, 2, d // 2)
     ref = _rope64(y, positions, cache3, q + kv)
-    _kernel(qk_norm_rope, [1, 4, d // 2])(x4, positions, cache3, wq.view(2, d // 2), wk.view(2, d // 2),
+    _kernel(qk_norm_rope, [1, block, d // 2])(x4, positions, cache3, wq.view(2, d // 2), wk.view(2, d // 2),
                                           hl.constexpr(q), hl.constexpr(q + kv), hl.constexpr(eps))
     torch.xpu.synchronize()
     assert _error(x4[:, : q + kv], ref) < 2**-7

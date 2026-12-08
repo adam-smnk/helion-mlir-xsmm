@@ -62,6 +62,7 @@ from ..mlir_transforms import partial_tiles
 from ..mlir_transforms import xegpu_layouts
 from ..mlir_transforms.exact_trig import restore_exact_trig
 from ..mlir_transforms.forward_tile_copies import forward_tile_copies
+from ..mlir_transforms.select_conditions import broadcast_select_conditions
 from ..mlir_transforms.keep_row_dims import keep_row_dims
 from ..mlir_transforms.legalize_host_ops import HOST_OPS_ERROR
 from ..mlir_transforms.legalize_host_ops import KERNEL_ARGUMENT
@@ -235,6 +236,9 @@ def _stages(
         # A SPIR-V backend abort on bool to float casts: see _BoolCasts.
         ("bool-casts", _BoolCasts()),
         ("xegpu-initial", xegpu.vector_to_xegpu_schedule()),
+        # Selects of vectors on a scalar condition (after the conversion, whose
+        # canonicalization would fold them back): see select_conditions.
+        ("select-conditions", _SelectConditions()),
         ("xegpu-wg", xpu_transforms.annotate_kernels(entry, kernels)),
     ]
     if stop_at != "xegpu-wg":
@@ -342,6 +346,15 @@ class _StoreWriteBack(Stage):
 
         for name in self.names:
             _kernel_func(module, name).walk(visit)
+        return module
+
+
+class _SelectConditions(Stage):
+    """Scalar conditions of vector selects broadcast to the vectors' shape
+    (:mod:`select_conditions`)."""
+
+    def apply(self, module: ir.Module) -> ir.Module:
+        broadcast_select_conditions(module)
         return module
 
 
