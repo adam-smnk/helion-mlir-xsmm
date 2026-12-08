@@ -12,8 +12,6 @@ which ``fold_slice_unit_dims`` and ``fold_loop_unit_dims`` then fold. Pairs that
 merge or split a dim that is not 1, or with a dynamic shape, are left alone.
 """
 
-from __future__ import annotations
-
 from mlir import ir
 from mlir.dialects import ext
 from mlir.dialects import tensor
@@ -109,7 +107,7 @@ class FoldUnitReshapePairsOp(
 
     @staticmethod
     def run(
-        op: FoldUnitReshapePairsOp,
+        op: "FoldUnitReshapePairsOp",
         _rewriter: transform.TransformRewriter,
         _results: transform.TransformResults,
         state: transform.TransformState,
