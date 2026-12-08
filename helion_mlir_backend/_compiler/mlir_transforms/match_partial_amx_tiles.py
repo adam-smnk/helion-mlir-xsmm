@@ -14,7 +14,10 @@ are masked, the whole ones too, and none goes to AMX. So the whole blocks are sp
 
 A rest is padded with zeros to a whole block, as the rewrite takes no smaller one: the
 zeros of K add nothing, and the padded rows and columns of the result are dropped. Rests
-that would be mostly zeros are left as they are.
+that would be mostly zeros are left as they are, except rests of rows alone (whole
+columns and K): there only the few rows of the left operand are padded, and the right
+operand's block is used as it is, while left alone each row would multiply the whole
+block element by element (as a GEMM of one row, or of 17).
 
 Matched: ``linalg.contract`` ops on tensors of static sizes that multiply bf16 operands
 into an f32 accumulator on an AMX target, with the loops and maps ``(m, k, p)``,
@@ -47,8 +50,10 @@ from .utils import payload_ops
 # The loops of the operands' dims, by the elements of K in one step of its loop.
 _DIMS = {1: [[0, 2], [2, 1], [0, 1]], 2: [[0, 2, 3], [2, 1, 3], [0, 1]]}
 
-# A rest is padded if more than 1/4 (1/16 with pairs) of the padded products are its own:
-# below, AMX isn't faster (measured on EMR). Without it, pairs are added one by one.
+# A rest of columns or K (alone or with rows) is padded if more than 1/4 (1/16 with pairs)
+# of the padded products are its own: below, AMX wasn't faster (measured on EMR). Without
+# it, pairs are added one by one. Rests of rows alone are padded whatever their fill
+# (``MatchAmxRestsOp``).
 _MIN_FILL = {1: 4, 2: 16}
 
 
@@ -127,7 +132,10 @@ class MatchAmxRestsOp(HelionTransformDialect.Operation, name="match_amx_rests"):
             if sizes is None:
                 continue
             padded = [-(-s // b) * b for s, b in zip(sizes, block, strict=True)]
-            if padded != sizes and prod(sizes) * _MIN_FILL[pairs] > prod(padded):
+            rows_only = padded[1:] == sizes[1:]
+            if padded != sizes and (
+                rows_only or prod(sizes) * _MIN_FILL[pairs] > prod(padded)
+            ):
                 matched.append(contraction.operation)
         results.set_ops(op.matched, matched)
         return DiagnosedSilenceableFailure.Success
