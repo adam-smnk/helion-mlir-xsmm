@@ -144,6 +144,9 @@ Pipeline:
   - schedule: "helion_transforms.py[gen=copy_overwritten_sources]"
   # A row written to a tile in a buffer of its own must not lose the other rows.
   - schedule: "helion_transforms.py[gen=mark_partial_writes]"
+  # A store's tile taken from its iteration's region again (merging slices made it a
+  # slice of the shared argument): else bufferization copies the region in and back.
+  - schedule: "helion_transforms.py[gen=slice_regions]"
   - include: bufferization.yaml
   # Per-tile scratch (accumulators, staging) on the stack: no malloc/free per tile.
   - schedule: "helion_transforms.py[gen=promote_buffers_to_stack]{max_alloc_size_in_bytes=1048576}"
@@ -156,6 +159,9 @@ Pipeline:
   - pass: canonicalize
   - pass: cse
   - pass: canonicalize
+  # A tensor the grid's iterations share was kept in place, else their stores would be
+  # lost (checked on the buffers, after the cleanup drops bufferization's self-copies).
+  - schedule: "helion_transforms.py[gen=check_programs_in_place]"
   ## Buffers that come out of branches with the strides these agree in: bufferization makes
   ## all of them unknown if one differs, and they're read and copied element by element.
   - schedule: "helion_transforms.py[gen=join_branch_layouts]"

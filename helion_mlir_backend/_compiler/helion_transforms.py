@@ -117,6 +117,28 @@ def hoist_loops() -> ir.Module:
     return schedule
 
 
+def slice_regions() -> ir.Module:
+    """Schedule: a store into a forall iteration's region takes its tile from the
+    region, not from the shared argument (``slice_regions``)."""
+    ht.HelionTransformDialect.load()
+    with schedule_boilerplate() as (schedule, named_seq):
+        ht.slice_regions(lh_transform.match_op(named_seq.bodyTarget, "func.func"))
+        transform.yield_()
+    return schedule
+
+
+def check_programs_in_place() -> ir.Module:
+    """Schedule: fail if bufferization would copy a tensor the top-level grid's
+    iterations share (``check_programs_in_place``)."""
+    ht.HelionTransformDialect.load()
+    with schedule_boilerplate() as (schedule, named_seq):
+        ht.check_programs_in_place(
+            lh_transform.match_op(named_seq.bodyTarget, "func.func")
+        )
+        transform.yield_()
+    return schedule
+
+
 def carried_in_place() -> ir.Module:
     """Schedule: write the values loops carry into their iter_args, not into empties
     (``carried_in_place``). No cleanup: a module it doesn't change stays as it is

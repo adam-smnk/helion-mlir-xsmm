@@ -56,6 +56,7 @@ from .aten_bridge import AtenHelperTable
 from .build_context import BuildContext
 from .lowering import build_phase_body
 from .lowering import lower_node
+from .lowering.loops import PROGRAMS_SHARED
 from .lowering.unsigned_ops import UNSIGNED
 from .support import MLIRBackendError
 from .support import torch_dtype_to_mlir
@@ -119,13 +120,18 @@ class MLIRModuleBuilder:
         config: object,
         env: CompileEnvironment,
         target: MLIRTarget | None = None,
+        *,
+        grid_programs: bool = True,
     ) -> None:
+        """``grid_programs=False`` runs grids that store at positions read from a
+        tensor in order, also on targets that could run them in parallel."""
         self.hf = host_function
         self.config = config
         self.env = env
         self.context = BuildContext(host_function, config, env)
         target = target if target is not None else resolve_target(env.device)
         self.context.loops_over_lanes = target.loops_over_lanes
+        self.context.grid_programs = grid_programs and bool(target.grid_programs)
         self.context.lower_node_callback = functools.partial(lower_node, self.context)
 
     def build(self) -> ir.Module:
@@ -204,7 +210,13 @@ class MLIRModuleBuilder:
         ]
         arg_types += [_scalar_type(scalar) for scalar in scalars]
         arg_attrs = [
-            _arg_attr(ref.name, _role(ref), ref.tensor_param, ref.fake.dtype)
+            _arg_attr(
+                ref.name,
+                _role(ref),
+                ref.tensor_param,
+                ref.fake.dtype,
+                shared=self.context.programs_shared_all.get(ref.name),
+            )
             for ref in refs
         ]
         arg_attrs += [_arg_attr(scalar.host_expr, "scalar", None) for scalar in scalars]
@@ -279,7 +291,12 @@ def _role(ref: TensorRef) -> str:
 
 
 def _arg_attr(
-    name: str, role: str, tensor_param: int | None, dtype: torch.dtype | None = None
+    name: str,
+    role: str,
+    tensor_param: int | None,
+    dtype: torch.dtype | None = None,
+    *,
+    shared: set[int] | None = None,
 ) -> ir.DictAttr:
     """Entry argument metadata: host expression, role, tensor-parameter position, and
     the dtype if it is unsigned (the MLIR type has no sign)."""
@@ -289,6 +306,13 @@ def _arg_attr(
     }
     if dtype in UNSIGNED:
         attrs["helion.dtype"] = ir.StringAttr.get(str(dtype).removeprefix("torch."))
+    if shared is not None:
+        # Shared by a parallel grid's iterations, stored at positions read from a
+        # tensor along these dims: check_programs_in_place checks it.
+        i64 = ir.IntegerType.get_signless(64)
+        attrs[PROGRAMS_SHARED] = ir.ArrayAttr.get(
+            [ir.IntegerAttr.get(i64, dim) for dim in sorted(shared)]
+        )
     if tensor_param is not None:
         attrs["helion.param"] = ir.IntegerAttr.get(
             ir.IntegerType.get_signless(64), tensor_param

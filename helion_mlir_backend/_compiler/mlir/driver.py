@@ -13,6 +13,7 @@ from enum import IntEnum
 from itertools import pairwise
 from itertools import starmap
 import keyword
+import logging
 import operator
 import re
 from typing import TYPE_CHECKING
@@ -25,6 +26,7 @@ import torch
 from .. import call_trace
 from .. import native
 from ..execution import compile_entry
+from ..mlir_transforms.check_programs_in_place import ProgramsCopyError
 from ..targets import resolve_target
 from .analysis.signature import read_order
 from .analysis.signature import scalar_indices
@@ -66,6 +68,9 @@ _warned_spellings: set[tuple[str, str]] = set()
 """``(kernel, key)`` pairs warned about, so a kernel warns once however often it compiles."""
 
 
+log = logging.getLogger(__name__)
+
+
 def warn_misspelt_config_keys(
     kernel: str, config: Config, env: CompileEnvironment
 ) -> None:
@@ -105,27 +110,23 @@ def mlir_compile_config(
     return run
 
 
-def compile_kernel(
+def _build_and_compile(
     hf: HostFunction,
     config: Config,
     env: CompileEnvironment,
+    mlir_target: MLIRTarget,
+    pipeline: str | None,
     *,
-    target: str | None = None,
-    pipeline: str | None = None,
-) -> Callable[..., object]:
-    """A callable with the kernel's own signature and Helion call semantics.
-
-    ``target`` names the device target (default: ``HELION_MLIR_TARGET``, else
-    the one for ``env.device``). ``pipeline`` defaults to the config's
-    ``mlir_pipeline``, then the target's default (``HELION_MLIR_PIPELINE``, else
-    ``opt`` on the CPU). The target's config keys
-    apply to its lowering; other targets ignore them.
-    """
-    mlir_target = resolve_target(env.device, target)
-    if pipeline is None:
-        pipeline = config.get(PIPELINE_CONFIG_KEY)
+    grid_programs: bool,
+) -> tuple[MLIRModuleBuilder, object, dict, CompiledEntry]:
+    """The kernel's module built (grids storing at tensor positions in parallel if
+    ``grid_programs``) and compiled: its builder, host function, sizes and entry."""
+    name = pipeline or mlir_target.default_pipeline()
+    parallel = grid_programs and name in mlir_target.grid_programs
     with compile_lock(), env:
-        builder = MLIRModuleBuilder(hf, config, env, mlir_target)
+        builder = MLIRModuleBuilder(
+            hf, config, env, mlir_target, grid_programs=parallel
+        )
         module = builder.build()
         host_function = build_host_function(
             hf, builder.context.geometry.block_size, config
@@ -150,6 +151,41 @@ def compile_kernel(
             for scalar in builder.context.signature.scalars.values()
         ),
     )
+    return builder, host_function, sizes, entry
+
+
+def compile_kernel(
+    hf: HostFunction,
+    config: Config,
+    env: CompileEnvironment,
+    *,
+    target: str | None = None,
+    pipeline: str | None = None,
+) -> Callable[..., object]:
+    """A callable with the kernel's own signature and Helion call semantics.
+
+    ``target`` names the device target (default: ``HELION_MLIR_TARGET``, else
+    the one for ``env.device``). ``pipeline`` defaults to the config's
+    ``mlir_pipeline``, then the target's default (``HELION_MLIR_PIPELINE``, else
+    ``opt`` on the CPU). The target's config keys
+    apply to its lowering; other targets ignore them.
+    """
+    mlir_target = resolve_target(env.device, target)
+    if pipeline is None:
+        pipeline = config.get(PIPELINE_CONFIG_KEY)
+    try:
+        builder, host_function, sizes, entry = _build_and_compile(
+            hf, config, env, mlir_target, pipeline, grid_programs=True
+        )
+        if builder.context.programs_shared_all:
+            log.debug("%s: the grid runs in parallel", hf.name)
+    except ProgramsCopyError as refusal:
+        # Bufferization copied a tensor a parallel grid's iterations share: in order,
+        # the old lowering (always right for an unordered grid).
+        log.debug("%s: the grid runs in order: %s", hf.name, refusal)
+        builder, host_function, sizes, entry = _build_and_compile(
+            hf, config, env, mlir_target, pipeline, grid_programs=False
+        )
     host_globals = host_function.__globals__
     aliases = host_function._helion_mlir_aliases
     arg_exprs = [

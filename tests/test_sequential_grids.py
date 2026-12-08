@@ -1,6 +1,8 @@
 """Which loops of a grid run in parallel: the leading ones whose iterations own what they
-store. The others run in order, as their iterations may store the same elements. A grid
-that runs on one thread says so: it's right but slow, and nothing else shows it."""
+store, and those that store at positions read from a tensor (Helion's rule: the
+top-level grid's iterations have no order, so they don't store the same elements).
+The others run in order, as their iterations may store the same elements. A grid that
+runs on one thread says so: it's right but slow, and nothing else shows it."""
 
 from __future__ import annotations
 
@@ -126,8 +128,10 @@ def _in_order(x: torch.Tensor) -> dict[helion.Kernel, tuple[list, list]]:
     total = 0.0
     s, c = torch.zeros(rows), torch.zeros(columns)
     below, right, both = x.clone(), x.clone(), x.clone()
-    idx = torch.arange(columns) * 3 % 7
-    put = torch.zeros(rows, 7)
+    idx = (
+        torch.arange(columns) * 3 % 23
+    )  # distinct: the iterations over j have no order
+    put = torch.zeros(rows, 23)
     for i in range(rows):
         for j in range(columns):
             s[i] = s[i] * 0.5 + x[i, j]
@@ -151,7 +155,7 @@ def _in_order(x: torch.Tensor) -> dict[helion.Kernel, tuple[list, list]]:
         down: ([], [below]),
         across: ([], [right]),
         add_transposed: ([], [both]),
-        put_by_column: ([idx, torch.zeros(rows, 7)], [x, idx, put]),
+        put_by_column: ([idx, torch.zeros(rows, 23)], [x, idx, put]),
     }
 
 
@@ -213,10 +217,25 @@ def test_one_iteration_doesnt_warn(caplog: pytest.LogCaptureFixture) -> None:
     assert not warnings_of(caplog)
 
 
-def test_stores_at_tensor_positions_only_inform(
+def test_stores_at_tensor_positions_run_in_parallel(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     caplog.set_level(logging.INFO, LOGGER)
-    generate_mlir(put, [torch.arange(16), torch.randn(16), torch.zeros(40)])
+    args = [torch.arange(16), torch.randn(16), torch.zeros(40)]
+    assert "scf.forall" in str(generate_mlir(put, args))
+    assert not caplog.records
+
+
+def test_in_order_on_request_only_informs(
+    caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``HELION_MLIR_GRID_PROGRAMS=0`` (for A/B checks): in order, as before."""
+    monkeypatch.setenv("HELION_MLIR_GRID_PROGRAMS", "0")
+    caplog.set_level(logging.INFO, LOGGER)
+    fn = helion.kernel(
+        put.fn, backend="mlir", static_shapes=True, config=put.configs[0]
+    )
+    args = [torch.arange(16), torch.randn(16), torch.zeros(40)]
+    assert "scf.forall" not in str(generate_mlir(fn, args))
     assert not warnings_of(caplog)
     assert any("positions read from a tensor" in r.getMessage() for r in caplog.records)

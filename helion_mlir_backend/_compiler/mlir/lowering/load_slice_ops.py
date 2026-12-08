@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING
 
 import helion.language.memory_ops as memory_ops
 from mlir.dialects import arith as arith_d
+from mlir.dialects import linalg as linalg_d
 from mlir.dialects import tensor as tensor_d
 import mlir.ir as ir
 import torch
@@ -60,6 +61,8 @@ def lower_load(ctx: BuildContext, node: torch.fx.Node) -> ir.Value:
     if extra_mask is not None:
         mask = _only_inside(ctx, node, plan, extra_mask)
     loaded = _load_planned(ctx, node, tensor_value, plan, mask)
+    if name is not None and name in ctx.programs_shared:
+        loaded = _own_value(loaded)
     if None in index_nodes:
         loaded = reshape(loaded, _with_new_axes(loaded, index_nodes, plan))
     if mask is None:
@@ -67,6 +70,17 @@ def lower_load(ctx: BuildContext, node: torch.fx.Node) -> ir.Value:
     return call_helper(
         ctx, node, torch.ops.aten.where.ScalarOther, (mask, loaded, 0), {}
     )
+
+
+def _own_value(loaded: ir.Value) -> ir.Value:
+    """A load from a tensor the grid's iterations share, as a value of its own (a
+    load reads values, as Triton's does): a view of the shared region kept across a
+    store into it would make bufferization copy the whole region."""
+    if not isinstance(loaded.type, ir.RankedTensorType):
+        return loaded
+    loaded_type = ir.RankedTensorType(loaded.type)
+    init = emit.empty(emit.sizes(loaded), loaded_type.element_type)
+    return linalg_d.copy(loaded, outs=[init])
 
 
 def _load_planned(
