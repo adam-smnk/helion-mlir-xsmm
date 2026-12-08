@@ -46,6 +46,7 @@ from .pin_transposes import pin_transposes
 from .prefetch_large_gemm import prefetch_large_gemm
 from .reduce_periodic_arguments import reduce_periodic_arguments
 from .schedule_amx_loads import schedule_amx_loads
+from .serial_single_iterations import serial_single_iterations
 from .shield_effects import shield_effects
 from .sink_accumulator_reads import sink_accumulator_reads
 from .sink_copies_into_branches import sink_copies_into_branches
@@ -108,6 +109,7 @@ __all__ = [
     "prefetch_large_gemm",
     "reduce_periodic_arguments",
     "schedule_amx_loads",
+    "serial_single_iterations",
     "shield_effects",
     "sink_accumulator_reads",
     "sink_copies_into_branches",

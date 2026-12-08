@@ -26,6 +26,7 @@ from tests.harness import visits
 from helion_mlir_backend import lower_mlir
 from helion_mlir_backend._compiler.helion_transforms import first_touch_outputs
 from helion_mlir_backend._compiler.helion_transforms import mark_overwritten_args
+from helion_mlir_backend._compiler.helion_transforms import serial_single_iterations
 from helion_mlir_backend._compiler.mlir_transforms import OVERWRITTEN_ATTR_NAME
 from helion_mlir_backend._compiler.mlir_transforms import first_touch
 from helion_mlir_backend._compiler.mlir_transforms.first_touch import MIN_REDUCTION
@@ -1224,3 +1225,35 @@ def test_conditional_store_leaves_unwritten_output_untouched() -> None:
         out = torch.frombuffer(buffer, dtype=torch.float32).view(m, n)
         result = cond_store_kernel(x, torch.zeros(1), out)
         assert bool((result == 0).all())
+
+
+def _versioned(marked: bool = True) -> str:
+    """``_parallel``'s loop over a runtime row count, versioned as
+    serial_single_iterations does (or under an unmarked ``scf.if``)."""
+    source = _parallel().replace("%v: bf16)", "%v: bf16, %n: index)")
+    source = source.replace("to (%c64)", "to (%n)")
+    if marked:
+        with ir.Context(), ir.Location.unknown():
+            module = ir.Module.parse(source)
+            schedule = serial_single_iterations()
+            schedule.body.operations[0].apply(module.operation)
+            return str(module)
+    return source.replace(
+        "  omp.parallel {",
+        "  %t = arith.constant true\n  scf.if %t {\n  omp.parallel {",
+    ).replace("    omp.terminator\n  }\n", "    omp.terminator\n  }\n  }\n")
+
+
+def test_first_touch_outputs_sees_through_serial_versioning() -> None:
+    # The parallel copy touches the pages first; the serial copy's one thread
+    # writes them all anyway.
+    text = _apply(first_touch_outputs, _versioned())
+    assert MARK not in text and text.count(TOUCH) == 1
+    then, serial = text.split("} else {")
+    assert TOUCH in then and then.index(TOUCH) < then.index("memref.store")
+    assert TOUCH not in serial and "memref.store" in serial
+
+
+def test_first_touch_outputs_leaves_other_branches() -> None:
+    text = _apply(first_touch_outputs, _versioned(marked=False))
+    assert TOUCH not in text and MARK not in text

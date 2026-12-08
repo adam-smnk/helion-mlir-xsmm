@@ -147,6 +147,21 @@ def is_strided(side: ir.Type) -> bool:
     ) or side.affine_map == ir.AffineMap.get_identity(side.rank)
 
 
+def static_bytes(memref_type: ir.MemRefType) -> int:
+    """The bytes of a memref of static shape, its elements vectors too (as
+    ``convert-vector-to-scf`` allocates them); an element narrower than a byte
+    takes one (:func:`bits`)."""
+    count = 1
+    for size in memref_type.shape:
+        count *= size
+    element = memref_type.element_type
+    if isinstance(element, ir.VectorType):
+        for size in element.shape:
+            count *= size
+        element = element.element_type
+    return count * max(1, bits(element) // 8)
+
+
 def bits(element_type: ir.Type) -> int:
     if isinstance(element_type, (ir.FloatType, ir.IntegerType)):
         return element_type.width
