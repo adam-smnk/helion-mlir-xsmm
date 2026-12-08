@@ -241,7 +241,7 @@ def _stages(
         ("row-results", _KeepRowDims()),
         # A SPIR-V backend abort on bool to float casts: see _BoolCasts.
         ("bool-casts", _BoolCasts()),
-        ("xegpu-initial", xegpu.vector_to_xegpu_schedule()),
+        ("xegpu-initial", _VectorToXeGPU()),
         # Selects of vectors on a scalar condition (after the conversion, whose
         # canonicalization would fold them back): see select_conditions.
         ("select-conditions", _SelectConditions()),
@@ -362,6 +362,41 @@ class _SelectConditions(Stage):
     def apply(self, module: ir.Module) -> ir.Module:
         broadcast_select_conditions(module)
         return module
+
+
+_XEGPU_ANCHORS = frozenset(
+    {
+        "linalg.matmul",
+        "linalg.generic",
+        "vector.contract",
+        "vector.transfer_read",
+        "vector.transfer_write",
+    }
+)
+"""The ops lighthouse's ``vector_to_xegpu_schedule`` finds its module by."""
+
+
+class _VectorToXeGPU(Stage):
+    """Lighthouse's vector-to-XeGPU conversion, skipped for a module with none of the
+    ops it finds the module by (:data:`_XEGPU_ANCHORS`): kernels of scalar loads and
+    stores only (a token id stored at a position read from a tensor) have nothing to
+    convert, and the schedule fails on them with "requires exactly one target handle"
+    (reproducer ``lighthouse-vector-to-xegpu-empty``). A workaround: remove it once
+    the schedule takes such a module."""
+
+    def apply(self, module: ir.Module) -> ir.Module:
+        found = False
+
+        def visit(op: ir.Operation) -> ir.WalkResult:
+            nonlocal found
+            found = op.name in _XEGPU_ANCHORS
+            return ir.WalkResult.INTERRUPT if found else ir.WalkResult.ADVANCE
+
+        module.operation.walk(visit)
+        if not found:
+            return module
+        schedule = xegpu.vector_to_xegpu_schedule()
+        return TransformStage(schedule, module.context).apply(module)
 
 
 class _BoolCasts(Stage):

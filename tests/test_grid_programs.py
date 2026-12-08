@@ -241,7 +241,7 @@ def test_the_scalar_pipeline_keeps_the_order() -> None:
 
 
 def test_targets_without_grid_programs_keep_the_order() -> None:
-    """A target whose bufferization the in-place check doesn't cover (XPU)."""
+    """A target whose pipelines don't run such grids in parallel."""
     x, cu, out = varlen_inputs(5)
     with mock.patch.object(CpuTarget, "grid_programs", ()):
         kernel = compiled(varlen_rows, 1, 8)
