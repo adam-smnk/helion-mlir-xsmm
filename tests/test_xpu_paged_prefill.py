@@ -23,20 +23,20 @@ NEG = -3.4028234663852886e38
 
 
 def prefill(q4, kc, vc, bt, tile_req, tile_pos, out4, bias, scale: hl.constexpr):  # noqa: ANN001, ANN201
-    _, rows, hq, d = q4.shape
+    nt, rows, hq, d = q4.shape
     hkv = kc.size(2)
     hl.specialize(rows)
     hl.specialize(d)
     hl.specialize(hq)
     hl.specialize(hkv)
-    for tq, h in hl.grid([q4.size(0), hq]):
-        r = tile_req[tq]
-        p0 = tile_pos[tq]
-        kvh = h // (hq // hkv)
-        qt = q4[tq, :, h, :]
-        m = hl.full([rows], -3.4028234663852886e38, dtype=F32)
-        s_sum = hl.zeros([rows], dtype=F32)
-        acc = hl.zeros([rows, d], dtype=F32)
+    for tq, tm, th in hl.tile([nt, rows, hq]):
+        r = tile_req[tq.begin]
+        p0 = tile_pos[tq.begin]
+        kvh = th.begin // (hq // hkv)
+        qt = q4[tq.begin, tm, th.begin, :]
+        m = hl.full([tm], -3.4028234663852886e38, dtype=F32)
+        s_sum = hl.zeros([tm], dtype=F32)
+        acc = hl.zeros([tm, d], dtype=F32)
         for j in hl.grid(0, p0, 64):
             blk = bt[r, j // 64]
             k = kc[blk, :, kvh, :]
@@ -53,16 +53,15 @@ def prefill(q4, kc, vc, bt, tile_req, tile_pos, out4, bias, scale: hl.constexpr)
             k = kc[blk, :, kvh, :]
             v = vc[blk, :, kvh, :]
             s = hl.dot(qt, k.T, out_dtype=F32) * scale
-            s = s + bias[:, (j - p0) // 64, :]
+            s = s + bias[tm, (j - p0) // 64, :]
             new_m = torch.maximum(m, s.amax(-1))
             p = torch.exp(s - new_m[:, None])
             alpha = torch.exp(m - new_m)
             s_sum = s_sum * alpha + p.sum(-1)
             acc = acc * alpha[:, None] + hl.dot(p.to(v.dtype), v, out_dtype=F32)
             m = new_m
-        out4[tq, :, h, :] = (acc / s_sum[:, None]).to(out4.dtype)
+        out4[tq.begin, tm, th.begin, :] = (acc / s_sum[:, None]).to(out4.dtype)
     return out4
-
 
 SHAPES = {"d64": (32, 8, 64), "d128": (64, 8, 128), "g16": (64, 4, 128)}
 QLENS, PREFIX = [256, 128], [0, 128]
@@ -71,7 +70,7 @@ QLENS, PREFIX = [256, 128], [0, 128]
 
 def _kernel() -> helion.Kernel:
     return helion.kernel(
-        backend="mlir", static_shapes=True, config=helion.Config(block_sizes=[])
+        backend="mlir", static_shapes=True, config=helion.Config(block_sizes=[1, 128, 1])
     )(prefill)
 
 
