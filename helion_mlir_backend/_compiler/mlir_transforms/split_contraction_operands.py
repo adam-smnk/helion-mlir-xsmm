@@ -18,7 +18,12 @@ raising: a ``x[:, None, :]`` is read at a constant 0), whose body is exactly
 
 (``arith.mulf``+``arith.addf`` or ``arith.muli``+``arith.addi``, either operand
 order), each chain a run of single-use, single-operand, region-free ``arith``
-and ``math`` ops (possibly none).
+and ``math`` ops (possibly none). An operand's chain may also be a graph of such ops
+(of any number of operands, e.g. the bit operations of an fp8 decode, or a scale by a
+constant): region-free ``arith``/``math`` ops of one result that read the operand's
+block argument, each other, values from outside the body or ``arith.constant``s of
+the body, and whose results are read only by each other and, for the last one, the
+multiply.
 
 Product, accumulator and result: a ``negf`` or ``absf`` next to a float product
 moves to its operands, exactly: ``-(a * b) = (-a) * b`` and ``|a * b| = |a| * |b|``,
@@ -121,6 +126,73 @@ def _chain(value: ir.Value) -> tuple[list[ir.Operation], ir.Value]:
     return chain, value
 
 
+def _operand_ops(value: ir.Value) -> tuple[list[ir.Operation], ir.Value] | None:
+    """The ops that compute ``value`` from one block argument (a chain, or a graph as
+    the module docstring says), the last one first and every op after its users, and
+    that argument; ``None`` if they read another block argument or are read
+    elsewhere."""
+    chain, read = _chain(value)
+    root = _defining_op(value)
+    if isinstance(read, ir.BlockArgument) or root is None:
+        # A chain (or none): the argument it reads is read once.
+        return (chain, read) if _single_use(read) else None
+    order: list[ir.Operation] = []
+    seen: set[ir.Operation] = set()
+    arguments: set = set()
+
+    def visit(op: ir.Operation) -> bool:
+        if op in seen:
+            return True
+        seen.add(op)
+        if not (
+            op.name.startswith(_CHAIN_DIALECTS)
+            and len(op.results) == 1
+            and len(op.regions) == 0
+        ):
+            return False
+        if op.name != "arith.constant":
+            for operand in op.operands:
+                if isinstance(operand, ir.BlockArgument):
+                    if operand.owner != root.block:
+                        continue  # from outside the body
+                    arguments.add(operand.arg_number)
+                    continue
+                producer = _defining_op(operand)
+                if producer is None or producer.block != root.block:
+                    continue  # from outside the body
+                if not visit(producer):
+                    return False
+        order.append(op)
+        return True
+
+    if not visit(root) or len(arguments) != 1:
+        return None
+    (number,) = arguments
+    argument = root.block.arguments[number]
+    inside = set(order)
+    # Read only by each other (and the root by the multiply). A body constant may
+    # be read elsewhere too (one CSE'd scale of both operands): it is cloned
+    # wherever the graph goes.
+    for op in order:
+        users = [use.owner for use in op.results[0].uses]
+        if op == root:
+            if len(users) != 1:
+                return None
+        elif op.name != "arith.constant" and not all(
+            _as_operation(user) in inside for user in users
+        ):
+            return None
+    if not all(_as_operation(use.owner) in inside for use in argument.uses):
+        return None
+    return list(reversed(order)), argument
+
+
+def _as_operation(owner: object) -> ir.Operation | None:
+    if isinstance(owner, ir.OpView):
+        return owner.operation
+    return owner if isinstance(owner, ir.Operation) else None
+
+
 class _Loops(NamedTuple):
     """The loops of a generic as folding its unit dims leaves them."""
 
@@ -187,17 +259,20 @@ def _matches(generic: linalg.GenericOp) -> _Body | None:
         return None
     chains = {}
     for operand in mul.operands:
-        chain, read = _chain(operand)
+        found = _operand_ops(operand)
+        if found is None:
+            return None
+        chain, read = found
         if (
             not isinstance(read, ir.BlockArgument)
             or read.owner != block
             or read.arg_number > 1
-            or not _single_use(read)
         ):
             return None
         chains[read.arg_number] = chain
     unary = [*chains.values(), product, accumulator, result]
-    if len(chains) != 2 or len(ops) != sum(map(len, unary)) + 3:
+    # A constant both operand graphs read counts once.
+    if len(chains) != 2 or len(ops) != len({op for c in unary for op in c}) + 3:
         return None
     return _Body(chains, mul, product, accumulator, result)
 
@@ -259,13 +334,24 @@ def _size(value: ir.Value, dim: int) -> int | tuple[ir.Value, int]:
     return (value, dim) if shape.is_dynamic_dim(dim) else shape.shape[dim]
 
 
-def _cloned(chain: list[ir.Operation], value: ir.Value) -> ir.Value:
-    """The result of ``chain`` on ``value``, at the insertion point."""
+def _cloned(
+    chain: list[ir.Operation], value: ir.Value, source: ir.Value | None = None
+) -> ir.Value:
+    """The result of ``chain`` (ops the last one first) on ``value`` in place of
+    ``source`` (by default what the first op reads), at the insertion point; a
+    chain that is a graph reads ``source`` and values from outside the body."""
+    if not chain:
+        return value
+    if source is None:
+        source = chain[-1].operands[0]
+    values = {source: value}
     for op in reversed(chain):
         clone = op.clone()
-        clone.operands[0] = value
-        value = clone.results[0]
-    return value
+        for position, operand in enumerate(op.operands):
+            if operand in values:
+                clone.operands[position] = values[operand]
+        values[op.results[0]] = clone.results[0]
+    return values[chain[0].results[0]]
 
 
 def _split(
@@ -277,8 +363,11 @@ def _split(
     moved = chain[len(_kept(chain)) :] if keep else chain
     if not moved:
         return
+    argument = generic.regions[0].blocks[0].arguments[number]
+    # What the contraction reads once ``moved`` is split: the kept cast's operand.
+    last = chain[0].operands[0] if keep and _kept(chain) else chain[0].results[0]
     source = generic.inputs[number]
-    element_type = moved[0].results[0].type
+    element_type = last.type
     rank = ir.RankedTensorType(source.type).rank
     with generic.location:
         identity = ir.AffineMap.get_identity(rank)
@@ -286,14 +375,15 @@ def _split(
     computed = _elementwise(generic, [source], [identity], sizes, element_type)
     body = computed.regions[0].blocks[0]
     with ir.InsertionPoint(body), generic.location:
-        linalg.YieldOp([_cloned(moved, body.arguments[0])])
+        linalg.YieldOp([_cloned(moved, body.arguments[0], argument)])
     generic.operation.operands[number] = computed.result
-    argument = generic.regions[0].blocks[0].arguments[number]
     argument.set_type(element_type)
-    # The kept cast (or the multiply) reads the argument; the rest is dead.
-    moved[0].results[0].replace_all_uses_with(argument)
+    # The kept cast (or the multiply) reads the argument; the rest is dead, but
+    # for a constant the other operand's graph still reads.
+    last.replace_all_uses_with(argument)
     for op in moved:
-        op.erase()
+        if not list(op.results[0].uses):
+            op.erase()
 
 
 def _move_to_operand(op: ir.Operation, mul: ir.Operation, number: int) -> None:
@@ -324,7 +414,9 @@ def _move_signs(generic: linalg.GenericOp, body: _Body) -> None:
                 sum(isinstance(expr, ir.AffineDimExpr) for expr in map_.results)
                 for map_ in maps
             ]
-            first, second = (reads[_chain(v)[1].arg_number] for v in body.mul.operands)
+            first, second = (
+                reads[_operand_ops(v)[1].arg_number] for v in body.mul.operands
+            )
             numbers = [int(second < first)]
         else:
             return
@@ -374,8 +466,10 @@ def _split_product(generic: linalg.GenericOp, body: _Body) -> None:
     with ir.InsertionPoint(block), generic.location:
         operands = []
         for operand in body.mul.operands:
-            chain, argument = _chain(operand)
-            operands.append(_cloned(chain, block.arguments[argument.arg_number]))
+            chain, argument = _operand_ops(operand)
+            operands.append(
+                _cloned(chain, block.arguments[argument.arg_number], argument)
+            )
         mul = body.mul.clone()
         for position, operand in enumerate(operands):
             mul.operands[position] = operand
