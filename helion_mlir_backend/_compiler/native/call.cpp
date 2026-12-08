@@ -8,6 +8,12 @@
 // PreparedRun: a KernelRun with its other arguments bound
 // (driver.prepared_call).
 //
+// Runtime sizes: an entry argument's dim of size -1 has a symbol; a call binds
+// each symbol to the size of the first argument that has it, and every other
+// argument with that symbol must agree (driver._check_sizes). Such arguments
+// are contiguous, of sizes above 0 (empty tensors take the general path), and
+// the descriptors get the call's sizes.
+//
 // A check that fails makes the caller take the unchanged general path: these
 // objects never raise for an argument they cannot take.
 
@@ -25,6 +31,7 @@
 #include <torch/csrc/Exceptions.h>
 #include <torch/csrc/autograd/python_variable.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <vector>
 
@@ -118,10 +125,13 @@ bool read_dtype(PyObject* obj, at::ScalarType& out) {
 }
 
 // A plain tensor of exactly these dtype, sizes and strides, its data aligned;
-// its data pointer in ``ptr``. A tensor whose metadata cannot be read (a c10
+// its data pointer in ``ptr``. A size of -1 in ``sizes`` takes any size above
+// 0; the tensor must then be contiguous (``strides`` unused), and ``actual``,
+// if given, gets its sizes. A tensor whose metadata cannot be read (a c10
 // error) does not match.
 bool tensor_matches(const at::Tensor& t, at::ScalarType dtype, const Ints& sizes,
-                    const Ints& strides, int64_t alignment, int64_t& ptr) {
+                    const Ints& strides, int64_t alignment, int64_t& ptr,
+                    Ints* actual = nullptr) {
   try {
     if (!t.defined() || (t.key_set() | kPlainCpu) != kPlainCpu ||
         t.layout() != at::kStrided || !t.has_storage() || t.scalar_type() != dtype)
@@ -133,9 +143,20 @@ bool tensor_matches(const at::Tensor& t, at::ScalarType dtype, const Ints& sizes
     if (t_sizes.size() != sizes.size()) return false;
     // A size-1 dim's stride addresses nothing (torch's contiguity ignores it
     // too, e.g. ``x.transpose(1, 2)`` of a ``[b, n, 1]`` tensor).
-    for (size_t i = 0; i < sizes.size(); ++i)
-      if (t_sizes[i] != sizes[i] || (t_strides[i] != strides[i] && sizes[i] != 1))
-        return false;
+    if (std::find(sizes.begin(), sizes.end(), -1) != sizes.end()) {
+      Ints own(t_sizes.begin(), t_sizes.end());
+      for (size_t i = 0; i < sizes.size(); ++i)
+        if (sizes[i] == -1 ? own[i] <= 0 : own[i] != sizes[i]) return false;
+      const Ints contiguous = contiguous_strides(own);
+      for (size_t i = 0; i < sizes.size(); ++i)
+        if (t_strides[i] != contiguous[i] && own[i] != 1) return false;
+      if (actual) *actual = std::move(own);
+    } else {
+      for (size_t i = 0; i < sizes.size(); ++i)
+        if (t_sizes[i] != sizes[i] || (t_strides[i] != strides[i] && sizes[i] != 1))
+          return false;
+      if (actual) *actual = sizes;
+    }
     if (t.is_neg() || t.is_conj()) return false;
     ptr = reinterpret_cast<int64_t>(t.data_ptr());
     return ptr != 0 && (alignment <= 1 || ptr % alignment == 0);
@@ -155,9 +176,12 @@ bool initialized(const void* field, const char* type) {
 
 struct ArgSpec {
   at::ScalarType dtype;
-  Ints sizes, strides;
-  int64_t nbytes;
+  Ints sizes, strides;  // sizes: -1 at a runtime dim (strides then per call)
+  Ints syms;            // per dim: its symbol, -1 for a static size
+  int64_t nbytes;       // static specs only
   bool inout;
+  bool dynamic;
+  bool scalar;          // an int64 runtime scalar: the value of syms[0]
 };
 
 struct EntryCall {
@@ -167,30 +191,87 @@ struct EntryCall {
   std::vector<ArgSpec>* specs;
   Ints* words;                 // descriptor template: sizes and strides set
   std::vector<size_t>* slots;  // start of each descriptor in words
+  int nsyms;                   // symbols of runtime sizes; 0: a static entry
 };
+
+// The sizes of entry argument ``spec`` for the bound symbol values.
+Ints spec_sizes(const ArgSpec& spec, const Ints& symvals) {
+  if (spec.scalar) return Ints{symvals[spec.syms[0]]};
+  Ints sizes(spec.sizes);
+  for (size_t d = 0; d < sizes.size(); ++d)
+    if (spec.syms[d] >= 0) sizes[d] = symvals[spec.syms[d]];
+  return sizes;
+}
+
+// Binds symbol ``sym`` to ``value`` or checks it against its binding.
+bool bind_symbol(Ints& symvals, int64_t sym, int64_t value) {
+  if (value <= 0) return false;
+  if (symvals[sym] < 0) symvals[sym] = value;
+  return symvals[sym] == value;
+}
 
 PyTypeObject EntryCallType = {PyVarObject_HEAD_INIT(nullptr, 0)};
 
 // Checks the pointers for aliasing (no inout overlaps another argument),
-// fills the descriptors and calls the entry without the GIL.
-bool call_entry(EntryCall* self, const Ints& pointers) {
+// fills the descriptors and calls the entry without the GIL. ``sizes``: each
+// argument's sizes in this call (an entry with runtime sizes), else nullptr.
+bool call_entry(EntryCall* self, const Ints& pointers,
+                const std::vector<Ints>* sizes = nullptr) {
   const auto& specs = *self->specs;
   const size_t n = specs.size();
-  for (size_t i = 0; i < n; ++i) {
-    if (!specs[i].inout) continue;
-    const int64_t start = pointers[i], end = start + specs[i].nbytes;
-    for (size_t j = 0; j < n; ++j)
-      if (j != i && pointers[j] < end && start < pointers[j] + specs[j].nbytes)
-        return false;
-  }
   Ints words(*self->words);
   const size_t descriptors = words.size() - 2 * n;
   const auto base = reinterpret_cast<int64_t>(words.data());
-  for (size_t i = 0; i < n; ++i) {
-    const size_t slot = (*self->slots)[i];
-    words[slot] = words[slot + 1] = pointers[i];
-    words[descriptors + i] = base + 8 * static_cast<int64_t>(slot);
-    words[descriptors + n + i] = base + 8 * static_cast<int64_t>(descriptors + i);
+  if (!sizes) {
+    // A static entry: no runtime sizes or scalars (the path as it was
+    // before runtime sizes, no per-call allocation but the words).
+    for (size_t i = 0; i < n; ++i) {
+      if (!specs[i].inout) continue;
+      const int64_t start = pointers[i], end = start + specs[i].nbytes;
+      for (size_t j = 0; j < n; ++j)
+        if (j != i && pointers[j] < end && start < pointers[j] + specs[j].nbytes)
+          return false;
+    }
+    for (size_t i = 0; i < n; ++i) {
+      const size_t slot = (*self->slots)[i];
+      words[slot] = words[slot + 1] = pointers[i];
+      words[descriptors + i] = base + 8 * static_cast<int64_t>(slot);
+      words[descriptors + n + i] = base + 8 * static_cast<int64_t>(descriptors + i);
+    }
+  } else {
+    Ints nbytes(n);
+    for (size_t i = 0; i < n; ++i)
+      nbytes[i] = specs[i].scalar ? 0
+          : static_cast<int64_t>(c10::elementSize(specs[i].dtype)) * numel((*sizes)[i]);
+    for (size_t i = 0; i < n; ++i) {
+      if (!specs[i].inout || specs[i].scalar) continue;
+      const int64_t start = pointers[i], end = start + nbytes[i];
+      for (size_t j = 0; j < n; ++j)
+        if (j != i && !specs[j].scalar && pointers[j] < end && start < pointers[j] + nbytes[j])
+          return false;
+    }
+    for (size_t i = 0; i < n; ++i) {
+      const size_t slot = (*self->slots)[i];
+      if (specs[i].scalar) {
+        // The packed argument points at the value (its descriptor's first word).
+        words[slot] = (*sizes)[i][0];
+        words[descriptors + i] = 0;
+        words[descriptors + n + i] = base + 8 * static_cast<int64_t>(slot);
+        continue;
+      }
+      words[slot] = words[slot + 1] = pointers[i];
+      if (specs[i].dynamic) {
+        const Ints& own = (*sizes)[i];
+        const Ints strides = contiguous_strides(own);
+        const size_t rank = own.size();
+        for (size_t d = 0; d < rank; ++d) {
+          words[slot + 3 + d] = own[d];
+          words[slot + 3 + rank + d] = strides[d];
+        }
+      }
+      words[descriptors + i] = base + 8 * static_cast<int64_t>(slot);
+      words[descriptors + n + i] = base + 8 * static_cast<int64_t>(descriptors + i);
+    }
   }
   void** packed = reinterpret_cast<void**>(words.data() + descriptors + n);
   EntryFunc func = self->func;
@@ -200,12 +281,16 @@ bool call_entry(EntryCall* self, const Ints& pointers) {
   return true;
 }
 
-// EntryCall(address, [(sizes, dtype, inout), ...], alignment)
+// EntryCall(address, [(sizes, dtype, inout), ...], alignment[, symbols]):
+// symbols, per argument, per dim the symbol of a runtime size (-1 in sizes)
+// or -1 (static), the symbols numbered from 0.
 int EntryCall_init(EntryCall* self, PyObject* args, PyObject*) {
   unsigned long long address;
   PyObject* spec_list;
   long long alignment;
-  if (!PyArg_ParseTuple(args, "KOL", &address, &spec_list, &alignment)) return -1;
+  PyObject* sym_list = nullptr;
+  if (!PyArg_ParseTuple(args, "KOL|O", &address, &spec_list, &alignment, &sym_list))
+    return -1;
   if (self->specs) {
     PyErr_SetString(PyExc_RuntimeError, "EntryCall is already initialized");
     return -1;
@@ -219,18 +304,54 @@ int EntryCall_init(EntryCall* self, PyObject* args, PyObject*) {
   std::vector<size_t> slots;
   PyObject* fast = PySequence_Fast(spec_list, "specs must be a sequence");
   if (!fast) return -1;
+  PyObject* fast_syms =
+      sym_list && sym_list != Py_None ? PySequence_Fast(sym_list, "symbols") : nullptr;
+  if (sym_list && sym_list != Py_None && !fast_syms) {
+    Py_DECREF(fast);
+    return -1;
+  }
+  int nsyms = 0;
   for (Py_ssize_t i = 0; i < PySequence_Fast_GET_SIZE(fast); ++i) {
     PyObject *sizes, *dtype;
     int inout;
     ArgSpec spec;
-    if (!PyArg_ParseTuple(PySequence_Fast_GET_ITEM(fast, i), "OOp", &sizes, &dtype,
-                          &inout) ||
-        !read_ints(sizes, spec.sizes) || !read_dtype(dtype, spec.dtype)) {
+    bool ok = PyArg_ParseTuple(PySequence_Fast_GET_ITEM(fast, i), "OOp", &sizes, &dtype,
+                               &inout) &&
+        read_ints(sizes, spec.sizes) && read_dtype(dtype, spec.dtype);
+    if (ok && fast_syms) {
+      ok = i < PySequence_Fast_GET_SIZE(fast_syms) &&
+          read_ints(PySequence_Fast_GET_ITEM(fast_syms, i), spec.syms);
+    } else if (ok) {
+      spec.syms.assign(spec.sizes.size(), -1);
+    }
+    spec.dynamic = false;
+    // An int64 runtime scalar: sizes () and one symbol, its value.
+    spec.scalar = ok && spec.sizes.empty() && spec.syms.size() == 1 && spec.syms[0] >= 0 &&
+        spec.dtype == at::kLong && !inout;
+    if (spec.scalar) {
+      nsyms = std::max(nsyms, static_cast<int>(spec.syms[0]) + 1);
+      spec.dynamic = true;
+    }
+    for (size_t d = 0; ok && !spec.scalar && d < spec.sizes.size(); ++d) {
+      // A runtime size has a symbol; a static one has none.
+      ok = spec.syms.size() == spec.sizes.size() &&
+          (spec.sizes[d] == -1) == (spec.syms[d] >= 0) && spec.sizes[d] >= -1;
+      if (ok && spec.syms[d] >= 0) {
+        spec.dynamic = true;
+        nsyms = std::max(nsyms, static_cast<int>(spec.syms[d]) + 1);
+      }
+    }
+    if (ok && !spec.scalar && spec.syms.size() != spec.sizes.size()) ok = false;
+    if (!ok) {
+      if (!PyErr_Occurred()) PyErr_SetString(PyExc_ValueError, "EntryCall: bad sizes or symbols");
       Py_DECREF(fast);
+      Py_XDECREF(fast_syms);
       return -1;
     }
     spec.strides = contiguous_strides(spec.sizes);
-    spec.nbytes = static_cast<int64_t>(c10::elementSize(spec.dtype)) * numel(spec.sizes);
+    spec.nbytes = spec.dynamic
+        ? -1
+        : static_cast<int64_t>(c10::elementSize(spec.dtype)) * numel(spec.sizes);
     spec.inout = inout;
     slots.push_back(words.size());
     words.insert(words.end(), {0, 0, 0});
@@ -239,9 +360,11 @@ int EntryCall_init(EntryCall* self, PyObject* args, PyObject*) {
     specs.push_back(std::move(spec));
   }
   Py_DECREF(fast);
+  Py_XDECREF(fast_syms);
   words.resize(words.size() + 2 * specs.size(), 0);
   self->func = reinterpret_cast<EntryFunc>(address);
   self->alignment = alignment;
+  self->nsyms = nsyms;
   self->specs = new std::vector<ArgSpec>(std::move(specs));
   self->words = new Ints(std::move(words));
   self->slots = new std::vector<size_t>(std::move(slots));
@@ -259,7 +382,7 @@ void EntryCall_dealloc(EntryCall* self) {
 PyObject* EntryCall_call(EntryCall* self, PyObject* values) {
   HANDLE_TH_ERRORS
   if (!initialized(self->specs, "EntryCall")) return nullptr;
-  if (!g_enabled) Py_RETURN_FALSE;
+  if (!g_enabled || self->nsyms) Py_RETURN_FALSE;
   PyObject* fast = PySequence_Fast(values, "values must be a sequence");
   if (!fast) return nullptr;
   const auto& specs = *self->specs;
@@ -279,6 +402,36 @@ PyObject* EntryCall_call(EntryCall* self, PyObject* values) {
   END_HANDLE_TH_ERRORS
 }
 
+PyObject* EntryCall_dynamic_sizes(EntryCall* self, void*) {
+  if (!initialized(self->specs, "EntryCall")) return nullptr;
+  return PyBool_FromLong(self->nsyms > 0);
+}
+
+// symbols -> per argument, per dim: the symbol of a runtime size, else -1.
+PyObject* EntryCall_symbols(EntryCall* self, void*) {
+  if (!initialized(self->specs, "EntryCall")) return nullptr;
+  const auto& specs = *self->specs;
+  PyObject* out = PyList_New(static_cast<Py_ssize_t>(specs.size()));
+  for (size_t i = 0; out && i < specs.size(); ++i) {
+    PyObject* row = PyTuple_New(static_cast<Py_ssize_t>(specs[i].syms.size()));
+    for (size_t d = 0; row && d < specs[i].syms.size(); ++d)
+      PyTuple_SET_ITEM(row, static_cast<Py_ssize_t>(d), PyLong_FromLongLong(specs[i].syms[d]));
+    if (!row) {
+      Py_DECREF(out);
+      return nullptr;
+    }
+    PyList_SET_ITEM(out, static_cast<Py_ssize_t>(i), row);
+  }
+  return out;
+}
+
+PyGetSetDef EntryCall_getset[] = {
+    {"dynamic_sizes", reinterpret_cast<getter>(EntryCall_dynamic_sizes), nullptr,
+     "the entry has runtime sizes", nullptr},
+    {"symbols", reinterpret_cast<getter>(EntryCall_symbols), nullptr,
+     "per argument, per dim the symbol of a runtime size or -1", nullptr},
+    {nullptr, nullptr, nullptr, nullptr, nullptr}};
+
 PyMethodDef EntryCall_methods[] = {
     {"call", reinterpret_cast<PyCFunction>(EntryCall_call), METH_O,
      "call(values) -> bool: run the entry if every value is a tensor it takes as is"},
@@ -293,7 +446,8 @@ PyMethodDef EntryCall_methods[] = {
 // a function compared by its code (==) and its closure cells' contents (each by
 // identity, or as kEqual / kConstExpr), as Helion keys it.
 enum Kind { kTensor = 0, kIdentity = 1, kEqual = 2, kConstExpr = 3, kFunction = 4 };
-enum Source { kParam = 0, kFresh = 1 };                // entry arguments, result
+// kSymbol: an entry's runtime scalar that is a runtime size (index -1).
+enum Source { kParam = 0, kFresh = 1, kSymbol = 2 };  // entry arguments, result
 
 struct Param {
   int kind;
@@ -346,7 +500,8 @@ int same_function(const Param& p, PyObject* fn) {
 
 struct Fresh {
   at::ScalarType dtype;
-  Ints sizes;
+  Ints sizes;  // -1 at a runtime size: the value of its symbol
+  Ints syms;   // per dim: that symbol, else -1
 };
 
 struct Plan {
@@ -378,6 +533,7 @@ struct KernelRun {
   PyObject* hooks;    // (target type, base prepare_call, base finish_call)
   Plan* plan;
   int state;
+  bool retry;  // set by the planner (retry()): no plan now, plan on a later call
   unsigned long long native_calls;  // calls that ran natively (tests, profiling)
   unsigned long long refusals[kRefusalKinds];  // refused calls, per check
   int last_refusal, last_refusal_index;        // the latest; kind -1: none yet
@@ -498,6 +654,113 @@ void note_refusal(KernelRun* self, int refusal, int index) {
   self->last_refusal_index = index;
 }
 
+// The sizes ``pattern`` (-1: any) with its -1 set from ``count`` elements;
+// false if it has more than one -1 or ``count`` doesn't fit.
+bool infer_size(Ints& pattern, int64_t count) {
+  int64_t known = 1;
+  int open = -1;
+  for (size_t d = 0; d < pattern.size(); ++d) {
+    if (pattern[d] != -1) {
+      known *= pattern[d];
+    } else if (open >= 0) {
+      return false;
+    } else {
+      open = static_cast<int>(d);
+    }
+  }
+  if (open < 0) return known == count;
+  if (known <= 0 || count % known || count / known <= 0) return false;
+  pattern[open] = count / known;
+  return true;
+}
+
+// run_plan for an entry with runtime sizes, after check_arguments: binds the
+// symbols from the arguments, allocates the fresh tensors of the call's sizes
+// and calls the entry with them (see call_entry).
+PyObject* run_dynamic_plan(KernelRun* self, PyObject* const* args,
+                           const std::vector<View>* views, const Ints* result_sizes,
+                           bool& fallback) {
+  const Plan* plan = self->plan;
+  EntryCall* entry = reinterpret_cast<EntryCall*>(self->entry);
+  const auto& specs = *entry->specs;
+  const auto& r = plan->result;
+  const bool reshaped = result_sizes && r.first == kFresh;
+  const size_t n = specs.size();
+  auto refuse = [&](int refusal, size_t i) -> PyObject* {
+    note_refusal(self, refusal, static_cast<int>(i));
+    return nullptr;
+  };
+  Ints symvals(entry->nsyms, -1);
+  for (size_t i = 0; i < n; ++i) {
+    const auto& s = plan->sources[i];
+    const auto& spec = specs[i];
+    if (s.first != kParam || !spec.dynamic || spec.scalar) continue;
+    const at::Tensor& t = THPVariable_Unpack(args[s.second]);
+    if (views && (*views)[s.second].set) {
+      // The caller's contiguous tensor stands for the entry's sizes (one of
+      // them a runtime size, validate checked): that size from its count.
+      Ints own(spec.sizes);
+      if (!infer_size(own, t.numel())) return refuse(kRefusedEntryArg, i);
+      for (size_t d = 0; d < own.size(); ++d)
+        if (spec.syms[d] >= 0 && !bind_symbol(symvals, spec.syms[d], own[d]))
+          return refuse(kRefusedEntryArg, i);
+      continue;
+    }
+    if (t.dim() != static_cast<int64_t>(spec.sizes.size())) return refuse(kRefusedEntryArg, i);
+    for (size_t d = 0; d < spec.sizes.size(); ++d)
+      if (spec.syms[d] >= 0 && !bind_symbol(symvals, spec.syms[d], t.size(d)))
+        return refuse(kRefusedEntryArg, i);
+  }
+  std::vector<Ints> sizes(n);
+  for (size_t i = 0; i < n; ++i) {
+    for (int64_t sym : specs[i].syms)
+      if (sym >= 0 && symvals[sym] < 0) return refuse(kRefusedEntryArg, i);
+    sizes[i] = spec_sizes(specs[i], symvals);
+  }
+  std::vector<at::Tensor> fresh;
+  fresh.reserve(plan->fresh.size());
+  for (size_t k = 0; k < plan->fresh.size(); ++k) {
+    const auto& f = plan->fresh[k];
+    Ints own(f.sizes);
+    for (size_t d = 0; d < own.size(); ++d) {
+      if (f.syms[d] < 0) continue;
+      if (symvals[f.syms[d]] < 0) return refuse(kRefusedEntryArg, n);
+      own[d] = symvals[f.syms[d]];
+    }
+    if (reshaped && r.second == static_cast<int>(k)) {
+      Ints shape(*result_sizes);
+      if (!infer_size(shape, numel(own))) return refuse(kRefusedEntryArg, n);
+      own = std::move(shape);
+    }
+    fresh.push_back(fresh_tensor(own, f.dtype));
+  }
+  Ints pointers(n);
+  for (size_t i = 0; i < n; ++i) {
+    const auto& s = plan->sources[i];
+    if (specs[i].scalar) continue;  // its value: the symbol's (call_entry)
+    const bool viewed = s.first == kParam ? views && (*views)[s.second].set
+                                          : reshaped && r.second == s.second;
+    const at::Tensor& t =
+        s.first == kParam ? THPVariable_Unpack(args[s.second]) : fresh[s.second];
+    // A viewed tensor: contiguous, of the entry's number of elements.
+    Ints own = viewed ? Ints(t.sizes().begin(), t.sizes().end()) : sizes[i];
+    if ((viewed && numel(own) != numel(sizes[i])) ||
+        !tensor_matches(t, specs[i].dtype, own, contiguous_strides(own), entry->alignment,
+                        pointers[i]))
+      return refuse(kRefusedEntryArg, i);
+  }
+  // ``args`` (owned by our caller) and ``fresh`` keep the tensors alive.
+  if (!call_entry(entry, pointers, &sizes)) return refuse(kRefusedAliasing, -1);
+  fallback = false;
+  ++self->native_calls;
+  if (r.second < 0) Py_RETURN_NONE;
+  if (r.first == kParam) {
+    Py_INCREF(args[r.second]);
+    return args[r.second];
+  }
+  return THPVariable_Wrap(std::move(fresh[r.second]));
+}
+
 // Runs the plan natively for ``args``. Returns a new reference, or nullptr
 // with ``fallback`` set if the call must take the general path (nullptr
 // without it: a Python error).
@@ -517,6 +780,8 @@ PyObject* run_plan(KernelRun* self, PyObject* const* args, Py_ssize_t nargs,
   }
   const auto& r = plan->result;
   const bool reshaped = result_sizes && r.first == kFresh;
+  if (reinterpret_cast<EntryCall*>(self->entry)->nsyms)
+    return run_dynamic_plan(self, args, views, result_sizes, fallback);
   std::vector<at::Tensor> fresh;
   fresh.reserve(plan->fresh.size());
   for (size_t k = 0; k < plan->fresh.size(); ++k) {
@@ -580,7 +845,8 @@ PyObject* KernelRun_call(KernelRun* self, PyObject* args, PyObject* kwargs) {
   PyObject* result =
       planner_args ? PyObject_Call(self->planner, planner_args, nullptr) : nullptr;
   Py_XDECREF(planner_args);
-  if (self->state == kPlanning) self->state = result ? kNoPlan : kUnplanned;
+  if (self->state == kPlanning) self->state = result && !self->retry ? kNoPlan : kUnplanned;
+  self->retry = false;
   return result;
   END_HANDLE_TH_ERRORS
 }
@@ -588,8 +854,11 @@ PyObject* KernelRun_call(KernelRun* self, PyObject* args, PyObject* kwargs) {
 // install(entry, hooks, params, sources, fresh, result), arguments checked by
 // the caller (driver._plan): params [(kind, dtype or value, sizes, strides)]
 // (kFunction: (kind, function, cell kinds, cell contents)),
-// sources [(kind, index)], fresh [(dtype, sizes)], result (kind, index), index
-// -1 for None.
+// sources [(kind, index)], fresh [(dtype, sizes[, symbols])], result (kind,
+// index), index -1 for None. With runtime sizes (an EntryCall with symbols),
+// a tensor parameter's sizes may hold -1 (any size above 0, contiguous; the
+// entry's symbols bind it), and a fresh tensor's -1 sizes are the values of
+// its symbols.
 PyObject* KernelRun_install(KernelRun* self, PyObject* args) {
   PyObject *entry, *hooks, *params, *sources, *fresh;
   int result_kind, result_index;
@@ -627,16 +896,32 @@ PyObject* KernelRun_install(KernelRun* self, PyObject* args) {
     }
     plan->params.push_back(std::move(p));
   }
+  const auto& entry_specs = *reinterpret_cast<EntryCall*>(entry)->specs;
   for (Py_ssize_t i = 0; ok && i < PyList_GET_SIZE(sources); ++i) {
     std::pair<int, int> s;
     ok = PyArg_ParseTuple(PyList_GET_ITEM(sources, i), "ii", &s.first, &s.second);
+    // Exactly the entry's runtime scalars take their symbol's value.
+    if (ok && (s.first == kSymbol) != entry_specs[i].scalar) {
+      PyErr_SetString(PyExc_ValueError, "a runtime scalar's source must be its symbol");
+      ok = false;
+    }
     plan->sources.push_back(s);
   }
   for (Py_ssize_t i = 0; ok && i < PyList_GET_SIZE(fresh); ++i) {
     Fresh f;
-    PyObject *dtype, *sizes;
-    ok = PyArg_ParseTuple(PyList_GET_ITEM(fresh, i), "OO", &dtype, &sizes) &&
+    PyObject *dtype, *sizes, *syms = nullptr;
+    ok = PyArg_ParseTuple(PyList_GET_ITEM(fresh, i), "OO|O", &dtype, &sizes, &syms) &&
         read_dtype(dtype, f.dtype) && read_ints(sizes, f.sizes);
+    if (ok && syms) {
+      ok = read_ints(syms, f.syms) && f.syms.size() == f.sizes.size();
+      const int nsyms = reinterpret_cast<EntryCall*>(entry)->nsyms;
+      for (size_t d = 0; ok && d < f.sizes.size(); ++d)
+        ok = (f.sizes[d] == -1) == (f.syms[d] >= 0) && f.syms[d] < nsyms;
+    } else if (ok) {
+      f.syms.assign(f.sizes.size(), -1);
+      ok = std::find(f.sizes.begin(), f.sizes.end(), -1) == f.sizes.end();
+    }
+    if (!ok && !PyErr_Occurred()) PyErr_SetString(PyExc_ValueError, "bad fresh tensor");
     plan->fresh.push_back(std::move(f));
   }
   if (!ok) {
@@ -736,12 +1021,20 @@ bool validate(const PreparedRun* self) {
   const auto& views = *self->views;
   if (views.size() != plan->params.size()) return false;
   const auto& specs = *reinterpret_cast<EntryCall*>(self->run->entry)->specs;
+  auto open = [](const Ints& sizes) {
+    return std::count(sizes.begin(), sizes.end(), -1);
+  };
   for (size_t i = 0; i < views.size(); ++i) {
     if (!views[i].set) continue;
     const Param& p = plan->params[i];
-    if (p.kind != kTensor || p.strides != contiguous_strides(p.sizes) ||
-        numel(p.sizes) != numel(views[i].sizes) ||
+    if (p.kind != kTensor ||
         (plan->result.first == kParam && plan->result.second == static_cast<int>(i)))
+      return false;
+    // A parameter with a runtime size: one, found from the view's count per
+    // call (run_dynamic_plan); views of a static one are static.
+    if (open(p.sizes) ? open(p.sizes) != 1
+                      : open(views[i].sizes) || p.strides != contiguous_strides(p.sizes) ||
+                            numel(p.sizes) != numel(views[i].sizes))
       return false;
     for (size_t j = 0; j < specs.size(); ++j) {
       const auto& s = plan->sources[j];
@@ -750,9 +1043,12 @@ bool validate(const PreparedRun* self) {
     }
   }
   const auto& r = plan->result;
-  return !self->result_sizes ||
-      (r.first == kFresh && r.second >= 0 &&
-       numel(plan->fresh[r.second].sizes) == numel(*self->result_sizes));
+  if (!self->result_sizes) return true;
+  if (r.first != kFresh || r.second < 0) return false;
+  const Ints& planned = plan->fresh[r.second].sizes;
+  return open(planned) ? open(*self->result_sizes) <= 1
+                       : !open(*self->result_sizes) &&
+          numel(planned) == numel(*self->result_sizes);
 }
 
 PyObject* PreparedRun_call(PreparedRun* self, PyObject* vargs, PyObject* kwargs) {
@@ -832,7 +1128,16 @@ PyObject* KernelRun_prepare(KernelRun* self, PyObject* a) {
   return reinterpret_cast<PyObject*>(out);
 }
 
+// retry(): called by the planner during a first call that records no plan for a
+// reason of that call only (its strides, an empty dim): the next call plans.
+PyObject* KernelRun_retry(KernelRun* self, PyObject*) {
+  if (self->state == kPlanning) self->retry = true;
+  Py_RETURN_NONE;
+}
+
 PyMethodDef KernelRun_methods[] = {
+    {"retry", reinterpret_cast<PyCFunction>(KernelRun_retry), METH_NOARGS,
+     "during planning: record no plan now, plan on the next call"},
     {"install", reinterpret_cast<PyCFunction>(KernelRun_install), METH_VARARGS,
      "install the plan (from the planner)"},
     {"prepare", reinterpret_cast<PyCFunction>(KernelRun_prepare), METH_VARARGS,
@@ -902,6 +1207,7 @@ PyMODINIT_FUNC PyInit__helion_mlir_native(void) {
   EntryCallType.tp_new = PyType_GenericNew;
   EntryCallType.tp_init = reinterpret_cast<initproc>(EntryCall_init);
   EntryCallType.tp_methods = EntryCall_methods;
+  EntryCallType.tp_getset = EntryCall_getset;
   set_type(KernelRunType, "_helion_mlir_native.KernelRun", sizeof(KernelRun),
            reinterpret_cast<destructor>(KernelRun_dealloc));
   KernelRunType.tp_new = PyType_GenericNew;
