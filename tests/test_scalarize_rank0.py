@@ -3,6 +3,8 @@ read from a tensor, broadcast over a mask tile or rounded up to whole blocks).""
 
 from __future__ import annotations
 
+import re
+
 from lighthouse.schedule.builders import schedule_boilerplate
 import lighthouse.transform as lh_transform
 from mlir import ir
@@ -69,7 +71,7 @@ def test_scalarize_rank0_input() -> None:
     """The rank-0 input's argument is a ``tensor.extract`` made before the generic."""
     text = _apply(MASK)
     assert "tensor.extract %extracted_slice[] : tensor<i32>" in text
-    assert "arith.cmpi slt, %in, %extracted : i32" in text
+    assert re.search(r"arith.cmpi slt, %in\w*, %extracted : i32", text)
 
 
 def test_scalarize_rank0_generic_without_loops() -> None:

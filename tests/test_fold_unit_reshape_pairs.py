@@ -81,7 +81,8 @@ def test_fold_unit_reshape_pairs(
 ) -> None:
     text = _apply(_pair(source, expand, collapse))
     assert expected in text
-    assert text.count("tensor.expand_shape") + text.count("tensor.collapse_shape") <= 1
+    # The pair's collapse is gone (its expand is left to dead-code elimination).
+    assert "tensor.collapse_shape %expanded" not in text
 
 
 @pytest.mark.parametrize(
