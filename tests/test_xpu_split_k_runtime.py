@@ -81,7 +81,9 @@ def linear_into(x: torch.Tensor, w: torch.Tensor, out: torch.Tensor) -> None:
         out[tm, tn] = acc.to(x.dtype)
 
 
-def _kernel(fn: object, blocks: list[int], sg_tile: list[int], **more: object) -> helion.Kernel:
+def _kernel(
+    fn: object, blocks: list[int], sg_tile: list[int], **more: object
+) -> helion.Kernel:
     return helion.kernel(
         fn,
         backend="mlir",
@@ -120,7 +122,9 @@ def _noise() -> None:
     torch.xpu.synchronize()
 
 
-def _check(kernel: helion.Kernel, inputs: list[torch.Tensor], ref: torch.Tensor) -> None:
+def _check(
+    kernel: helion.Kernel, inputs: list[torch.Tensor], ref: torch.Tensor
+) -> None:
     device_inputs = [t.to("xpu") for t in inputs]
     results = []
     for _ in range(2):
@@ -147,18 +151,26 @@ def _check(kernel: helion.Kernel, inputs: list[torch.Tensor], ref: torch.Tensor)
     ],
     ids=["m2-s2", "m16-s4", "m16-s8", "m8-s4-k64", "m64-2x8-s2", "m128-2x4-s2"],
 )
-def test_linear_rows(m: int, n: int, k: int, blocks: list[int], sg_tile: list[int]) -> None:
+def test_linear_rows(
+    m: int, n: int, k: int, blocks: list[int], sg_tile: list[int]
+) -> None:
     x, w = _randn(m, k, seed=m + k), _randn(n, k, seed=n + k, scale=0.05)
     _check(_kernel(linear, blocks, sg_tile), [x, w], x.double() @ w.double().T)
 
 
 def test_matmul_rows() -> None:
     a, b = _randn(16, 1024, seed=3), _randn(1024, 512, seed=4, scale=0.05)
-    _check(_kernel(matmul, [16, 64, 128], [16, 16, 32]), [a, b], a.double() @ b.double())
+    _check(
+        _kernel(matmul, [16, 64, 128], [16, 16, 32]), [a, b], a.double() @ b.double()
+    )
 
 
 def test_residual_epilogue_rows() -> None:
-    x, w, r = _randn(16, 1024, seed=5), _randn(512, 1024, seed=6, scale=0.05), _randn(16, 512, seed=7)
+    x, w, r = (
+        _randn(16, 1024, seed=5),
+        _randn(512, 1024, seed=6, scale=0.05),
+        _randn(16, 512, seed=7),
+    )
     ref = x.double() @ w.double().T + r.double()
     _check(_kernel(linear_residual, [16, 64, 128], [16, 16, 32]), [x, w, r], ref)
 
@@ -180,7 +192,9 @@ def test_writes_only_its_output() -> None:
     m, n, k = 16, 512, 1024
     x, w = _randn(m, k, seed=11), _randn(n, k, seed=12, scale=0.05)
     ref = x.double() @ w.double().T
-    buffer = torch.full((m + 64, n + 128), float("nan"), dtype=torch.bfloat16, device="xpu")
+    buffer = torch.full(
+        (m + 64, n + 128), float("nan"), dtype=torch.bfloat16, device="xpu"
+    )
     kernel = helion.kernel(
         linear_into,
         backend="mlir",

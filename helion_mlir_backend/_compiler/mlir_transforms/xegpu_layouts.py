@@ -1682,9 +1682,7 @@ def set_threads(module: ir.Operation, func: ir.Operation, threads: int) -> None:
     module.walk(visit, ir.WalkOrder.PRE_ORDER)
 
 
-def plan_kernel(
-    func: ir.Operation, hints: Hints, required: Sequence[str] = ()
-) -> Plan:
+def plan_kernel(func: ir.Operation, hints: Hints, required: Sequence[str] = ()) -> Plan:
     """The kernel's plan. Hints are hints: one that can't apply, doesn't fit the IR or
     is illegal is dropped with a log line, and the rule decides instead; those named in
     ``required`` are not, their failure is the kernel's. A kernel with no legal layout

@@ -95,9 +95,7 @@ class Split:
     subgroups: int
 
 
-def split_counts(
-    wg_tile: Sequence[int], k_tile: int, sg_tile: Sequence[int]
-) -> Split:
+def split_counts(wg_tile: Sequence[int], k_tile: int, sg_tile: Sequence[int]) -> Split:
     """The groups and subgroups of ``sg_tile = [sg_m, sg_n, sg_k]`` on a GEMM's
     ``wg_tile`` and K tile; ``ValueError`` naming the limit it misses."""
     sg_m, sg_n, sg_k = sg_tile
@@ -270,20 +268,22 @@ def _check_read(
     load: ir.Operation, k_dim: int, loop: ir.Operation, step: int, body: ir.Block
 ) -> _Read:
     desc = _defining(load.operands[0])
-    if desc is None or desc.name != "xegpu.create_nd_tdesc" or _inside(
-        load.operands[0], loop
+    if (
+        desc is None
+        or desc.name != "xegpu.create_nd_tdesc"
+        or _inside(load.operands[0], loop)
     ):
         raise SplitKError("a read of a descriptor not made before the K loop")
     shape = ir.VectorType(load.results[0].type).shape
     if shape[k_dim] != step:
-        raise SplitKError(
-            f"a tile of {shape[k_dim]} K elements in K steps of {step}"
-        )
+        raise SplitKError(f"a tile of {shape[k_dim]} K elements in K steps of {step}")
     dynamic = ir.ShapedType.get_dynamic_size()
     operands = list(load.operands)[1:]
     position = 0
     k_operand = None
-    for dim, offset in enumerate(ir.DenseI64ArrayAttr(load.attributes["const_offsets"])):
+    for dim, offset in enumerate(
+        ir.DenseI64ArrayAttr(load.attributes["const_offsets"])
+    ):
         if offset != dynamic:
             if dim == k_dim:
                 raise SplitKError("a read at a constant K offset in the K loop")
@@ -327,7 +327,9 @@ def _index(value: int) -> ir.Value:
     ).results[0]
 
 
-def _binary(name: str, lhs: ir.Value, rhs: ir.Value, **attributes: ir.Attribute) -> ir.Value:
+def _binary(
+    name: str, lhs: ir.Value, rhs: ir.Value, **attributes: ir.Attribute
+) -> ir.Value:
     return ir.Operation.create(
         name, results=[lhs.type], operands=[lhs, rhs], attributes=attributes
     ).results[0]
@@ -358,7 +360,11 @@ def _group(sgid: ir.Value, start: int, size: int) -> tuple[scf.IfOp, ir.Operatio
 
 
 def _chunk_loop(
-    form: _Form, clone: ir.Operation, descs: dict[ir.Operation, ir.Value], start: int, size: int
+    form: _Form,
+    clone: ir.Operation,
+    descs: dict[ir.Operation, ir.Value],
+    start: int,
+    size: int,
 ) -> None:
     """Point ``clone`` (of the K loop) at chunk ``[k + start, k + start + size)`` of
     each K step: reads through ``descs`` (the descriptors of ``size`` K elements), at
@@ -376,9 +382,7 @@ def _chunk_loop(
         if read is not None:
             new.operands[0] = descs[_defining(old.operands[0])]
             new.operands[read.k_operand] = shifted
-            new.results[0].set_type(
-                _with_shape(new.results[0].type, read.k_dim, size)
-            )
+            new.results[0].set_type(_with_shape(new.results[0].type, read.k_dim, size))
             k_dims[new.results[0]] = read.k_dim
         elif new.name in _OPERAND_CHAIN:
             source = new.operands[0]

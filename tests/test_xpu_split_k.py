@@ -297,7 +297,10 @@ def test_only_the_first_group_runs_the_epilogue() -> None:
 @pytest.mark.parametrize(
     ("config", "match"),
     [
-        ({"block_sizes": [16, 64, 128], "xegpu_sg_tiles": [[16, 16, 24]]}, "multiple of 16"),
+        (
+            {"block_sizes": [16, 64, 128], "xegpu_sg_tiles": [[16, 16, 24]]},
+            "multiple of 16",
+        ),
         (
             {"block_sizes": [16, 64, 128], "xegpu_sg_tiles": [[16, 16, 48]]},
             "does not divide the K tile of 128",
@@ -310,7 +313,10 @@ def test_only_the_first_group_runs_the_epilogue() -> None:
             {"block_sizes": [128, 128, 128], "xegpu_sg_tiles": [[64, 128, 32]]},
             "262144 bytes of shared local memory",
         ),
-        ({"block_sizes": [16, 64, 128], "xegpu_sg_tiles": [[16, 24, 32]]}, "does not divide"),
+        (
+            {"block_sizes": [16, 64, 128], "xegpu_sg_tiles": [[16, 24, 32]]},
+            "does not divide",
+        ),
         ({"block_sizes": [16, 64, 128], "xegpu_sg_tiles": [[16, 16, 0]]}, "positive"),
         (
             {"block_sizes": [16, 64, 128], "xegpu_sg_tiles": [[16, 16, 32, 1]]},
@@ -467,6 +473,9 @@ def test_tile_that_does_not_fit_leaves_ir(_context: object) -> None:
     ],
 )
 def test_split_counts(
-    wg_tile: tuple[int, int], k_tile: int, sg_tile: tuple[int, int, int], expected: sk.Split
+    wg_tile: tuple[int, int],
+    k_tile: int,
+    sg_tile: tuple[int, int, int],
+    expected: sk.Split,
 ) -> None:
     assert sk.split_counts(wg_tile, k_tile, sg_tile) == expected

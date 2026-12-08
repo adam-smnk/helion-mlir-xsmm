@@ -1091,7 +1091,9 @@ def _check_split_k(kernel: KernelParams, shape: KernelShape | None) -> None:
     """A subgroup tile ``[sg_m, sg_n, sg_k]``: a GEMM kernel's, on derived layouts, and
     within the hardware's subgroups and shared local memory (``split_counts``)."""
     if not isinstance(shape, GemmShape):
-        raise ValueError("a split along K (a third entry, sg_k) applies to GEMM kernels")
+        raise ValueError(
+            "a split along K (a third entry, sg_k) applies to GEMM kernels"
+        )
     if not kernel.derives_layouts:
         raise ValueError(
             'a split along K needs the derived layouts (xegpu_layouts "ir", the '
