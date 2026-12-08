@@ -102,6 +102,10 @@ def _parts(text: str) -> list[tuple[str, str, str]]:
         ((32, 32, 10), [(32, 32, 16)], 2),
         # A rest of one pair would be mostly zeros.
         ((32, 32, 17), [(32, 32, 16), (32, 32, 1)], 0),
+        # Rests of rows alone are padded however few: a GEMM of one row, or of 17.
+        ((1, 32, 16), [(16, 32, 16)], 2),
+        ((17, 32, 16), [(16, 32, 16), (16, 32, 16)], 2),
+        ((33, 64, 32), [(32, 64, 32), (16, 64, 32)], 2),
     ],
 )
 def test_pairs_are_split_and_padded(
@@ -123,6 +127,10 @@ def test_pairs_are_split_and_padded(
         ((32, 40, 64), [(32, 32, 64), (32, 16, 64)]),
         ((40, 32, 64), [(32, 32, 64), (16, 32, 64)]),
         ((32, 32, 40), [(32, 32, 32), (32, 32, 8)]),
+        # Rests of rows alone, padded however few (1/16 to 1/4 of a block).
+        ((3, 32, 64), [(16, 32, 64)]),
+        ((17, 32, 64), [(16, 32, 64), (16, 32, 64)]),
+        ((20, 64, 32), [(16, 64, 32), (16, 64, 32)]),
     ],
 )
 def test_flat_operands_are_split_and_padded(
@@ -148,6 +156,9 @@ _BATCHED = ("b, m, n, k, p", "b, m, k, p", "b, k, n, p", "b, m, n")
         _contract("64x20x4", "20x64x4", "64x64"),
         _contract("64x20x2", "20x64x2", "64x64", attrs="{helion.amx_off}"),
         _contract("4x2x2", "2x4x2", "4x4"),
+        _contract("1x16x2", "16x1x2", "1x1"),
+        _contract("3x32", "32x3", "3x3", _FLAT),
+        _contract("1x16x2", "16x16x2", "1x16", inputs="f32"),
     ],
     ids=[
         "whole_tiles",
@@ -159,6 +170,9 @@ _BATCHED = ("b, m, n, k, p", "b, m, k, p", "b, k, n, p", "b, m, n")
         "four_elements",
         "kept_off_amx",
         "mostly_zeros",
+        "one_row_and_one_column",
+        "flat_rows_and_columns",
+        "one_row_f32",
     ],
 )
 def test_other_contractions_are_left_alone(source: str) -> None:
@@ -297,6 +311,8 @@ def _gemm_of_pairs(a: Tensor, b: Tensor) -> Tensor:
         (8, 8, 32),  # of both, in one block
         (24, 24, 40),  # of all
         (17, 17, 18),
+        (1, 32, 64),  # one row: padded to a block
+        (17, 64, 64),  # a block and one row
     ],
 )
 def test_products_are_exact(m: int, n: int, k: int, pairs: bool) -> None:
@@ -349,6 +365,39 @@ def test_products_in_one_register_tile_are_on_amx(
     left, products = _contractions_and_amx_products(kernel, "_gemm_of_pairs", args)
     assert products == expected
     assert (left > 0) == (n == 33)
+
+
+@pytest.mark.parametrize("m", [17, 33])
+def test_a_rest_of_one_row_is_on_amx(m: int) -> None:
+    """A block of rows and one more (a GEMM of 17 rows): the row is padded to a
+    block, and no contraction is left off AMX (it was, element by element)."""
+    kernel = helion.kernel(
+        _gemm_of_pairs,
+        static_shapes=True,
+        backend="mlir",
+        config=helion.Config(block_sizes=[m, 32]),
+    )
+    shapes = (m, 32, 2), (32, 32, 2)
+    args = [torch.zeros(shape, dtype=torch.bfloat16) for shape in shapes]
+    left, products = _contractions_and_amx_products(kernel, "_gemm_of_pairs", args)
+    assert left == 0
+    assert products > 0
+
+
+def test_one_row_stays_off_amx() -> None:
+    """One row alone: the unit dim is folded before the rests are matched, so the
+    product of a row and a matrix isn't padded (a known limit)."""
+    kernel = helion.kernel(
+        _gemm_of_pairs,
+        static_shapes=True,
+        backend="mlir",
+        config=helion.Config(block_sizes=[1, 32]),
+    )
+    args = [
+        torch.zeros(shape, dtype=torch.bfloat16) for shape in ((1, 32, 2), (32, 32, 2))
+    ]
+    left, products = _contractions_and_amx_products(kernel, "_gemm_of_pairs", args)
+    assert (left, products) != (0, 0) and products == 0
 
 
 @pytest.mark.parametrize("dim", [20, 40, 48, 80])
