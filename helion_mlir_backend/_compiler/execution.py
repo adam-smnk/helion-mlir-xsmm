@@ -33,6 +33,7 @@ import sys
 import tempfile
 import threading
 import time
+import traceback
 from typing import TYPE_CHECKING
 import warnings
 
@@ -57,6 +58,7 @@ from helion_mlir_backend._compiler.targets.base import MLIRTarget
 from helion_mlir_backend._compiler.targets.base import entry_symbol
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
     from collections.abc import Iterator
     from collections.abc import Sequence
     from multiprocessing.connection import Connection
@@ -641,7 +643,7 @@ def _lower(
     with compile_lock(), module.context, ir.Location.unknown():
         lowering = target.lowering(module, entry_symbol(entry), pipeline, stop_at)
         timeout = compile_timeout()
-        if timeout is None or "fork" not in multiprocessing.get_all_start_methods():
+        if timeout is None or not hasattr(os, "fork"):
             lowered = lowering.apply(module)
             # Already logged, in this process.
             _take_lowering_log(lowered)
@@ -650,10 +652,8 @@ def _lower(
             return lowered
     receiver, sender = multiprocessing.Pipe(duplex=False)
     with _anonymous_file() as stderr:
-        child = multiprocessing.get_context("fork").Process(
-            target=_lower_in_child,
-            args=(target, lowering, module, sender, stderr.fileno()),
-            daemon=True,
+        child = _Child(
+            _lower_in_child, (target, lowering, module, sender, stderr.fileno())
         )
         _start(child)
         sender.close()
@@ -692,7 +692,43 @@ def _lower(
     return lowered
 
 
-def _start(child: multiprocessing.Process) -> None:
+class _Child:
+    """A forked process that runs ``target(*args)`` and exits. Not a multiprocessing
+    process: multiprocessing refuses children to a daemonic process (the worker of a
+    pool or of a serving engine), and the lowering needs only fork, kill and wait."""
+
+    def __init__(self, target: Callable[..., None], args: tuple[object, ...]) -> None:
+        self.target, self.args = target, args
+        self.pid = 0
+        self.exitcode: int | None = None
+
+    def start(self) -> None:
+        pid = os.fork()
+        if pid == 0:
+            code = 1
+            try:
+                self.target(*self.args)
+                code = 0
+            except BaseException:
+                traceback.print_exc()
+            finally:
+                with suppress(Exception):
+                    sys.stdout.flush()
+                    sys.stderr.flush()
+                os._exit(code)
+        self.pid = pid
+
+    def kill(self) -> None:
+        with suppress(ProcessLookupError):
+            os.kill(self.pid, signal.SIGKILL)
+
+    def join(self) -> None:
+        if self.exitcode is None:
+            _, status = os.waitpid(self.pid, 0)
+            self.exitcode = os.waitstatus_to_exitcode(status)
+
+
+def _start(child: _Child) -> None:
     """Start the forked ``child``. filelock (which torch loads) refuses a fork while
     another thread forks or opens or closes a lock. Forks of this module wait for each
     other, others are waited for a while."""
@@ -703,8 +739,6 @@ def _start(child: multiprocessing.Process) -> None:
             with compile_lock(), warnings.catch_warnings():
                 # The child uses only the module's context, which runs no threads.
                 warnings.filterwarnings("ignore", "This process .* is multi-threaded")
-                # A refusal here comes before ``start`` opens pipes, which it would leave open.
-                sys.audit("os.fork")
                 child.start()
             return
         except RuntimeError as error:
