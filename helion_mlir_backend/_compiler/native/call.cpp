@@ -11,8 +11,11 @@
 // Runtime sizes: an entry argument's dim of size -1 has a symbol; a call binds
 // each symbol to the size of the first argument that has it, and every other
 // argument with that symbol must agree (driver._check_sizes). Such arguments
-// are contiguous, of sizes above 0 (empty tensors take the general path), and
-// the descriptors get the call's sizes.
+// are contiguous, and the descriptors get the call's sizes.
+//
+// A tensor of no elements is passed as a zeroed stand-in of its sizes, each
+// at least 1 (as execution._packed_args does): the kernel accesses none of its
+// elements, but a gather may read the first one in lanes its mask turns off.
 //
 // A check that fails makes the caller take the unchanged general path: these
 // objects never raise for an argument they cannot take.
@@ -23,6 +26,7 @@
 #include <ATen/PythonTorchFunctionTLS.h>
 #include <ATen/core/Tensor.h>
 #include <ATen/ops/empty.h>
+#include <ATen/ops/zeros.h>
 #include <c10/core/DispatchKeySet.h>
 #include <c10/core/impl/LocalDispatchKeySet.h>
 #include <c10/core/impl/TorchDispatchModeTLS.h>
@@ -125,10 +129,10 @@ bool read_dtype(PyObject* obj, at::ScalarType& out) {
 }
 
 // A plain tensor of exactly these dtype, sizes and strides, its data aligned;
-// its data pointer in ``ptr``. A size of -1 in ``sizes`` takes any size above
-// 0; the tensor must then be contiguous (``strides`` unused), and ``actual``,
-// if given, gets its sizes. A tensor whose metadata cannot be read (a c10
-// error) does not match.
+// its data pointer in ``ptr``, 0 for a tensor of no elements (call_entry passes
+// a stand-in). A size of -1 in ``sizes`` takes any size; the tensor must then
+// be contiguous (``strides`` unused), and ``actual``, if given, gets its sizes.
+// A tensor whose metadata cannot be read (a c10 error) does not match.
 bool tensor_matches(const at::Tensor& t, at::ScalarType dtype, const Ints& sizes,
                     const Ints& strides, int64_t alignment, int64_t& ptr,
                     Ints* actual = nullptr) {
@@ -146,7 +150,7 @@ bool tensor_matches(const at::Tensor& t, at::ScalarType dtype, const Ints& sizes
     if (std::find(sizes.begin(), sizes.end(), -1) != sizes.end()) {
       Ints own(t_sizes.begin(), t_sizes.end());
       for (size_t i = 0; i < sizes.size(); ++i)
-        if (sizes[i] == -1 ? own[i] <= 0 : own[i] != sizes[i]) return false;
+        if (sizes[i] == -1 ? own[i] < 0 : own[i] != sizes[i]) return false;
       const Ints contiguous = contiguous_strides(own);
       for (size_t i = 0; i < sizes.size(); ++i)
         if (t_strides[i] != contiguous[i] && own[i] != 1) return false;
@@ -158,6 +162,10 @@ bool tensor_matches(const at::Tensor& t, at::ScalarType dtype, const Ints& sizes
       if (actual) *actual = sizes;
     }
     if (t.is_neg() || t.is_conj()) return false;
+    if (impl->numel() == 0) {
+      ptr = 0;
+      return true;
+    }
     ptr = reinterpret_cast<int64_t>(t.data_ptr());
     return ptr != 0 && (alignment <= 1 || ptr % alignment == 0);
   } catch (const c10::Error&) {
@@ -192,6 +200,7 @@ struct EntryCall {
   Ints* words;                 // descriptor template: sizes and strides set
   std::vector<size_t>* slots;  // start of each descriptor in words
   int nsyms;                   // symbols of runtime sizes; 0: a static entry
+  at::Tensor* stand_in;        // zeroed bytes for tensors of no elements, grown
 };
 
 // The sizes of entry argument ``spec`` for the bound symbol values.
@@ -205,7 +214,7 @@ Ints spec_sizes(const ArgSpec& spec, const Ints& symvals) {
 
 // Binds symbol ``sym`` to ``value`` or checks it against its binding.
 bool bind_symbol(Ints& symvals, int64_t sym, int64_t value) {
-  if (value <= 0) return false;
+  if (value < 0) return false;
   if (symvals[sym] < 0) symvals[sym] = value;
   return symvals[sym] == value;
 }
@@ -271,6 +280,28 @@ bool call_entry(EntryCall* self, const Ints& pointers,
       }
       words[descriptors + i] = base + 8 * static_cast<int64_t>(slot);
       words[descriptors + n + i] = base + 8 * static_cast<int64_t>(descriptors + i);
+    }
+  }
+  // Tensors of no elements (pointer 0): one stand-in, as large as the largest
+  // of them with each size at least 1, zeroed; held here for the call.
+  int64_t stand_in_bytes = 0;
+  for (size_t i = 0; i < n; ++i) {
+    if (specs[i].scalar || pointers[i] != 0) continue;
+    int64_t bytes = static_cast<int64_t>(c10::elementSize(specs[i].dtype));
+    for (int64_t size : sizes ? (*sizes)[i] : specs[i].sizes) bytes *= std::max<int64_t>(size, 1);
+    stand_in_bytes = std::max(stand_in_bytes, bytes);
+  }
+  at::Tensor stand_in;
+  if (stand_in_bytes) {
+    if (!self->stand_in->defined() || self->stand_in->numel() < stand_in_bytes)
+      *self->stand_in =
+          at::zeros({stand_in_bytes}, at::TensorOptions().dtype(at::kByte).device(at::kCPU));
+    stand_in = *self->stand_in;
+    const auto data = reinterpret_cast<int64_t>(stand_in.data_ptr());
+    for (size_t i = 0; i < n; ++i) {
+      if (specs[i].scalar || pointers[i] != 0) continue;
+      const size_t slot = (*self->slots)[i];
+      words[slot] = words[slot + 1] = data;
     }
   }
   void** packed = reinterpret_cast<void**>(words.data() + descriptors + n);
@@ -368,6 +399,7 @@ int EntryCall_init(EntryCall* self, PyObject* args, PyObject*) {
   self->specs = new std::vector<ArgSpec>(std::move(specs));
   self->words = new Ints(std::move(words));
   self->slots = new std::vector<size_t>(std::move(slots));
+  self->stand_in = new at::Tensor();
   return 0;
 }
 
@@ -375,6 +407,7 @@ void EntryCall_dealloc(EntryCall* self) {
   delete self->specs;
   delete self->words;
   delete self->slots;
+  delete self->stand_in;
   Py_TYPE(self)->tp_free(reinterpret_cast<PyObject*>(self));
 }
 
@@ -669,7 +702,7 @@ bool infer_size(Ints& pattern, int64_t count) {
     }
   }
   if (open < 0) return known == count;
-  if (known <= 0 || count % known || count / known <= 0) return false;
+  if (known <= 0 || count % known) return false;
   pattern[open] = count / known;
   return true;
 }

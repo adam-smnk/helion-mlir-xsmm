@@ -248,6 +248,9 @@ class CompiledEntry:
             ):
                 return None
         pointers = [value.data_ptr() for value in tensors]  # type: ignore[union-attr]
+        for i, stand_in in static.stand_ins:
+            # No elements: the entry's stand-in (as _packed_args passes one).
+            pointers[i] = stand_in
         if alignment != 1 and any(pointer % alignment for pointer in pointers):
             return None
         overlaps = static.overlaps(pointers)
@@ -304,11 +307,14 @@ _WORD = ctypes.sizeof(ctypes.c_int64)
 
 
 class _StaticCall:
-    """The packed arguments of an entry that takes only memrefs of static,
-    non-empty shapes and runtime scalars, built once: the descriptors as
+    """The packed arguments of an entry that takes only memrefs of static
+    shapes and runtime scalars, built once: the descriptors as
     :func:`_packed_args` builds them for contiguous tensors, with the data
     pointers (``allocated`` and ``aligned``) and the scalars' values filled in
-    per call. ``shapes`` and the like are per tensor argument, in order."""
+    per call. ``shapes`` and the like are per tensor argument, in order. A
+    memref of no elements gets the pointer of a zeroed stand-in tensor of its
+    shape with each size at least 1, kept here (as :func:`_packed_args`
+    passes one per call)."""
 
     def __init__(self, args: Sequence[EntryArg]) -> None:
         memrefs = [arg for arg in args if arg.role != "scalar"]
@@ -325,6 +331,17 @@ class _StaticCall:
             math.prod(arg.shape) * arg.dtype.itemsize for arg in memrefs
         )
         self.inouts = tuple(i for i, arg in enumerate(args) if arg.role == "inout")
+        self._stand_in_tensors = [
+            (i, torch.zeros([max(size, 1) for size in shape], dtype=dtype))
+            for i, (shape, dtype) in enumerate(
+                zip(self.shapes, self.dtypes, strict=True)
+            )
+            if 0 in shape
+        ]
+        self.stand_ins = tuple(
+            (i, tensor.data_ptr()) for i, tensor in self._stand_in_tensors
+        )
+        """``(tensor argument, pointer)`` of each memref of no elements."""
         words: list[int] = []
         slots: list[int] = []
         for shape, strides in zip(self.shapes, self.strides, strict=True):
@@ -375,7 +392,7 @@ class _StaticCall:
 
     @classmethod
     def build(cls, args: Sequence[EntryArg]) -> _StaticCall | None:
-        if not args or any(-1 in arg.shape or 0 in arg.shape for arg in args):
+        if not args or any(-1 in arg.shape for arg in args):
             return None
         return cls(args)
 

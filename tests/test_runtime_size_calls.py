@@ -126,7 +126,7 @@ def test_host_check_of_sizes_keeps_python_run() -> None:
 
 
 @needs_native
-def test_empty_rows_take_python_run() -> None:
+def test_empty_rows_after_a_plan() -> None:
     w = torch.randn(32)
     scale_rows(torch.randn(4, 32), w)
     x = torch.randn(0, 32)

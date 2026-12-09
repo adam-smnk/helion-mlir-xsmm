@@ -241,9 +241,8 @@ def _runtime_size_symbols(
     native call binds each from the first argument with it and checks the others
     (as :func:`_check_sizes`). An int64 runtime scalar that is such a size (a
     loop's bound) has the row ``[symbol]``: the call passes its value. ``None``
-    if the entry takes other runtime scalars or checks runtime positions, has an
-    empty static dim or a size computed from symbols (``n // 2``); the reason
-    goes to ``why``."""
+    if the entry takes other runtime scalars or checks runtime positions, or a
+    size computed from symbols (``n // 2``); the reason goes to ``why``."""
     why = [] if why is None else why
     symbols: dict[sympy.Symbol, int] = {}
     table: list[list[int]] = []
@@ -265,9 +264,6 @@ def _runtime_size_symbols(
                     )
                     return None
                 row.append(symbols.setdefault(expr, len(symbols)))
-            elif size == 0:
-                why.append(f"entry argument {arg.name}: an empty dim")
-                return None
             elif getattr(expr, "free_symbols", None):
                 why.append(f"entry argument {arg.name}: a static size given as {expr}")
                 return None
@@ -663,10 +659,11 @@ def _plan_sources(
     from ..execution import _contiguous_strides
 
     fresh: list[torch.Tensor] = []
+    # Storages of no bytes all have data pointer 0: they hold nothing to share.
     arg_storages = {
         arg.untyped_storage().data_ptr()
         for arg in args
-        if isinstance(arg, torch.Tensor)
+        if isinstance(arg, torch.Tensor) and arg.untyped_storage().nbytes()
     }
 
     def source(value: object) -> tuple[int, int] | None:
@@ -686,7 +683,12 @@ def _plan_sources(
             # strides of size-1 dims).
             and value.stride() == _contiguous_strides(value.shape)
             and value.storage_offset() == 0
-            and value.untyped_storage().data_ptr() not in arg_storages
+            and (
+                value.untyped_storage().data_ptr() not in arg_storages
+                if value.untyped_storage().nbytes()
+                # No bytes: fresh unless a view (of an argument, maybe).
+                else value._base is None
+            )
             and not value.requires_grad
         ):
             fresh.append(value)
