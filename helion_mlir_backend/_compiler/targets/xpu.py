@@ -77,6 +77,7 @@ from ..mlir_transforms.unit_dim_reads import drop_unit_dim_reads
 from ..mlir_transforms.xegpu_attention_loops import copy_attention_layouts
 from ..mlir_transforms.xegpu_block_surfaces import check_block_surfaces
 from ..mlir_transforms.xegpu_sfc_walk import walk_on_curve
+from . import xpu_torch_queue
 from ..mlir_transforms.xevm_alloca_arrays import alloca_arrays
 from ..mlir_transforms.xevm_bf16_extensions import bf16_extensions_as_shifts
 from ..mlir_transforms.xevm_fdiv_scale import scale_small_divisors
@@ -1066,6 +1067,14 @@ class XpuTarget(MLIRTarget):
         return XpuLowering(stages, dump)
 
     def runner(self, module: ir.Module) -> Runner:
+        if xpu_torch_queue.enabled():
+            # The engine loads its modules at creation: in the queue's context.
+            xpu_torch_queue.set_queue(torch.xpu.current_device())
+            return Runner(
+                module,
+                mem_manager_cls=TorchMemoryManager,
+                shared_libs=[xpu_torch_queue.library()],
+            )
         return Runner(
             module, mem_manager_cls=TorchMemoryManager, shared_libs=[_RUNTIME_LIB]
         )
@@ -1108,6 +1117,10 @@ class XpuTarget(MLIRTarget):
             )
         device = devices.pop()
         index = device.index if device.index is not None else 0
+        if xpu_torch_queue.enabled():
+            # In order on torch's queue: nothing to wait for.
+            xpu_torch_queue.set_queue(index)
+            return
         if not torch.xpu.current_stream(index).query():
             torch.xpu.synchronize(device)
         if index != self._device_index:
