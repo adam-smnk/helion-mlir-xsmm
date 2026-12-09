@@ -21,6 +21,12 @@ def _full_lowering(monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.delenv(name, raising=False)
 
 
+@pytest.fixture(autouse=True)
+def sources(tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The kernels' source files go to the test's own directory."""
+    monkeypatch.setenv(kernels.SOURCES_ENV, str(tmp_path))
+
+
 def _kernel(fn: object) -> helion.Kernel:
     return helion.kernel(
         fn,
