@@ -599,6 +599,18 @@ def serial_single_iterations() -> ir.Module:
     return schedule
 
 
+def sfc_remap_runtime() -> ir.Module:
+    """Schedule: contractions' 2-D grids of runtime extent visit their tiles in
+    the space-filling-curve order lighthouse's ``sfc.py[gen=remap]`` gives
+    grids of static extent."""
+    ht.HelionTransformDialect.load()
+    with schedule_boilerplate() as (schedule, named_seq):
+        funcs = lh_transform.match_op(named_seq.bodyTarget, "func.func")
+        ht.sfc_remap_runtime_forall(funcs)
+        transform.yield_()
+    return schedule
+
+
 def hoist_allocas() -> ir.Module:
     """Schedule: hoist every function's static stack buffers out of loops."""
     ht.HelionTransformDialect.load()

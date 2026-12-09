@@ -48,6 +48,8 @@ Pipeline:
 
   ## Remap iteration space of parallel loops for communication avoidance.
   - schedule: "sfc.py[gen=remap]"
+  ## The same order for grids of runtime extent (a token count), which it leaves.
+  - schedule: "helion_transforms.py[gen=sfc_remap_runtime]"
 
   ## An op that overwrites an argument it reads (x[:] = x[:] * 2, one tile) reads it where
   ## it writes: else bufferization computes the new value in a buffer of its own.
