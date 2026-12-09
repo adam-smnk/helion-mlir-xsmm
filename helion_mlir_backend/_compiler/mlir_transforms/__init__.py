@@ -41,6 +41,8 @@ from .move_offsets_to_subview import move_offsets_to_subview
 from .normalize_amx_contractions import normalize_amx_contractions
 from .nowait_final_loops import nowait_final_loops
 from .outer_transpose_tile import outer_transpose_tile
+from .padded_amx_blocks import skip_padding_contractions
+from .padded_amx_blocks import split_padded_contractions
 from .partition_linalg import partition_linalg
 from .pin_amx_off_tile_sizes import AMX_OFF_ATTR_NAME
 from .pin_amx_off_tile_sizes import pin_amx_off_tile_sizes
@@ -118,10 +120,12 @@ __all__ = [
     "shield_effects",
     "sink_accumulator_reads",
     "sink_copies_into_branches",
+    "skip_padding_contractions",
     "slice_regions",
     "split_contraction_operands",
     "split_copies",
     "split_large_moves",
+    "split_padded_contractions",
     "split_transfers",
     "strided_copies_to_linalg",
     "subset_hoist_loops",

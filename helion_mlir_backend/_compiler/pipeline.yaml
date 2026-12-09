@@ -84,6 +84,10 @@ Pipeline:
   ## Register tiles padding nothing read operands in place; only edge tiles copy
   ## their padded operands into buffers.
   - schedule: "helion_transforms.py[gen=version_padded_operands]"
+  ## Register tiles of a partial tile past the size multiply zeros: skipped.
+  - schedule: "helion_transforms.py[gen=skip_padding_contractions]"
+  ## Edge tiles of a partial tile per AMX block of their padded rows.
+  - schedule: "helion_transforms.py[gen=split_padded_contractions]"
   - schedule: "helion_transforms.py[gen=materialize_operand_pads]"
   ## Operands read in place from rows not at cache-line multiples (e.g. odd K)
   ## are copied once per register tile into aligned rows.

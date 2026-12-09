@@ -277,6 +277,30 @@ def materialize_operand_pads(packed_only: bool = False) -> ir.Module:
     return schedule
 
 
+def skip_padding_contractions() -> ir.Module:
+    """Schedule: every function's contractions of a pad guard's zeros replaced
+    by their initial value."""
+    ht.HelionTransformDialect.load()
+    with schedule_boilerplate() as (schedule, named_seq):
+        funcs = lh_transform.match_op(named_seq.bodyTarget, "func.func")
+        ht.skip_padding_contractions(funcs)
+        lh_transform.cleanup(named_seq.bodyTarget)
+        transform.yield_()
+    return schedule
+
+
+def split_padded_contractions() -> ir.Module:
+    """Schedule: every function's AMX contractions reading a pad of rows split
+    into AMX blocks along the padded loop."""
+    ht.HelionTransformDialect.load()
+    with schedule_boilerplate() as (schedule, named_seq):
+        funcs = lh_transform.match_op(named_seq.bodyTarget, "func.func")
+        ht.split_padded_contractions(funcs)
+        lh_transform.cleanup(named_seq.bodyTarget)
+        transform.yield_()
+    return schedule
+
+
 def version_padded_operands() -> ir.Module:
     """Schedule: branch every function's contractions on their runtime-padded
     inputs padding nothing."""
