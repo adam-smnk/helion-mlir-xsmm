@@ -268,28 +268,46 @@ def find_variant(bound: BoundKernel, args: Sequence[object]) -> BoundKernel | No
 
 def _record_device_checks() -> None:
     """Device code calls go through ``_CheckForIndexCalls.retry_call``: keep the
-    condition of each ``torch._check`` there in the compile environment, as its guard
-    is filed under Helion's frames, not the kernel's (``_is_branch``)."""
+    condition of each ``torch._check`` (and the others of its family) there in the
+    compile environment, as its guard is filed under Helion's frames, not the
+    kernel's (``_is_branch``). The routing was checked against Helion 1.4.0 (the
+    pin); ``test_device_check_is_an_assumed_size`` fails if it changes and such
+    checks are silently dropped again."""
     from helion._compiler.compile_environment import CompileEnvironment
     from helion.language.tile_proxy import _CheckForIndexCalls
 
     original = _CheckForIndexCalls.retry_call.__func__
     if getattr(original, "_helion_mlir_checks", False):
         return
+    # Where each takes its condition: (position, keyword).
+    takes = {
+        torch._check: (0, "cond"),
+        torch._check_index: (0, "cond"),
+        torch._check_value: (0, "cond"),
+        torch._check_type: (0, "cond"),
+        torch._check_not_implemented: (0, "cond"),
+        torch._check_with: (1, "cond"),
+    }
 
     def retry_call(
         cls: type, fn: object, proxy_args: Sequence[object], proxy_kwargs: dict
     ) -> object:
-        if (
-            fn is torch._check
-            and proxy_args
-            and isinstance(proxy_args[0], torch.SymBool)
-            and CompileEnvironment.has_current()
-        ):
-            env = CompileEnvironment.current()
-            env.__dict__.setdefault("_helion_mlir_checks", []).append(
-                proxy_args[0].node.expr
+        try:
+            where = takes.get(fn)  # type: ignore[call-overload]
+        except TypeError:  # unhashable
+            where = None
+        if where is not None and CompileEnvironment.has_current():
+            position, keyword = where
+            cond = (
+                proxy_args[position]
+                if len(proxy_args) > position
+                else proxy_kwargs.get(keyword)
             )
+            if isinstance(cond, torch.SymBool):
+                env = CompileEnvironment.current()
+                env.__dict__.setdefault("_helion_mlir_checks", []).append(
+                    cond.node.expr
+                )
         return original(cls, fn, proxy_args, proxy_kwargs)
 
     retry_call._helion_mlir_checks = True  # type: ignore[attr-defined]

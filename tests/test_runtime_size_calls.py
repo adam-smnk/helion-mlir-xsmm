@@ -588,7 +588,9 @@ def test_device_check_is_an_assumed_size() -> None:
     trace assumes: a call that breaks it doesn't run the compile (the kernel
     traces anew, where the check raises, as in Helion's reference mode), and
     no prepared call skips it. Regression: such calls ran the compile, and
-    prepared calls ran them natively."""
+    prepared calls ran them natively. Also guards the routing of device calls
+    through Helion's ``retry_call`` that ``size_variants`` relies on: if it
+    changes, such checks are silently dropped again."""
     x, y = torch.randn(4, 32), torch.randn(6, 32)
     assert torch.equal(add_at_most_rows(x, y), x + y[:4])
     bound = add_at_most_rows.bind((x, y))
@@ -600,6 +602,63 @@ def test_device_check_is_an_assumed_size() -> None:
     assert torch.equal(add_at_most_rows(x, y), x + y)
     with pytest.raises(RuntimeError):
         add_at_most_rows(torch.randn(7, 32), torch.randn(3, 32))
+
+
+@helion.kernel(backend="mlir", static_shapes=False, config=_cfg(4, 16))
+def add_at_most_rows_value(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+    m, n = x.shape
+    n = hl.specialize(n)
+    hl.specialize(y.size(1))
+    out = torch.empty([m, n], dtype=x.dtype, device=x.device)
+    for tm, tn in hl.tile([m, n]):
+        torch._check_value(m <= y.size(0))
+        out[tm, tn] = x[tm, tn] + y[tm, tn]
+    return out
+
+
+@helion.kernel(backend="mlir", static_shapes=False, config=_cfg(4, 16))
+def add_at_most_rows_keyword(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+    m, n = x.shape
+    n = hl.specialize(n)
+    hl.specialize(y.size(1))
+    out = torch.empty([m, n], dtype=x.dtype, device=x.device)
+    for tm, tn in hl.tile([m, n]):
+        torch._check(cond=m <= y.size(0))
+        out[tm, tn] = x[tm, tn] + y[tm, tn]
+    return out
+
+
+@helion.kernel(backend="mlir", static_shapes=False, config=_cfg(4, 16))
+def add_at_most_rows_with(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+    m, n = x.shape
+    n = hl.specialize(n)
+    hl.specialize(y.size(1))
+    out = torch.empty([m, n], dtype=x.dtype, device=x.device)
+    for tm, tn in hl.tile([m, n]):
+        torch._check_with(IndexError, m <= y.size(0), "rows")
+        out[tm, tn] = x[tm, tn] + y[tm, tn]
+    return out
+
+
+@needs_native
+@pytest.mark.parametrize(
+    "kernel",
+    [add_at_most_rows_value, add_at_most_rows_keyword, add_at_most_rows_with],
+    ids=["check_value", "cond_keyword", "check_with"],
+)
+def test_device_checks_of_the_family_are_assumed_sizes(kernel) -> None:
+    """The other checks of ``torch._check``'s family, and a condition passed
+    as ``cond=``, count as well. Regression: only positional ``torch._check``
+    was recorded, and these kernels got prepared calls."""
+    x, y = torch.randn(4, 32), torch.randn(6, 32)
+    assert torch.equal(kernel(x, y), x + y[:4])
+    bound = kernel.bind((x, y))
+    assert any("<=" in what for what, _, _ in assumed_sizes(bound).conditions())
+    assert (
+        helion_mlir_backend.prepared_call(bound, (x, y), [0, 1], lambda *v: 0) is None
+    )
+    with pytest.raises(Exception):  # noqa: B017 - the check's own error
+        kernel(torch.randn(7, 32), torch.randn(3, 32))
 
 
 @helion.kernel(backend="mlir", static_shapes=False, config=_cfg(4, 16))
