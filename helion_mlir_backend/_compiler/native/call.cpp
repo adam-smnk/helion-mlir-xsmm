@@ -609,11 +609,16 @@ void KernelRun_dealloc(KernelRun* self) {
 
 // The target's call hooks are still the defaults (they may be replaced after
 // the plan was built; CompiledEntry.call_in_place checks the same).
+// Attribute names looked up per call, interned once (module init).
+PyObject* g_prepare_call = nullptr;
+PyObject* g_finish_call = nullptr;
+PyObject* g_run = nullptr;
+
 bool default_hooks(KernelRun* self) {
   PyObject* type = PyTuple_GET_ITEM(self->hooks, 0);
-  static const char* names[2] = {"prepare_call", "finish_call"};
+  PyObject* names[2] = {g_prepare_call, g_finish_call};
   for (int i = 0; i < 2; ++i) {
-    PyObject* hook = PyObject_GetAttrString(type, names[i]);
+    PyObject* hook = PyObject_GetAttr(type, names[i]);
     if (!hook) {
       PyErr_Clear();
       return false;
@@ -1139,7 +1144,7 @@ PyObject* PreparedRun_call(PreparedRun* self, PyObject* vargs, PyObject* kwargs)
   bool native = g_enabled && run->state == kPlanned && !(kwargs && PyDict_Size(kwargs)) &&
       PyTuple_GET_SIZE(vargs) == static_cast<Py_ssize_t>(varying.size());
   if (native) {
-    PyObject* current = PyObject_GetAttrString(self->bound, "_run");
+    PyObject* current = PyObject_GetAttr(self->bound, g_run);
     if (!current) return nullptr;
     native = current == reinterpret_cast<PyObject*>(run);
     Py_DECREF(current);
@@ -1319,6 +1324,10 @@ PyMODINIT_FUNC PyInit__helion_mlir_native(void) {
            reinterpret_cast<destructor>(PreparedRun_dealloc));
   PreparedRunType.tp_call = reinterpret_cast<ternaryfunc>(PreparedRun_call);
   PreparedRunType.tp_getset = PreparedRun_getset;
+  g_prepare_call = PyUnicode_InternFromString("prepare_call");
+  g_finish_call = PyUnicode_InternFromString("finish_call");
+  g_run = PyUnicode_InternFromString("_run");
+  if (!g_prepare_call || !g_finish_call || !g_run) return nullptr;
   if (PyType_Ready(&EntryCallType) < 0 || PyType_Ready(&KernelRunType) < 0 ||
       PyType_Ready(&PreparedRunType) < 0)
     return nullptr;
