@@ -43,7 +43,7 @@ def build_host_function(
     """
     body: list[ast.stmt] = []
     yielded = False
-    for stmt in hf.body:
+    for stmt in _fold_fixed_ifs(hf.body):
         if _is_device_statement(stmt):
             if not yielded:
                 body.append(ast.copy_location(_yield_locals(), stmt))
@@ -104,8 +104,9 @@ def names_at_launch(hf: HostFunction) -> set[str]:
     """The host names that hold at the launch what they did in the trace: parameters,
     locals that the host code assigns once before, and the modules of globals. None that
     a device loop assigns, as Helion may name a device value by it."""
-    loops = [stmt for stmt in hf.body if _is_device_statement(stmt)]
-    before = hf.body[: hf.body.index(loops[0])] if loops else hf.body
+    statements = _fold_fixed_ifs(hf.body)
+    loops = [stmt for stmt in statements if _is_device_statement(stmt)]
+    before = statements[: statements.index(loops[0])] if loops else statements
     assigned = collections.Counter(_assigned([*before, *loops]))
     once = {
         name
@@ -117,6 +118,49 @@ def names_at_launch(hf: HostFunction) -> set[str]:
     parameters = set(hf.params.arguments)
     modules = {imported.alias for imported in hf.global_imports.values()}
     return (parameters - assigned.keys()) | (once - parameters) | modules
+
+
+def _fold_fixed_ifs(body: list[ast.stmt]) -> list[ast.stmt]:
+    """``body`` with each ``if`` around device code whose test Helion typed as a
+    literal (an ``hl.constexpr`` or other compile-time value of the bound
+    kernel) replaced by the branch taken, itself folded: Helion compiled only
+    that branch's device loops, so they are the kernel's top-level loops, and
+    the bound kernel runs that branch whatever it is called with. Other
+    statements are kept."""
+    from helion._compiler.type_info import LiteralType
+
+    folded: list[ast.stmt] = []
+    for stmt in body:
+        test_type = getattr(getattr(stmt, "test", None), "_type_info", None)
+        if (
+            isinstance(stmt, ast.If)
+            and isinstance(test_type, LiteralType)
+            and _holds_device_code([*stmt.body, *stmt.orelse])
+        ):
+            folded.extend(
+                _fold_fixed_ifs(stmt.body if test_type.value else stmt.orelse)
+            )
+        else:
+            folded.append(stmt)
+    return folded
+
+
+def _holds_device_code(statements: list[ast.stmt]) -> bool:
+    """Whether ``statements`` hold a loop or a barrier: device code (host code
+    has no loops), typed or in a branch Helion left untyped."""
+    from helion._compiler.type_info import BarrierResultType
+
+    return any(
+        isinstance(node, (ast.For, ast.While))
+        or isinstance(getattr(node, "_type_info", None), BarrierResultType)
+        or (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr == "barrier"
+        )
+        for stmt in statements
+        for node in ast.walk(stmt)
+    )
 
 
 def _assigned(statements: Iterable[ast.stmt]) -> Iterator[str]:
