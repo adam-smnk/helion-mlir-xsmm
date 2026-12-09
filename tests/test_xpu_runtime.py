@@ -1203,20 +1203,7 @@ def _addmm_bias(a: torch.Tensor, b: torch.Tensor, bias: torch.Tensor) -> torch.T
     return out
 
 
-_F32_C = pytest.mark.xfail(
-    strict=True,
-    reason="open: a C tile of the accumulator's dtype (f32) read as the K loop's "
-    "init is not writable, so bufferization copies it into a gpu.alloc inside the "
-    "kernel, which the XeVM lowering cannot call ('mgpuMemAlloc' does not "
-    "reference a symbol)",
-)
-
-
-@pytest.mark.parametrize(
-    "dtype",
-    [F16, BF16, pytest.param(F32, marks=_F32_C)],
-    ids=["f16", "bf16", "f32"],
-)
+@pytest.mark.parametrize("dtype", [F16, BF16, F32], ids=["f16", "bf16", "f32"])
 def test_gemm_accumulates_into_existing_c(dtype: torch.dtype) -> None:
     """A GEMM reading an existing C (lighthouse's numpy example path drops C):
     C is not lost. Regression: C's tile is block-read in the kernel's entry
