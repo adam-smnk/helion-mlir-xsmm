@@ -221,6 +221,10 @@ Pipeline:
   ## Math functions (exp, tanh, ...) as polynomials: LLVM would scalarize vector ones
   ## into a libm call per element.
   - schedule: "helion_transforms.py[gen=approximate_math]"
+  ## A product only added to something fused with the addition: one rounding, as a
+  ## polynomial in Horner form (an exp written in a kernel) is meant to be computed.
+  - schedule: "helion_transforms.py[gen=contract_mul_add]"
+  - pass: "func.func(math-uplift-to-fma)"
   - schedule: "helion_transforms.py[gen=legalize_for_llvm]"
   # Stack buffers of transfers in a loop would grow the stack each iteration.
   - pass: "convert-vector-to-scf"

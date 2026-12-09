@@ -150,6 +150,16 @@ def carried_in_place() -> ir.Module:
     return schedule
 
 
+def contract_mul_add() -> ir.Module:
+    """Schedule: products only added to something may fuse with the addition
+    (``contract_mul_add``), for ``math-uplift-to-fma``."""
+    ht.HelionTransformDialect.load()
+    with schedule_boilerplate() as (schedule, named_seq):
+        ht.contract_mul_add(lh_transform.match_op(named_seq.bodyTarget, "func.func"))
+        transform.yield_()
+    return schedule
+
+
 def vectorize_pads() -> ir.Module:
     """Schedule: vectorize the pads of every function."""
     ht.HelionTransformDialect.load()

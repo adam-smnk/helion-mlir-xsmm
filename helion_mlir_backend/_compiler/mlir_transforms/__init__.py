@@ -9,6 +9,7 @@ from .broadcast_reduced_scalars import broadcast_reduced_scalars
 from .carried_in_place import carried_in_place
 from .check_programs_in_place import check_programs_in_place
 from .clamp_loops_to_buffers import clamp_loops_to_buffers
+from .contract_mul_add import contract_mul_add
 from .copy_overwritten_sources import copy_overwritten_sources
 from .dialect import HelionTransformDialect
 from .drop_contraction_read_unit_dims import drop_contraction_read_unit_dims
@@ -81,6 +82,7 @@ __all__ = [
     "carried_in_place",
     "check_programs_in_place",
     "clamp_loops_to_buffers",
+    "contract_mul_add",
     "copy_overwritten_sources",
     "drop_contraction_read_unit_dims",
     "expand_atan2",
