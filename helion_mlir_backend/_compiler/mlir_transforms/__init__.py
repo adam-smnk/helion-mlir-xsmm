@@ -39,6 +39,7 @@ from .materialize_copies import materialize_copies
 from .materialize_operand_pads import materialize_operand_pads
 from .move_offsets_to_subview import move_offsets_to_subview
 from .normalize_amx_contractions import normalize_amx_contractions
+from .nowait_final_loops import nowait_final_loops
 from .outer_transpose_tile import outer_transpose_tile
 from .partition_linalg import partition_linalg
 from .pin_amx_off_tile_sizes import AMX_OFF_ATTR_NAME
@@ -105,6 +106,7 @@ __all__ = [
     "materialize_operand_pads",
     "move_offsets_to_subview",
     "normalize_amx_contractions",
+    "nowait_final_loops",
     "outer_transpose_tile",
     "partition_linalg",
     "pin_amx_off_tile_sizes",

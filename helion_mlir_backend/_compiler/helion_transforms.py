@@ -599,6 +599,17 @@ def serial_single_iterations() -> ir.Module:
     return schedule
 
 
+def nowait_final_loops() -> ir.Module:
+    """Schedule: a worksharing loop that ends its parallel region skips its
+    own barrier (the region's join barrier follows it)."""
+    ht.HelionTransformDialect.load()
+    with schedule_boilerplate() as (schedule, named_seq):
+        funcs = lh_transform.match_op(named_seq.bodyTarget, "func.func")
+        ht.nowait_final_loops(funcs)
+        transform.yield_()
+    return schedule
+
+
 def hoist_allocas() -> ir.Module:
     """Schedule: hoist every function's static stack buffers out of loops."""
     ht.HelionTransformDialect.load()
