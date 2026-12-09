@@ -131,14 +131,42 @@ def test_qk_norm_rope_one_head_tiles_lower() -> None:
 
 
 @pytest.mark.isolated
-def test_gather_copy_is_still_unsupported() -> None:
-    """Limit, kept visible: a gathered row stored unchanged leaves no linalg op
-    for the XeGPU stages (``materialize_tile_copies`` takes no rank-reducing
-    store), only a copy, which no layout takes. (Lighthouse's vector-to-XeGPU
-    conversion failed on it first; it skips a module with nothing to convert.)"""
-    args = [xpu_tensor(16, dtype=torch.int64), xpu_tensor(8192, 32, dtype=BF16), xpu_tensor(16, 32, dtype=BF16)]
+def _gather_args(fake: bool = True) -> list[object]:
+    if fake:
+        return [xpu_tensor(16, dtype=torch.int64), xpu_tensor(8192, 256, dtype=BF16),
+                xpu_tensor(16, 256, dtype=BF16)]
+    ids = torch.randint(0, 8192, (16,), device="xpu")
+    return [ids, torch.randn(8192, 256, dtype=BF16, device="xpu"),
+            torch.full((16, 256), float("nan"), dtype=BF16, device="xpu")]
+
+
+def test_gather_copy_lowers_one_row_per_tile() -> None:
+    """A gathered row stored unchanged (an embedding lookup), one row per tile: the
+    rank-reducing store is a ``linalg.copy`` at the row's rank
+    (``materialize_tile_copies``), which lowers as a 1D elementwise kernel."""
+    ir = lower_xpu(_kernel(gather_rows, [1, 32]), _gather_args(), stop_at="xevm")
+    assert "xegpu." not in ir
+    assert "mgpuMemAlloc" not in ir
+
+
+def test_gather_copy_of_several_rows_is_still_unsupported() -> None:
+    """Limit, kept visible: several gathered rows per tile are a gather of a vector
+    of positions, which no layout takes."""
     with pytest.raises(Exception, match="no XeGPU layout derived from its IR"):
-        lower_xpu(_kernel(gather_rows, [1, 32]), args)
+        lower_xpu(_kernel(gather_rows, [8, 32]), _gather_args())
+
+
+@pytest.mark.xpu_runtime
+@pytest.mark.isolated
+@pytest.mark.parametrize("cols", [32, 256])
+def test_gather_copy_runs(cols: int) -> None:
+    """Exact rows, every row written; another position order gives other rows."""
+    torch.manual_seed(0)
+    ids, table, out = _gather_args(fake=False)
+    _kernel(gather_rows, [1, cols])(ids, table, out)
+    torch.xpu.synchronize()
+    assert torch.equal(out.cpu(), table.cpu()[ids.cpu()])
+    assert not torch.equal(out.cpu(), table.cpu()[ids.roll(1).cpu()])
 
 
 def _rope64(x4: torch.Tensor, positions: torch.Tensor, cache3: torch.Tensor, heads: int) -> torch.Tensor:

@@ -11,8 +11,10 @@ lower. As a ``linalg.copy`` (which, unlike an identity ``linalg.generic``,
 canonicalization keeps), the tile copy lowers like an elementwise kernel.
 
 Exact pattern: the source of the ``parallel_insert_slice`` is a static-shape
-``tensor.extract_slice`` with the inserted slice's type; anything else (e.g. a
-rank-changing insert, a runtime-shaped tile) is left alone.
+``tensor.extract_slice`` with the inserted slice's type, or with it less unit dims
+(a rank-reducing store, e.g. an embedding's gathered row ``out[t, c] = w[ids[t], c]``
+stored into a ``[1, cols]`` slice: the copy is made at the tile's rank); anything
+else (e.g. a runtime-shaped tile) is left alone.
 """
 
 from mlir import ir
@@ -49,7 +51,9 @@ def materialize_tile_copy(insert: tensor.ParallelInsertSliceOp) -> bool:
         return False
     source_type = ir.RankedTensorType(source.type)
     sizes = list(insert.static_sizes)
-    if sizes != list(source_type.shape):
+    if ir.ShapedType.get_dynamic_size() in sizes:
+        return False
+    if [s for s in sizes if s != 1] != [s for s in source_type.shape if s != 1]:
         return False
     with ir.InsertionPoint(in_parallel), insert.location:
         destination = tensor.ExtractSliceOp(

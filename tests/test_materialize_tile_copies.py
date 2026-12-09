@@ -108,14 +108,51 @@ _COMPUTED = (
     [
         # The stored tile is computed (a linalg op stores it): nothing to do.
         (_COMPUTED, "[%off, 0] [32, 256] [1, 1]", "tensor<64x256xbf16>"),
-        # A rank-changing store (a unit dim added): not the exact pattern.
-        (_LOAD, "[0, %off, 0] [1, 32, 256] [1, 1, 1]", "tensor<1x64x256xbf16>"),
     ],
-    ids=["computed_tile", "rank_changing_store"],
+    ids=["computed_tile"],
 )
 def test_other_stores_are_left_alone(body: str, store_sizes: str, out: str) -> None:
     source = _grid_loop(body, store_sizes, out)
     assert _apply(source) == _parsed(source)
+
+
+def test_rank_changing_store_copies_at_the_tile_rank() -> None:
+    """A store adding a unit dim: the copy is of the tile's shape, into the slice
+    taken at the tile's rank."""
+    text = _apply(
+        _grid_loop(_LOAD, "[0, %off, 0] [1, 32, 256] [1, 1, 1]", "tensor<1x64x256xbf16>")
+    )
+    assert (
+        "tensor.extract_slice %arg3[0, %1, 0] [1, 32, 256] [1, 1, 1] : "
+        "tensor<1x64x256xbf16> to tensor<32x256xbf16>"
+    ) in text
+    assert re.search(
+        r"linalg\.copy [^\n]*ins\(%extracted_slice : tensor<32x256xbf16>\) "
+        r"outs\(%extracted_slice_0 : tensor<32x256xbf16>\)",
+        text,
+    )
+
+
+def test_gathered_row_store() -> None:
+    """An embedding lookup's row (``out[t, c] = w[ids[t], c]``, row tile 1): a 1D
+    tile at a position read from a tensor, stored into a ``[1, 256]`` slice."""
+    source = """
+#map = affine_map<(d0) -> (d0 * 256)>
+func.func @f(%w: tensor<1000x2048xbf16>, %ids: tensor<64xindex>, %o: tensor<64x2048xbf16>) -> tensor<64x2048xbf16> {
+  %r = scf.forall (%i, %j) in (64, 8) shared_outs(%s = %o) -> (tensor<64x2048xbf16>) {
+    %off = affine.apply #map(%j)
+    %row = tensor.extract %ids[%i] : tensor<64xindex>
+    %t = tensor.extract_slice %w[%row, %off] [1, 256] [1, 1] : tensor<1000x2048xbf16> to tensor<256xbf16>
+    scf.forall.in_parallel {
+      tensor.parallel_insert_slice %t into %s[%i, %off] [1, 256] [1, 1] : tensor<256xbf16> into tensor<64x2048xbf16>
+    }
+  }
+  return %r : tensor<64x2048xbf16>
+}
+"""
+    text = _apply(source)
+    assert re.search(r"linalg\.copy [^\n]*ins\(%extracted_slice : tensor<256xbf16>\)", text)
+    assert "[1, 256] [1, 1] : tensor<64x2048xbf16> to tensor<256xbf16>" in text
 
 
 def test_runtime_shaped_tile_is_left_alone() -> None:
