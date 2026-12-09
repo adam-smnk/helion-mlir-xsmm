@@ -590,6 +590,31 @@ def test_inouts_sharing_memory_are_still_rejected() -> None:
         run_direct(write_both, [x, x])
 
 
+def test_inouts_in_disjoint_parts_of_one_base_run_natively() -> None:
+    """Two written tensors that are disjoint contiguous parts of one allocation
+    (vLLM's ``[2, ...]`` kv_cache unbound into K and V) pass in place, natively:
+    one launch writes both."""
+    base = torch.randn(2, 16)
+    a, b = base[0], base[1]
+    run_direct(write_both, [a, b])
+    before = _calls(write_both, [a, b])
+    expected = base.clone()
+    expected[0] += 1.0
+    expected[1] *= 2.0
+    run_direct(write_both, [a, b])
+    assert _calls(write_both, [a, b]) == before + 1
+    torch.testing.assert_close(base, expected)
+
+
+def test_inouts_interleaved_in_one_base_are_rejected() -> None:
+    """Element-disjoint but interleaved windows of one base (every other
+    element) overlap in bytes: refused, natively and on the Python path."""
+    base = torch.randn(32)
+    a, b = base[0::2], base[1::2]
+    with pytest.raises(UnsupportedOperationError, match="share memory"):
+        run_direct(write_both, [a, b])
+
+
 def test_changed_none_argument_takes_the_python_run() -> None:
     x, y = torch.randn(8, 8), torch.randn(8, 8)
     run_direct(add_rows_into, [x, y, None])
