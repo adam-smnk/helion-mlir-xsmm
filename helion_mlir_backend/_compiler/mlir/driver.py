@@ -1022,23 +1022,35 @@ def _byte_span(t: torch.Tensor) -> tuple[int, int]:
 _PARAMETER_SIZE = re.compile(r"([A-Za-z_][A-Za-z_0-9]*)\.size\((\d+)\)")
 
 
-def _checked_by_plan(bound_kernel: BoundKernel) -> bool:
-    """Whether every size the trace of ``bound_kernel`` assumes is checked by its
-    native plan: a prepared call skips ``Kernel.bind``, which turns to a variant
-    for sizes the trace ruled out. A plan checks every static size of a tensor
-    parameter, so a size the trace fixed to a number (``hl.specialize``) is
-    checked; other assumptions (two sizes equal, a branch on a size) are not."""
+def _size_ties(bound_kernel: BoundKernel) -> list[tuple[int, int, int, int]] | None:
+    """The sizes that the trace of ``bound_kernel`` assumes equal, as ``(parameter,
+    dim, other parameter, other dim)``, if a prepared call checks everything the
+    trace assumes of the sizes; ``None`` if not. A prepared call skips
+    ``Kernel.bind``, which turns to a variant for sizes the trace ruled out. A
+    plan checks every static size of a tensor parameter, so a size the trace
+    fixed to a number (``hl.specialize``) is checked; the prepared run checks
+    the equalities of two tensor parameters' sizes (``torch._check(a.size(0) ==
+    b.size(0))``). Other assumptions (a branch on a size, a size computed from
+    others) are not checked."""
     from ..size_variants import _takes_any_size
     from ..size_variants import assumed_sizes
 
     if _takes_any_size(bound_kernel):
-        return True
-    names = set(bound_kernel.kernel.signature.parameters)
-    for what, _, expected in assumed_sizes(bound_kernel).conditions():
+        return []
+    index = {name: i for i, name in enumerate(bound_kernel.kernel.signature.parameters)}
+    sizes = assumed_sizes(bound_kernel)
+    ties = []
+    for what, _, expected in sizes.conditions():
         match = _PARAMETER_SIZE.fullmatch(what)
-        if match is None or match[1] not in names or not isinstance(expected, int):
-            return False
-    return True
+        if match is None or match[1] not in index:
+            return None
+        if isinstance(expected, int):
+            continue
+        other = _PARAMETER_SIZE.fullmatch(sizes.source(expected) or "")
+        if other is None or other[1] not in index:
+            return None
+        ties.append((index[match[1]], int(match[2]), index[other[1]], int(other[2])))
+    return ties
 
 
 def prepared_call(
@@ -1066,7 +1078,9 @@ def prepared_call(
     change the element count. A kernel with runtime sizes: a view of an
     argument with one runtime size, and ``result_shape``, may hold one -1,
     found from the element count per call; its prepared call is ``None`` if
-    its trace assumes anything of the sizes (``size_variants``). The first
+    its trace assumes more of the sizes than that some are numbers or equal to
+    others (``size_variants``, :func:`_size_ties`); a call whose sizes
+    contradict an assumed equality takes ``fallback``. The first
     native call happens after the kernel ran once (its plan is recorded on its
     first call)."""
     if bound_kernel._run is None:
@@ -1074,9 +1088,10 @@ def prepared_call(
     run = bound_kernel._run
     if native.module() is None or type(run).__name__ != "KernelRun":
         return None
-    if not bound_kernel.kernel.settings.static_shapes and not _checked_by_plan(
-        bound_kernel
-    ):
+    ties = (
+        [] if bound_kernel.kernel.settings.static_shapes else _size_ties(bound_kernel)
+    )
+    if ties is None or any(max(a, b) >= len(args) for a, _, b, _ in ties):
         return None
     varying = list(varying)
     bound = tuple(None if i in varying else arg for i, arg in enumerate(args))
@@ -1089,4 +1104,5 @@ def prepared_call(
         else [None] * len(varying),
         None if result_shape is None else tuple(result_shape),
         fallback,
+        ties,
     )

@@ -6,7 +6,8 @@
   other call takes the Python run, with its results and errors unchanged.
 - ``prepared_call`` takes views and a result shape with one -1 for such kernels,
   and refuses (``None``) a kernel whose trace assumes more of the sizes than its
-  plan checks.
+  plan checks: sizes fixed to numbers, and sizes of two tensor parameters assumed
+  equal (``torch._check`` in the device code), which each prepared call checks.
 - A first call that can't be planned (strides, an empty dim) leaves later calls
   to plan: one bound kernel serves every size.
 - A runtime scalar that is a runtime size gets its value from the call's sizes.
@@ -383,6 +384,189 @@ def test_prepared_call_of_a_size_one_variant_takes_only_one_row() -> None:
         out = call(xm)
         # The fallback, or the right values (not only the shape).
         assert out == "fallback" or torch.equal(out, xm * w)
+
+
+@helion.kernel(backend="mlir", static_shapes=False, config=_cfg(4, 16))
+def add_tied_rows(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+    m, n = x.shape
+    n = hl.specialize(n)
+    hl.specialize(y.size(1))
+    out = torch.empty([m, n], dtype=x.dtype, device=x.device)
+    for tm, tn in hl.tile([m, n]):
+        torch._check(y.size(0) == m)  # in the device code: host code stays metadata
+        out[tm, tn] = x[tm, tn] + y[tm, tn]
+    return out
+
+
+@helion.kernel(backend="mlir", static_shapes=False, config=_cfg(4, 16))
+def rows_like(x: torch.Tensor, like: torch.Tensor) -> torch.Tensor:
+    """``like`` is no entry argument: its plan takes its first call's shape."""
+    m, n = x.shape
+    n = hl.specialize(n)
+    out = torch.empty([m, n], dtype=x.dtype, device=x.device)
+    for tm, tn in hl.tile([m, n]):
+        torch._check(like.size(0) == m)
+        out[tm, tn] = x[tm, tn] * 2.0
+    return out
+
+
+@helion.kernel(backend="mlir", static_shapes=False, config=_cfg(4, 16))
+def gated_tied(halves: torch.Tensor, out: torch.Tensor) -> None:
+    rows, _, cols = halves.shape
+    cols = hl.specialize(cols)
+    hl.specialize(halves.size(1))
+    hl.specialize(out.size(1))
+    for r, c in hl.tile([rows, cols]):
+        torch._check(out.size(0) == rows)
+        out[r, c] = halves[r, 0, c] * halves[r, 1, c]
+
+
+@helion.kernel(backend="mlir", static_shapes=False, config=_cfg(4, 16))
+def rows_twice(x: torch.Tensor, like: torch.Tensor) -> torch.Tensor:
+    m, n = x.shape
+    n = hl.specialize(n)
+    out = torch.empty([m, n], dtype=x.dtype, device=x.device)
+    for tm, tn in hl.tile([m, n]):
+        torch._check(like.size(0) == 2 * m)  # computed from a size: not checked
+        out[tm, tn] = x[tm, tn] * 2.0
+    return out
+
+
+@needs_native
+def test_prepared_call_checks_tied_sizes() -> None:
+    """Sizes the trace assumes equal: the prepared call runs natively while they
+    are, and takes the fallback when they aren't; the kernel itself then
+    traces anew, as Helion does."""
+    x, y = torch.randn(4, 32), torch.randn(4, 32)
+    assert torch.equal(add_tied_rows(x, y), x + y)
+    bound = add_tied_rows.bind((x, y))
+    assert driver._size_ties(bound) in ([(0, 0, 1, 0)], [(1, 0, 0, 0)])
+    call = helion_mlir_backend.prepared_call(
+        bound, (x, y), [0, 1], lambda *v: "fallback"
+    )
+    assert call is not None
+    before = call.native_calls
+    for m in (1, 3, 33):
+        x, y = torch.randn(m, 32), torch.randn(m, 32)
+        out = call(x, y)
+        assert not isinstance(out, str) and torch.equal(out, x + y)
+    assert call.native_calls == before + 3
+    assert call(torch.randn(5, 32), torch.randn(6, 32)) == "fallback"
+    assert call(torch.randn(6, 32), torch.randn(5, 32)) == "fallback"
+    assert call.native_calls == before + 3
+    with pytest.raises(Exception):  # noqa: B017 - the trace's own error
+        add_tied_rows(torch.randn(5, 32), torch.randn(6, 32))
+
+
+@needs_native
+def test_prepared_call_checks_ties_the_plan_does_not() -> None:
+    """A tied parameter that is no entry argument keeps its first call's shape in
+    the plan, while the other one takes any size: only the prepared call's own
+    check refuses the mismatch."""
+    x, like = torch.randn(4, 32), torch.randn(4, 3)
+    assert torch.equal(rows_like(x, like), x * 2.0)
+    bound = rows_like.bind((x, like))
+    call = helion_mlir_backend.prepared_call(
+        bound, (x, like), [0], lambda v: "fallback"
+    )
+    assert call is not None
+    x = torch.randn(4, 32)
+    assert torch.equal(call(x), x * 2.0)
+    assert call(torch.randn(7, 32)) == "fallback"
+
+
+@needs_native
+def test_prepared_call_checks_ties_of_views() -> None:
+    """A viewed parameter's tied size is its view's (from the count)."""
+    x = torch.randn(4, 32)
+    out = torch.empty(4, 16)
+    gated_tied(x.unflatten(-1, (2, -1)), out)
+    bound = gated_tied.bind((x.unflatten(-1, (2, -1)), out))
+    call = helion_mlir_backend.prepared_call(
+        bound,
+        (x.unflatten(-1, (2, -1)), out),
+        [0, 1],
+        lambda *v: "fallback",
+        views=[(-1, 32), None],
+    )
+    assert call is not None
+    for m in (1, 9):
+        x, out = torch.randn(m, 32), torch.empty(m, 16)
+        assert call(x, out) is None
+        assert torch.equal(out, x[:, :16] * x[:, 16:])
+    assert call(torch.randn(3, 32), torch.empty(4, 16)) == "fallback"
+
+
+@needs_native
+def test_prepared_call_refused_for_computed_equality() -> None:
+    """A size assumed equal to one computed from another is no tie: refused. A
+    guard test: such traces were refused before ties were accepted too."""
+    x, like = torch.randn(4, 32), torch.randn(8, 3)
+    assert torch.equal(rows_twice(x, like), x * 2.0)
+    bound = rows_twice.bind((x, like))
+    assert helion_mlir_backend.prepared_call(bound, (x, like), [0], lambda v: 0) is None
+
+
+@helion.kernel(backend="mlir", static_shapes=False, config=_cfg(4, 16))
+def add_row_of(x: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+    """``b``'s dim 1 tied to ``x``'s rows."""
+    m, n = x.shape
+    n = hl.specialize(n)
+    hl.specialize(b.size(0))
+    out = torch.empty([m, n], dtype=x.dtype, device=x.device)
+    for tm, tn in hl.tile([m, n]):
+        torch._check(b.size(1) == m)
+        out[tm, tn] = x[tm, tn] + b[0, tm][:, None]
+    return out
+
+
+def _prepared_add_row_of() -> object:
+    x, b = torch.randn(4, 32), torch.randn(2, 4)
+    assert torch.equal(add_row_of(x, b), x + b[0][:, None])
+    bound = add_row_of.bind((x, b))
+    call = helion_mlir_backend.prepared_call(
+        bound, (x, b), [0, 1], lambda *v: "fallback"
+    )
+    assert call is not None
+    x, b = torch.randn(5, 32), torch.randn(2, 5)
+    assert torch.equal(call(x, b), x + b[0][:, None])
+    return call
+
+
+@needs_native
+@pytest.mark.parametrize(
+    "layout", [torch.strided, torch.jagged], ids=["strided", "jagged"]
+)
+def test_nested_tensor_in_a_tied_position_takes_fallback(layout) -> None:
+    """A tensor whose sizes can't be read plainly (a nested one) in a tied
+    position takes the fallback. Regression: reading its size for the tie
+    raised (an irregular dim; a jagged tensor's size)."""
+    call = _prepared_add_row_of()
+    nested = torch.nested.nested_tensor([torch.randn(4), torch.randn(5)], layout=layout)
+    assert call(torch.randn(4, 32), nested) == "fallback"
+
+
+@needs_native
+def test_fake_tensors_in_tied_positions_add_no_guards() -> None:
+    """Fake tensors of symbolic sizes take the fallback and leave their shape
+    environment as it was. Regression: reading their sizes for the ties added
+    guards to the caller's ``ShapeEnv``."""
+    from torch._dynamo.source import ConstantSource
+    from torch._subclasses.fake_tensor import FakeTensorMode
+    from torch.fx.experimental.symbolic_shapes import ShapeEnv
+
+    call = _prepared_add_row_of()
+    env = ShapeEnv()
+    mode = FakeTensorMode(shape_env=env)
+    x = mode.from_tensor(
+        torch.randn(5, 32), static_shapes=False, source=ConstantSource("x")
+    )
+    b = mode.from_tensor(
+        torch.randn(2, 5), static_shapes=False, source=ConstantSource("b")
+    )
+    guards, replacements = len(env.guards), dict(env.replacements)
+    assert call(x, b) == "fallback"
+    assert len(env.guards) == guards and dict(env.replacements) == replacements
 
 
 # -- a runtime size as a runtime scalar ---------------------------------------------

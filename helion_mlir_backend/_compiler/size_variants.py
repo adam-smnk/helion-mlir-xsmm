@@ -154,6 +154,13 @@ class AssumedSizes:
             self._seen = seen
         return self._conditions
 
+    def source(self, read: object) -> str | None:
+        """What ``read`` (a condition's value) reads, if it reads an argument's size,
+        stride or int as is: ``x.size(0)``."""
+        return next(
+            (what for _, what, _, other in self._symbols if other is read), None
+        )
+
     def violated(self, args: Sequence[object]) -> str | None:
         """The first condition that doesn't hold for ``args``."""
         for what, read, expected in self.conditions():

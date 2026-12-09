@@ -6,7 +6,7 @@
 // plan its first call recorded (driver._plan): checks the arguments,
 // allocates the host code's fresh tensors, calls the entry.
 // PreparedRun: a KernelRun with its other arguments bound
-// (driver.prepared_call).
+// (driver.prepared_call), and the size equalities its trace assumes checked.
 //
 // Runtime sizes: an entry argument's dim of size -1 has a symbol; a call binds
 // each symbol to the size of the first argument that has it, and every other
@@ -761,12 +761,52 @@ PyObject* run_dynamic_plan(KernelRun* self, PyObject* const* args,
   return THPVariable_Wrap(std::move(fresh[r.second]));
 }
 
+// A prepared call's tie: parameter ``a``'s size in dim ``da`` equals parameter
+// ``b``'s in ``db`` (sizes its kernel's trace assumed equal).
+struct Tie {
+  int a, da, b, db;
+};
+
+// The size of parameter ``i`` in ``dim`` for a call of ``args`` that passed
+// check_arguments (so a plain tensor parameter): the kernel's view of a viewed
+// one, as run_dynamic_plan finds it; -1 if there is none.
+int64_t param_size(const Plan* plan, PyObject* const* args, const std::vector<View>* views,
+                   int i, int dim) {
+  if (plan->params[i].kind != kTensor || !THPVariable_CheckExact(args[i])) return -1;
+  const at::Tensor& t = THPVariable_Unpack(args[i]);
+  try {
+    const auto* impl = t.unsafeGetTensorImpl();
+    if ((t.key_set() | kPlainCpu) != kPlainCpu || t.layout() != at::kStrided ||
+        impl->has_symbolic_sizes_strides())
+      return -1;
+    if (!(views && (*views)[i].set))
+      return dim < static_cast<int>(impl->sizes().size()) ? impl->sizes()[dim] : -1;
+    Ints sizes(plan->params[i].sizes);
+    if (dim >= static_cast<int>(sizes.size()) || !infer_size(sizes, impl->numel())) return -1;
+    return sizes[dim];
+  } catch (const c10::Error&) {
+    return -1;
+  }
+}
+
+// The first tie that ``args`` break, -1 if none.
+int broken_tie(const Plan* plan, PyObject* const* args, const std::vector<View>* views,
+               const std::vector<Tie>& ties) {
+  for (size_t k = 0; k < ties.size(); ++k) {
+    const Tie& tie = ties[k];
+    const int64_t size = param_size(plan, args, views, tie.a, tie.da);
+    if (size < 0 || size != param_size(plan, args, views, tie.b, tie.db))
+      return static_cast<int>(k);
+  }
+  return -1;
+}
+
 // Runs the plan natively for ``args``. Returns a new reference, or nullptr
 // with ``fallback`` set if the call must take the general path (nullptr
 // without it: a Python error).
 PyObject* run_plan(KernelRun* self, PyObject* const* args, Py_ssize_t nargs,
                    const std::vector<View>* views, const Ints* result_sizes,
-                   bool& fallback) {
+                   bool& fallback, const std::vector<Tie>* ties = nullptr) {
   fallback = true;
   const Plan* plan = self->plan;
   int refused_index;
@@ -776,6 +816,11 @@ PyObject* run_plan(KernelRun* self, PyObject* const* args, Py_ssize_t nargs,
       fallback = false;
     else
       note_refusal(self, refused, refused_index);
+    return nullptr;
+  }
+  // After check_arguments: each tensor parameter is a plain tensor.
+  if (const int k = ties ? broken_tie(plan, args, views, *ties) : -1; k >= 0) {
+    note_refusal(self, kRefusedArgument, (*ties)[k].b);
     return nullptr;
   }
   const auto& r = plan->result;
@@ -986,7 +1031,8 @@ PyObject* KernelRun_check(KernelRun* self, PyObject* args) {
 
 // --------------------------------------------------------------------------
 // PreparedRun: every call re-checks everything the KernelRun checks, plus
-// that the bound kernel still runs that KernelRun.
+// that the bound kernel still runs that KernelRun and that the sizes the
+// kernel's trace assumed equal are.
 
 struct PreparedRun {
   PyObject_HEAD
@@ -997,6 +1043,7 @@ struct PreparedRun {
   std::vector<int>* varying;
   std::vector<View>* views;  // one per argument
   Ints* result_sizes;        // or nullptr
+  std::vector<Tie>* ties;
   int valid;                 // the views fit the plan: -1 not yet checked
 };
 
@@ -1010,6 +1057,7 @@ void PreparedRun_dealloc(PreparedRun* self) {
   delete self->varying;
   delete self->views;
   delete self->result_sizes;
+  delete self->ties;
   Py_TYPE(self)->tp_free(reinterpret_cast<PyObject*>(self));
 }
 
@@ -1070,8 +1118,8 @@ PyObject* PreparedRun_call(PreparedRun* self, PyObject* vargs, PyObject* kwargs)
     for (Py_ssize_t i = 0; i < nargs; ++i) array[i] = PyTuple_GET_ITEM(self->args, i);
     for (size_t k = 0; k < varying.size(); ++k) array[varying[k]] = PyTuple_GET_ITEM(vargs, k);
     bool fallback;
-    PyObject* result =
-        run_plan(run, array.data(), nargs, self->views, self->result_sizes, fallback);
+    PyObject* result = run_plan(run, array.data(), nargs, self->views, self->result_sizes,
+                                fallback, self->ties);
     if (result || !fallback) return result;
   }
   return PyObject_Call(self->fallback, vargs, kwargs);
@@ -1082,13 +1130,14 @@ PyObject* PreparedRun_native_calls(PreparedRun* self, void*) {
   return PyLong_FromUnsignedLongLong(self->run->native_calls);
 }
 
-// prepare(bound, args, varying, views, result_sizes, fallback) -> PreparedRun;
-// views: one sizes tuple or None per varying position.
+// prepare(bound, args, varying, views, result_sizes, fallback[, ties]) ->
+// PreparedRun; views: one sizes tuple or None per varying position; ties:
+// [(a, da, b, db)], parameter a's size in dim da equals b's in db.
 PyObject* KernelRun_prepare(KernelRun* self, PyObject* a) {
-  PyObject *bound, *args, *varying, *views, *result_sizes, *fallback;
+  PyObject *bound, *args, *varying, *views, *result_sizes, *fallback, *tie_list = nullptr;
   if (!initialized(self->general, "KernelRun") ||
-      !PyArg_ParseTuple(a, "OO!OOOO", &bound, &PyTuple_Type, &args, &varying, &views,
-                        &result_sizes, &fallback))
+      !PyArg_ParseTuple(a, "OO!OOOO|O", &bound, &PyTuple_Type, &args, &varying, &views,
+                        &result_sizes, &fallback, &tie_list))
     return nullptr;
   Ints positions, sizes;
   if (!read_ints(varying, positions) ||
@@ -1114,6 +1163,22 @@ PyObject* KernelRun_prepare(KernelRun* self, PyObject* a) {
     if (!PyErr_Occurred()) PyErr_SetString(PyExc_ValueError, "prepare: bad views");
     return nullptr;
   }
+  std::vector<Tie> ties;
+  PyObject* ft = tie_list && tie_list != Py_None ? PySequence_Fast(tie_list, "ties") : nullptr;
+  if (tie_list && tie_list != Py_None && !ft) return nullptr;
+  for (Py_ssize_t k = 0; ok && ft && k < PySequence_Fast_GET_SIZE(ft); ++k) {
+    Tie tie;
+    ok = PyArg_ParseTuple(PySequence_Fast_GET_ITEM(ft, k), "iiii", &tie.a, &tie.da, &tie.b,
+                          &tie.db) &&
+        tie.a >= 0 && tie.a < nargs && tie.b >= 0 && tie.b < nargs && tie.da >= 0 &&
+        tie.db >= 0;
+    ties.push_back(tie);
+  }
+  Py_XDECREF(ft);
+  if (!ok) {
+    if (!PyErr_Occurred()) PyErr_SetString(PyExc_ValueError, "prepare: bad ties");
+    return nullptr;
+  }
   auto* out = PyObject_New(PreparedRun, &PreparedRunType);
   if (!out) return nullptr;
   for (PyObject* o : {reinterpret_cast<PyObject*>(self), bound, args, fallback}) Py_INCREF(o);
@@ -1124,6 +1189,7 @@ PyObject* KernelRun_prepare(KernelRun* self, PyObject* a) {
   out->varying = new std::vector<int>(positions.begin(), positions.end());
   out->views = new std::vector<View>(std::move(view_list));
   out->result_sizes = result_sizes == Py_None ? nullptr : new Ints(std::move(sizes));
+  out->ties = new std::vector<Tie>(std::move(ties));
   out->valid = -1;
   return reinterpret_cast<PyObject*>(out);
 }
@@ -1141,7 +1207,7 @@ PyMethodDef KernelRun_methods[] = {
     {"install", reinterpret_cast<PyCFunction>(KernelRun_install), METH_VARARGS,
      "install the plan (from the planner)"},
     {"prepare", reinterpret_cast<PyCFunction>(KernelRun_prepare), METH_VARARGS,
-     "prepare(bound, args, varying, views, result_sizes, fallback) -> PreparedRun"},
+     "prepare(bound, args, varying, views, result_sizes, fallback[, ties]) -> PreparedRun"},
     {"check", reinterpret_cast<PyCFunction>(KernelRun_check), METH_VARARGS,
      "check(*args) -> None or (refusal, index): the plan's checks, running nothing"},
     {nullptr, nullptr, 0, nullptr}};
