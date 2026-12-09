@@ -308,7 +308,10 @@ def _dynamic_native_call(
     address = ctypes.cast(entry._func, ctypes.c_void_p).value
     return extension.EntryCall(
         address,
-        [(arg.shape, arg.dtype, arg.role == "inout") for arg in entry.args],
+        [
+            (arg.shape, arg.dtype, arg.role == "inout", arg.row_stride)
+            for arg in entry.args
+        ],
         entry.target.buffer_alignment,
         table,
     )
@@ -515,23 +518,23 @@ def _runtime_size_plan(
     why: list[str],
 ) -> tuple | None:
     """``plan`` for an entry with runtime sizes: each tensor parameter that is an
-    entry argument with a runtime size takes any size there (-1, contiguous,
-    whatever this call's strides; ``params`` is changed in place), and each
-    fresh tensor gets its sizes from its entry argument's symbols. ``None``
-    (reason in ``why``) if a fresh tensor isn't an entry argument, or a fresh
-    size has a symbol no parameter binds."""
-    from ..execution import _contiguous_strides
-
+    entry argument with a runtime size takes any size there (-1, contiguous
+    or rows its entry argument's row stride apart, whatever this call's
+    strides; ``params`` is changed in place), and each fresh tensor gets its
+    sizes from its entry argument's symbols. ``None`` (reason in ``why``) if a
+    fresh tensor isn't an entry argument, or a fresh size has a symbol no
+    parameter binds."""
     sources, fresh, result = plan
     table = native_call.symbols
-    patterns: dict[tuple[Source, int], list[int]] = {}
+    patterns: dict[tuple[Source, int], tuple[list[int], int]] = {}
     for (kind, index), arg, syms in zip(sources, entry.args, table, strict=True):
         if kind == Source.SYMBOL:
             continue
         pattern = [
             -1 if sym >= 0 else size for size, sym in zip(arg.shape, syms, strict=True)
         ]
-        if patterns.setdefault((kind, index), pattern) != pattern:
+        layout = (pattern, arg.row_stride)
+        if patterns.setdefault((kind, index), layout) != layout:
             why.append(f"entry argument {arg.name}: two entry arguments of one tensor")
             return None
     bound = {
@@ -542,13 +545,14 @@ def _runtime_size_plan(
         if sym >= 0
     }
     for index, param in enumerate(params):
-        pattern = patterns.get((Source.PARAM, index))
+        pattern, row_stride = patterns.get((Source.PARAM, index), (None, 0))
         if param[0] != 0 or pattern is None or -1 not in pattern:
             continue
-        # Any size there, contiguous, whatever this call's strides: one bound
-        # kernel serves every size, so its first call's layout is no rule.
-        _, dtype, shape, _ = param
-        params[index] = (0, dtype, tuple(pattern), _contiguous_strides(shape))
+        # Any size there, whatever this call's strides: one bound kernel serves
+        # every size, so its first call's layout is no rule. Contiguous (no
+        # strides), or rows the entry argument's row stride apart.
+        _, dtype, _, _ = param
+        params[index] = (0, dtype, tuple(pattern), (row_stride,) if row_stride else ())
     fresh_syms = []
     for index, (dtype, shape) in enumerate(fresh):
         at = [i for i, source in enumerate(sources) if source == (Source.FRESH, index)]
@@ -734,8 +738,9 @@ def call_entry(
     """Call ``entry`` with one value per argument; returns the inout tensors.
 
     The entry's target checks each tensor (e.g. its device) and prepares and
-    finishes the call. Tensors are passed contiguous (a copy for strided ones,
-    copied back for inouts) and with their data aligned to the target's
+    finishes the call. Tensors are passed in their entry argument's layout,
+    contiguous or rows held apart (a copy for others, copied back for inouts,
+    :func:`_laid_out`) and with their data aligned to the target's
     ``buffer_alignment`` (a copy likewise). An input that overlaps an inout is
     cloned so the ``restrict`` arguments hold, unless it reads what the kernel wrote
     earlier (:func:`_reads_earlier_writes`); overlapping inouts are rejected. Runtime
@@ -788,17 +793,23 @@ def call_entry(
     ]
     staged = [
         _aligned(
-            # A negative or conjugate view's storage holds the values unnegated
-            # (unconjugated): the kernel gets a materialized copy (written back
-            # for inouts), which never aliases an inout.
-            tensor.resolve_conj().resolve_neg().contiguous()
-            if tensor.is_neg() or tensor.is_conj()
-            else tensor.clone(memory_format=torch.contiguous_format)
-            if role == "in" and not as_is and _overlaps_any(tensor, inout_spans)
-            else tensor.contiguous(),
+            _laid_out(
+                # A negative or conjugate view's storage holds the values unnegated
+                # (unconjugated): the kernel gets a materialized copy (written back
+                # for inouts), which never aliases an inout.
+                tensor.resolve_conj().resolve_neg().contiguous()
+                if tensor.is_neg() or tensor.is_conj()
+                else tensor.clone(memory_format=torch.contiguous_format)
+                if role == "in" and not as_is and _overlaps_any(tensor, inout_spans)
+                else tensor,
+                arg.row_stride,
+            ),
             target.buffer_alignment,
+            arg.row_stride,
         )
-        for tensor, role, as_is in zip(tensors, roles, passed_as_is, strict=True)
+        for tensor, role, as_is, arg in zip(
+            tensors, roles, passed_as_is, tensor_args, strict=True
+        )
     ]
     buffers = iter(staged)
     arguments = [
@@ -928,12 +939,64 @@ def _share_elements(a: torch.Tensor, b: torch.Tensor) -> bool:
     return bool(torch.isin(elements(a), elements(b)).any())
 
 
-def _aligned(tensor: torch.Tensor, alignment: int) -> torch.Tensor:
-    """``tensor``, or a copy of it whose data starts at a multiple of
-    ``alignment`` bytes (the caching allocators return aligned blocks)."""
+def _row_strides(shape: Sequence[int], row_stride: int) -> tuple[int, ...]:
+    """The strides of rows ``row_stride`` apart (contiguous rows for -1, a
+    row stride given per call), each row contiguous."""
+    from ..execution import _contiguous_strides
+
+    strides = _contiguous_strides(shape)
+    return strides if row_stride < 0 else (row_stride, *strides[1:])
+
+
+def _has_rows(tensor: torch.Tensor, row_stride: int) -> bool:
+    """``tensor`` is laid out as rows ``row_stride`` apart (for -1, any stride
+    that keeps rows apart; any for at most one row), each row contiguous, as
+    an entry argument of that row stride takes it."""
+    expected = _row_strides(tensor.shape, row_stride)
+    if row_stride < 0 and tensor.dim() and tensor.size(0) > 1:
+        if tensor.stride(0) < expected[0]:
+            return False
+        expected = (tensor.stride(0), *expected[1:])
+    return all(
+        stride == want or size <= 1
+        for size, stride, want in zip(
+            tensor.shape, tensor.stride(), expected, strict=True
+        )
+    )
+
+
+def _laid_out(tensor: torch.Tensor, row_stride: int) -> torch.Tensor:
+    """``tensor`` in the layout its entry argument takes: contiguous, or (a
+    ``row_stride``) rows that far apart; a copy if it isn't."""
+    if not row_stride:
+        return tensor.contiguous()
+    if _has_rows(tensor, row_stride):
+        return tensor
+    copy = torch.empty_strided(
+        tensor.shape,
+        _row_strides(tensor.shape, row_stride),
+        dtype=tensor.dtype,
+        device=tensor.device,
+    )
+    return copy.copy_(tensor)
+
+
+def _aligned(tensor: torch.Tensor, alignment: int, row_stride: int = 0) -> torch.Tensor:
+    """``tensor``, or a copy of it in its layout (:func:`_laid_out`) whose data
+    starts at a multiple of ``alignment`` bytes (the caching allocators return
+    aligned blocks)."""
     if alignment <= 1 or not tensor.numel() or tensor.data_ptr() % alignment == 0:
         return tensor
-    copy = tensor.clone(memory_format=torch.contiguous_format)
+    copy = (
+        torch.empty_strided(
+            tensor.shape,
+            _row_strides(tensor.shape, row_stride),
+            dtype=tensor.dtype,
+            device=tensor.device,
+        ).copy_(tensor)
+        if row_stride
+        else tensor.clone(memory_format=torch.contiguous_format)
+    )
     if copy.data_ptr() % alignment:
         raise UnsupportedOperationError(
             f"cannot pass a {alignment}-byte aligned copy of a tensor",

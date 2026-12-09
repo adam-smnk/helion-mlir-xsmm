@@ -11,7 +11,8 @@
 // Runtime sizes: an entry argument's dim of size -1 has a symbol; a call binds
 // each symbol to the size of the first argument that has it, and every other
 // argument with that symbol must agree (driver._check_sizes). Such arguments
-// are contiguous, and the descriptors get the call's sizes.
+// are contiguous, or rows a fixed stride apart (a spec's row_stride: the
+// entry's memref layout), and the descriptors get the call's sizes.
 //
 // A tensor of no elements is passed as a zeroed stand-in of its sizes, each
 // at least 1 (as execution._packed_args does): the kernel accesses none of its
@@ -131,7 +132,9 @@ bool read_dtype(PyObject* obj, at::ScalarType& out) {
 // A plain tensor of exactly these dtype, sizes and strides, its data aligned;
 // its data pointer in ``ptr``, 0 for a tensor of no elements (call_entry passes
 // a stand-in). A size of -1 in ``sizes`` takes any size; the tensor must then
-// be contiguous (``strides`` unused), and ``actual``, if given, gets its sizes.
+// be contiguous, or with ``strides`` of one entry hold its rows that far apart
+// (-1: any distance that keeps them apart), each row contiguous, and
+// ``actual``, if given, gets its sizes.
 // A tensor whose metadata cannot be read (a c10 error) does not match.
 bool tensor_matches(const at::Tensor& t, at::ScalarType dtype, const Ints& sizes,
                     const Ints& strides, int64_t alignment, int64_t& ptr,
@@ -151,7 +154,12 @@ bool tensor_matches(const at::Tensor& t, at::ScalarType dtype, const Ints& sizes
       Ints own(t_sizes.begin(), t_sizes.end());
       for (size_t i = 0; i < sizes.size(); ++i)
         if (sizes[i] == -1 ? own[i] < 0 : own[i] != sizes[i]) return false;
-      const Ints contiguous = contiguous_strides(own);
+      Ints contiguous = contiguous_strides(own);
+      if (strides.size() == 1 && sizes.size() > 1) {
+        // Rows that far apart, or for -1 any distance that keeps them apart.
+        if (strides[0] == -1 && own[0] > 1 && t_strides[0] < numel(own) / own[0]) return false;
+        contiguous[0] = strides[0] == -1 ? t_strides[0] : strides[0];
+      }
       for (size_t i = 0; i < sizes.size(); ++i)
         if (t_strides[i] != contiguous[i] && own[i] != 1) return false;
       if (actual) *actual = std::move(own);
@@ -187,6 +195,7 @@ struct ArgSpec {
   Ints sizes, strides;  // sizes: -1 at a runtime dim (strides then per call)
   Ints syms;            // per dim: its symbol, -1 for a static size
   int64_t nbytes;       // static specs only
+  int64_t row_stride;   // dim 0's stride (rows apart): fixed, -1 the call's; 0: contiguous
   bool inout;
   bool dynamic;
   bool scalar;          // an int64 runtime scalar: the value of syms[0]
@@ -212,6 +221,25 @@ Ints spec_sizes(const ArgSpec& spec, const Ints& symvals) {
   return sizes;
 }
 
+// The strides entry argument ``spec`` takes for ``sizes``: contiguous, or
+// rows its row stride apart (``row``, the call's, for a row stride of -1).
+Ints spec_strides(const ArgSpec& spec, const Ints& sizes, int64_t row = 0) {
+  Ints strides = contiguous_strides(sizes);
+  if (spec.row_stride && !strides.empty())
+    strides[0] = spec.row_stride > 0 ? spec.row_stride : row ? row : strides[0];
+  return strides;
+}
+
+// The bytes from the first to past the last element of entry argument
+// ``spec`` of ``sizes`` (0 without elements).
+int64_t spec_span(const ArgSpec& spec, const Ints& sizes, int64_t row = 0) {
+  if (numel(sizes) == 0) return 0;
+  const Ints strides = spec_strides(spec, sizes, row);
+  int64_t last = 0;
+  for (size_t d = 0; d < sizes.size(); ++d) last += (sizes[d] - 1) * strides[d];
+  return static_cast<int64_t>(c10::elementSize(spec.dtype)) * (last + 1);
+}
+
 // Binds symbol ``sym`` to ``value`` or checks it against its binding.
 bool bind_symbol(Ints& symvals, int64_t sym, int64_t value) {
   if (value < 0) return false;
@@ -223,9 +251,10 @@ PyTypeObject EntryCallType = {PyVarObject_HEAD_INIT(nullptr, 0)};
 
 // Checks the pointers for aliasing (no inout overlaps another argument),
 // fills the descriptors and calls the entry without the GIL. ``sizes``: each
-// argument's sizes in this call (an entry with runtime sizes), else nullptr.
+// argument's sizes in this call (an entry with runtime sizes), else nullptr;
+// ``rows``: each argument's row stride in this call (for a spec's -1).
 bool call_entry(EntryCall* self, const Ints& pointers,
-                const std::vector<Ints>* sizes = nullptr) {
+                const std::vector<Ints>* sizes = nullptr, const Ints* rows = nullptr) {
   const auto& specs = *self->specs;
   const size_t n = specs.size();
   Ints words(*self->words);
@@ -250,8 +279,7 @@ bool call_entry(EntryCall* self, const Ints& pointers,
   } else {
     Ints nbytes(n);
     for (size_t i = 0; i < n; ++i)
-      nbytes[i] = specs[i].scalar ? 0
-          : static_cast<int64_t>(c10::elementSize(specs[i].dtype)) * numel((*sizes)[i]);
+      nbytes[i] = specs[i].scalar ? 0 : spec_span(specs[i], (*sizes)[i], rows ? (*rows)[i] : 0);
     for (size_t i = 0; i < n; ++i) {
       if (!specs[i].inout || specs[i].scalar) continue;
       const int64_t start = pointers[i], end = start + nbytes[i];
@@ -271,7 +299,7 @@ bool call_entry(EntryCall* self, const Ints& pointers,
       words[slot] = words[slot + 1] = pointers[i];
       if (specs[i].dynamic) {
         const Ints& own = (*sizes)[i];
-        const Ints strides = contiguous_strides(own);
+        const Ints strides = spec_strides(specs[i], own, rows ? (*rows)[i] : 0);
         const size_t rank = own.size();
         for (size_t d = 0; d < rank; ++d) {
           words[slot + 3 + d] = own[d];
@@ -345,9 +373,10 @@ int EntryCall_init(EntryCall* self, PyObject* args, PyObject*) {
   for (Py_ssize_t i = 0; i < PySequence_Fast_GET_SIZE(fast); ++i) {
     PyObject *sizes, *dtype;
     int inout;
+    long long row_stride = 0;
     ArgSpec spec;
-    bool ok = PyArg_ParseTuple(PySequence_Fast_GET_ITEM(fast, i), "OOp", &sizes, &dtype,
-                               &inout) &&
+    bool ok = PyArg_ParseTuple(PySequence_Fast_GET_ITEM(fast, i), "OOp|L", &sizes, &dtype,
+                               &inout, &row_stride) &&
         read_ints(sizes, spec.sizes) && read_dtype(dtype, spec.dtype);
     if (ok && fast_syms) {
       ok = i < PySequence_Fast_GET_SIZE(fast_syms) &&
@@ -379,7 +408,17 @@ int EntryCall_init(EntryCall* self, PyObject* args, PyObject*) {
       Py_XDECREF(fast_syms);
       return -1;
     }
-    spec.strides = contiguous_strides(spec.sizes);
+    // Rows apart: a runtime row count (dim 0), rows of static sizes.
+    if (ok && row_stride &&
+        (row_stride < -1 || spec.scalar || spec.sizes.size() < 2 || spec.sizes[0] != -1 ||
+         std::count(spec.sizes.begin() + 1, spec.sizes.end(), -1))) {
+      PyErr_SetString(PyExc_ValueError, "EntryCall: a row stride needs runtime rows of static sizes");
+      Py_DECREF(fast);
+      Py_XDECREF(fast_syms);
+      return -1;
+    }
+    spec.row_stride = row_stride;
+    spec.strides = spec_strides(spec, spec.sizes);
     spec.nbytes = spec.dynamic
         ? -1
         : static_cast<int64_t>(c10::elementSize(spec.dtype)) * numel(spec.sizes);
@@ -772,7 +811,7 @@ PyObject* run_dynamic_plan(KernelRun* self, PyObject* const* args,
     }
     fresh.push_back(fresh_tensor(own, f.dtype));
   }
-  Ints pointers(n);
+  Ints pointers(n), rows(n, 0);
   for (size_t i = 0; i < n; ++i) {
     const auto& s = plan->sources[i];
     if (specs[i].scalar) continue;  // its value: the symbol's (call_entry)
@@ -782,13 +821,18 @@ PyObject* run_dynamic_plan(KernelRun* self, PyObject* const* args,
         s.first == kParam ? THPVariable_Unpack(args[s.second]) : fresh[s.second];
     // A viewed tensor: contiguous, of the entry's number of elements.
     Ints own = viewed ? Ints(t.sizes().begin(), t.sizes().end()) : sizes[i];
+    // A row stride of the call's (checked against the plan's when planned).
+    if (specs[i].row_stride == -1 && !viewed && t.dim() > 0) {
+      rows[i] = t.stride(0);
+      if (own[0] > 1 && rows[i] < numel(own) / own[0]) return refuse(kRefusedEntryArg, i);
+    }
     if ((viewed && numel(own) != numel(sizes[i])) ||
-        !tensor_matches(t, specs[i].dtype, own, contiguous_strides(own), entry->alignment,
-                        pointers[i]))
+        !tensor_matches(t, specs[i].dtype, own, spec_strides(specs[i], own, rows[i]),
+                        entry->alignment, pointers[i]))
       return refuse(kRefusedEntryArg, i);
   }
   // ``args`` (owned by our caller) and ``fresh`` keep the tensors alive.
-  if (!call_entry(entry, pointers, &sizes)) return refuse(kRefusedAliasing, -1);
+  if (!call_entry(entry, pointers, &sizes, &rows)) return refuse(kRefusedAliasing, -1);
   fallback = false;
   ++self->native_calls;
   if (r.second < 0) Py_RETURN_NONE;
@@ -1117,8 +1161,9 @@ bool validate(const PreparedRun* self) {
         (plan->result.first == kParam && plan->result.second == static_cast<int>(i)))
       return false;
     // A parameter with a runtime size: one, found from the view's count per
-    // call (run_dynamic_plan); views of a static one are static.
-    if (open(p.sizes) ? open(p.sizes) != 1
+    // call (run_dynamic_plan), and contiguous (no row stride); views of a
+    // static one are static.
+    if (open(p.sizes) ? open(p.sizes) != 1 || !p.strides.empty()
                       : open(views[i].sizes) || p.strides != contiguous_strides(p.sizes) ||
                             numel(p.sizes) != numel(views[i].sizes))
       return false;

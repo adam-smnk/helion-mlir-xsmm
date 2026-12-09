@@ -206,7 +206,8 @@ class MLIRModuleBuilder:
         scalars = list(signature.scalars.values())
         tensor_types = [self._tensor_type(ref.name) for ref in refs]
         arg_types = [
-            ir.MemRefType.get(list(t.shape), t.element_type) for t in tensor_types
+            _entry_memref_type(t, ref.fake)
+            for t, ref in zip(tensor_types, refs, strict=True)
         ]
         arg_types += [_scalar_type(scalar) for scalar in scalars]
         arg_attrs = [
@@ -280,6 +281,55 @@ class MLIRModuleBuilder:
         self.context.contractions = ContractionPlan.from_graphs(
             [graph_info.graph for graph_info in self.hf.device_ir.graphs]
         )
+
+
+def row_stride(shape: list[int], fake: torch.Tensor) -> int:
+    """The row stride of a tensor argument with a runtime row count and dense
+    rows of static sizes that the example tensor holds apart (a view of a
+    wider tensor, e.g. K of a fused QKV): a number, or -1 for a runtime one
+    (Helion's symbol for it); 0 if it has none (contiguous, or not of that
+    form). The entry then takes such rows in place."""
+    if len(shape) < 2 or not ir.ShapedType.is_dynamic_size(shape[0]):
+        return 0
+    if any(ir.ShapedType.is_dynamic_size(size) for size in shape[1:]):
+        return 0
+    strides = [_static_int(stride) for stride in fake.stride()]
+    dense = 1
+    for size, stride in zip(reversed(shape[1:]), reversed(strides[1:]), strict=True):
+        if stride is None or (stride != dense and size != 1):
+            return 0
+        dense *= size
+    outer = strides[0]
+    if outer is not None:
+        return outer if outer > dense else 0
+    return -1
+
+
+def _static_int(value: object) -> int | None:
+    """``value`` as an int if it is one, or a symbolic int of a known value."""
+    if isinstance(value, int):
+        return value
+    node = getattr(value, "node", None)
+    known = node.maybe_as_int() if node is not None else None
+    return known if isinstance(known, int) else None
+
+
+def _entry_memref_type(tensor_type: ir.RankedTensorType, fake: torch.Tensor) -> ir.Type:
+    """The entry's memref of ``tensor_type``: contiguous, or rows at the example
+    tensor's fixed row stride (:func:`row_stride`)."""
+    shape = list(tensor_type.shape)
+    outer = row_stride(shape, fake)
+    if not outer:
+        return ir.MemRefType.get(shape, tensor_type.element_type)
+    inner = []
+    step = 1
+    for size in reversed(shape[1:]):
+        inner.append(step)
+        step *= size
+    if outer < 0:
+        outer = ir.ShapedType.get_dynamic_stride_or_offset()
+    layout = ir.StridedLayoutAttr.get(0, [outer, *reversed(inner)])
+    return ir.MemRefType.get(shape, tensor_type.element_type, layout=layout)
 
 
 def _scalar_type(scalar: ScalarArg) -> ir.Type:

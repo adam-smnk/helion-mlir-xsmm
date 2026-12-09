@@ -116,6 +116,10 @@ class EntryArg:
     shape: tuple[int, ...]
     """``-1`` for a size only known at run time; ``()`` for a scalar."""
     dtype: torch.dtype
+    row_stride: int = 0
+    """The stride of dim 0 of a memref of dense rows held apart (its other
+    dims contiguous): a number, or -1 for one given per call; 0 for a
+    contiguous memref."""
 
 
 _LAMBDIFY = [
@@ -495,6 +499,7 @@ def entry_args(module: ir.Module, entry: str) -> tuple[EntryArg, ...]:
     for arg_type, attrs in zip(arg_types, ir.ArrayAttr(arg_attrs), strict=True):
         attrs = ir.DictAttr(attrs)
         role = ir.StringAttr(attrs["helion.role"]).value
+        row_stride = 0
         if role == "scalar":
             shape: tuple[int, ...] = ()
             element_type = arg_type
@@ -505,6 +510,10 @@ def entry_args(module: ir.Module, entry: str) -> tuple[EntryArg, ...]:
                 for size in memref.shape
             )
             element_type = memref.element_type
+            if isinstance(memref.layout, ir.StridedLayoutAttr):
+                row_stride = memref.layout.strides[0]
+                if row_stride == ir.ShapedType.get_dynamic_stride_or_offset():
+                    row_stride = -1
         dtype = mlir_dtype_to_torch(str(element_type))
         if "helion.dtype" in attrs:
             dtype = getattr(torch, ir.StringAttr(attrs["helion.dtype"]).value)
@@ -520,6 +529,7 @@ def entry_args(module: ir.Module, entry: str) -> tuple[EntryArg, ...]:
                 else None,
                 shape,
                 dtype,
+                row_stride,
             )
         )
     return tuple(args)

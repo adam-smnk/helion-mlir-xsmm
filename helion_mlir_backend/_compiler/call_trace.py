@@ -124,6 +124,16 @@ class CallExplanation:
 def _describe_param(param: tuple) -> str:
     kind, value, sizes, strides = param
     if kind == 0:
+        if -1 in sizes and len(strides) < len(sizes):
+            # A runtime-size parameter: contiguous, or rows a fixed stride apart.
+            layout = (
+                "contiguous"
+                if not strides
+                else "contiguous rows held apart"
+                if strides[0] < 0
+                else f"rows {strides[0]} apart, each contiguous"
+            )
+            return f"{value} tensor of shape {sizes}, {layout}"
         return f"{value} tensor of shape {sizes}, strides {strides}"
     if kind == 4:
         return f"function {value.__qualname__} with the planned cell values"
