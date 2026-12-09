@@ -71,6 +71,7 @@ from .widen_misread_amx_operands import widen_misread_amx_operands
 from .widen_transposes import widen_transposes
 from .write_accumulator_results import write_accumulator_results
 from .write_chained_accumulators import write_chained_accumulators
+from .yield_slices_in_place import yield_slices_in_place
 
 __all__ = [
     "AMX_OFF_ATTR_NAME",
@@ -140,4 +141,5 @@ __all__ = [
     "widen_transposes",
     "write_accumulator_results",
     "write_chained_accumulators",
+    "yield_slices_in_place",
 ]

@@ -150,6 +150,18 @@ def carried_in_place() -> ir.Module:
     return schedule
 
 
+def yield_slices_in_place() -> ir.Module:
+    """Schedule: loop-carried leading slices of larger tiles written into the carried
+    buffer (``yield_slices_in_place``). No cleanup."""
+    ht.HelionTransformDialect.load()
+    with schedule_boilerplate() as (schedule, named_seq):
+        ht.yield_slices_in_place(
+            lh_transform.match_op(named_seq.bodyTarget, "func.func")
+        )
+        transform.yield_()
+    return schedule
+
+
 def contract_mul_add() -> ir.Module:
     """Schedule: products only added to something may fuse with the addition
     (``contract_mul_add``), for ``math-uplift-to-fma``."""

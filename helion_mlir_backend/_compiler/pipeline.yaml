@@ -132,6 +132,9 @@ Pipeline:
   ## Loop-carried values written into their iter_args, not into the empties
   ## hoist_loops took out of the loop (else a buffer and a copy per iteration).
   - schedule: "helion_transforms.py[gen=carried_in_place]"
+  ## A carried value that is the leading rows of a padded tile (an AMX accumulator of
+  ## fewer than 16 rows) copied into the carried buffer: else a buffer per iteration.
+  - schedule: "helion_transforms.py[gen=yield_slices_in_place]"
   - schedule: "vectorization.py[gen=simplify_vector_ops]"
   ## Transposes (e.g. of operand packs) as shuffles, of the widest elements they keep whole.
   - schedule: "helion_transforms.py[gen=lower_transposes]"
