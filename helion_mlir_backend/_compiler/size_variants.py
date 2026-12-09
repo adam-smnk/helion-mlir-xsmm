@@ -6,8 +6,9 @@ does it broadcast?) or ``a == b``, or takes ``int(size)``. The ``ShapeEnv`` then
 the size, by a number or by another size, and records a guard that Helion doesn't act on.
 The compile is only right for calls where the replacement holds. A branch on a size in a
 function the kernel calls is settled the same way, also without a replacement
-(``n > 2``). Torch's own checks count by their replacements only: where the example's
-answer was no, they took the general path.
+(``n > 2``), and so is a ``torch._check`` of the kernel's device code (``m <= n``), whose
+guard torch files under Helion's frames. Torch's own checks count by their replacements
+only: where the example's answer was no, they took the general path.
 
 ``Kernel.bind`` finds such a compile by Helion's key. If the call's sizes contradict it, the
 call gets a variant: one made earlier that agrees with them, else a new trace. Variants
@@ -92,9 +93,12 @@ def _parts(
             )
 
 
-def _symbols(bound: BoundKernel) -> Iterator[tuple[bool, str, sympy.Symbol, Reader]]:
-    """The symbols that the trace began with: whether it is a tensor's size, its name,
-    the symbol, how to read its value from the arguments."""
+def _symbols(
+    bound: BoundKernel,
+) -> Iterator[tuple[bool | None, str, sympy.Symbol, Reader]]:
+    """The symbols that the trace began with: whether it is a tensor's size (``None``:
+    an int argument; ``False``: a stride), its name, the symbol, how to read its value
+    from the arguments."""
     parameters = bound.kernel.signature.parameters.values()
     for index, (parameter, fake) in enumerate(
         zip(parameters, bound.fake_args, strict=True)
@@ -109,7 +113,7 @@ def _symbols(bound: BoundKernel) -> Iterator[tuple[bool, str, sympy.Symbol, Read
 
         for name, read, value in _parts(fake, parameter.name, argument):
             if isinstance(value, torch.SymInt):
-                found = [(False, name, value, read)]
+                found = [(None, name, value, read)]
             else:
                 found = [
                     (
@@ -197,7 +201,11 @@ class AssumedSizes:
         conditions = []
         for is_size, what, symbol, read in self._symbols:
             expected = value(replace(symbol))
-            if is_size and expected is not None and expected is not read:
+            if expected is None or expected is read:
+                continue
+            # An int argument the trace equated to another (``torch._check(m ==
+            # rows)``); one fixed to a number keeps Helion's behaviour.
+            if is_size or (is_size is None and callable(expected)):
                 conditions.append((what, read, expected))
         for info in self._env.block_sizes:
             if info.reduction and isinstance(info.size, torch.SymInt):
@@ -207,11 +215,17 @@ class AssumedSizes:
                     conditions.append(("the size of a slice", size, int(fixed)))
         names = {symbol: sympy.Symbol(what) for _, what, symbol, _ in self._symbols}
         sizes = {symbol for is_size, _, symbol, _ in self._symbols if is_size}
-        for guard in filter(_is_branch, list(self._env.shape_env.guards)):
-            symbols = guard.expr.free_symbols
+        checks = [
+            guard.expr for guard in self._env.shape_env.guards if _is_branch(guard)
+        ]
+        for check in self._env.__dict__.get("_helion_mlir_checks", ()):
+            if (check := replace(check)) is not sympy.true:  # not a tie (replaced)
+                checks.append(check)
+        for expr in dict.fromkeys(checks):
+            symbols = expr.free_symbols
             if symbols & sizes and symbols <= readers.keys():
-                holds = evaluated(guard.expr, bool)
-                conditions.append((str(guard.expr.xreplace(names)), holds, True))
+                holds = evaluated(expr, bool)
+                conditions.append((str(expr.xreplace(names)), holds, True))
         return conditions
 
 
@@ -252,7 +266,38 @@ def find_variant(bound: BoundKernel, args: Sequence[object]) -> BoundKernel | No
     return None
 
 
+def _record_device_checks() -> None:
+    """Device code calls go through ``_CheckForIndexCalls.retry_call``: keep the
+    condition of each ``torch._check`` there in the compile environment, as its guard
+    is filed under Helion's frames, not the kernel's (``_is_branch``)."""
+    from helion._compiler.compile_environment import CompileEnvironment
+    from helion.language.tile_proxy import _CheckForIndexCalls
+
+    original = _CheckForIndexCalls.retry_call.__func__
+    if getattr(original, "_helion_mlir_checks", False):
+        return
+
+    def retry_call(
+        cls: type, fn: object, proxy_args: Sequence[object], proxy_kwargs: dict
+    ) -> object:
+        if (
+            fn is torch._check
+            and proxy_args
+            and isinstance(proxy_args[0], torch.SymBool)
+            and CompileEnvironment.has_current()
+        ):
+            env = CompileEnvironment.current()
+            env.__dict__.setdefault("_helion_mlir_checks", []).append(
+                proxy_args[0].node.expr
+            )
+        return original(cls, fn, proxy_args, proxy_kwargs)
+
+    retry_call._helion_mlir_checks = True  # type: ignore[attr-defined]
+    _CheckForIndexCalls.retry_call = classmethod(retry_call)  # type: ignore[assignment]
+
+
 def install(Kernel: type, BoundKernel: type, MLIRBackend: type) -> None:
+    _record_device_checks()
     original = Kernel.bind
     if getattr(original, "_helion_mlir_size_variants", False):
         return

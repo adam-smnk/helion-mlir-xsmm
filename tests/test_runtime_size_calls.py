@@ -23,6 +23,7 @@ import torch
 import helion_mlir_backend
 from helion_mlir_backend._compiler import native
 from helion_mlir_backend._compiler.mlir import driver
+from helion_mlir_backend._compiler.size_variants import assumed_sizes
 
 
 def _cfg(*block_sizes: int) -> helion.Config:
@@ -567,6 +568,64 @@ def test_fake_tensors_in_tied_positions_add_no_guards() -> None:
     guards, replacements = len(env.guards), dict(env.replacements)
     assert call(x, b) == "fallback"
     assert len(env.guards) == guards and dict(env.replacements) == replacements
+
+
+@helion.kernel(backend="mlir", static_shapes=False, config=_cfg(4, 16))
+def add_at_most_rows(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+    m, n = x.shape
+    n = hl.specialize(n)
+    hl.specialize(y.size(1))
+    out = torch.empty([m, n], dtype=x.dtype, device=x.device)
+    for tm, tn in hl.tile([m, n]):
+        torch._check(m <= y.size(0))  # a check of the device code, no tie
+        out[tm, tn] = x[tm, tn] + y[tm, tn]
+    return out
+
+
+@needs_native
+def test_device_check_is_an_assumed_size() -> None:
+    """A ``torch._check`` of the device code that ties no sizes is something the
+    trace assumes: a call that breaks it doesn't run the compile (the kernel
+    traces anew, where the check raises, as in Helion's reference mode), and
+    no prepared call skips it. Regression: such calls ran the compile, and
+    prepared calls ran them natively."""
+    x, y = torch.randn(4, 32), torch.randn(6, 32)
+    assert torch.equal(add_at_most_rows(x, y), x + y[:4])
+    bound = add_at_most_rows.bind((x, y))
+    assert any("<=" in what for what, _, _ in assumed_sizes(bound).conditions())
+    assert (
+        helion_mlir_backend.prepared_call(bound, (x, y), [0, 1], lambda *v: 0) is None
+    )
+    x, y = torch.randn(6, 32), torch.randn(6, 32)
+    assert torch.equal(add_at_most_rows(x, y), x + y)
+    with pytest.raises(RuntimeError):
+        add_at_most_rows(torch.randn(7, 32), torch.randn(3, 32))
+
+
+@helion.kernel(backend="mlir", static_shapes=False, config=_cfg(4, 16))
+def double_rows_of(x: torch.Tensor, rows: int) -> torch.Tensor:
+    m, n = x.shape
+    n = hl.specialize(n)
+    out = torch.empty([m, n], dtype=x.dtype, device=x.device)
+    for tm, tn in hl.tile([m, n]):
+        torch._check(m == rows)  # a size tied to an int argument
+        out[tm, tn] = x[tm, tn] * 2.0
+    return out
+
+
+@needs_native
+def test_size_tied_to_an_int_argument_is_an_assumed_size() -> None:
+    """A size tied to an int argument: a call that breaks the tie traces anew
+    (and raises there), and no prepared call skips it. Regression: such calls
+    ran the compile, natively from a prepared call."""
+    x = torch.randn(4, 32)
+    assert torch.equal(double_rows_of(x, 4), x * 2.0)
+    bound = double_rows_of.bind((x, 4))
+    assert helion_mlir_backend.prepared_call(bound, (x, 4), [0], lambda v: 0) is None
+    x = torch.randn(6, 32)
+    assert torch.equal(double_rows_of(x, 6), x * 2.0)
+    with pytest.raises(RuntimeError):
+        double_rows_of(torch.randn(5, 32), 4)
 
 
 # -- a runtime size as a runtime scalar ---------------------------------------------
