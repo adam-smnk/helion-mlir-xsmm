@@ -154,6 +154,10 @@ Pipeline:
   # A store's tile taken from its iteration's region again (merging slices made it a
   # slice of the shared argument): else bufferization copies the region in and back.
   - schedule: "helion_transforms.py[gen=slice_regions]"
+  # A tensor read for its old values after a write into its buffer (a running maximum
+  # updated in place, then exp(old - new)) read before it: else bufferization writes
+  # the update out of place, into a buffer per iteration.
+  - schedule: "helion_transforms.py[gen=read_before_write]"
   - include: bufferization.yaml
   # Per-tile scratch (accumulators, staging) on the stack: no malloc/free per tile.
   - schedule: "helion_transforms.py[gen=promote_buffers_to_stack]{max_alloc_size_in_bytes=1048576}"

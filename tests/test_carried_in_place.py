@@ -212,3 +212,117 @@ def test_write_after_a_reshape_stays_yielded() -> None:
     assert re.search(rf"outs\({carried} : tensor<16xf32>\)", after)
     collapsed = re.search(r"(%\w+) = tensor.collapse_shape", after)[1]
     assert re.search(rf"scf.yield {collapsed} :", after)
+
+
+# A running sum rescaled in a branch (``total = total * alpha`` when the maximum
+# moves, else kept), then added to: as an attention block loop's softmax sum.
+_BRANCH = """
+func.func @f(%init: tensor<4xf32>, %x: vector<4xf32>, %p: i1, %n: index) -> tensor<4xf32> {{
+  %c0 = arith.constant 0 : index
+  %c1 = arith.constant 1 : index
+  %cst = arith.constant 0.0 : f32
+  %e = tensor.empty() : tensor<4xf32>
+  %o = tensor.empty() : tensor<4xf32>
+  %r = scf.for %i = %c0 to %n step %c1 iter_args(%s = %init) -> (tensor<4xf32>) {{
+    %b = scf.if %p -> (tensor<4xf32>) {{
+      %v = vector.transfer_read %s[%c0], %cst {{in_bounds = [true]}} : tensor<4xf32>, vector<4xf32>
+      %m = arith.mulf %v, %x : vector<4xf32>
+      %w = vector.transfer_write %m, {dest}[%c0] {{in_bounds = [true]}} : vector<4xf32>, tensor<4xf32>
+      scf.yield %w : tensor<4xf32>
+    }} else {{
+      scf.yield {kept} : tensor<4xf32>
+    }}
+    %u = vector.transfer_read %b[%c0], %cst {{in_bounds = [true]}} : tensor<4xf32>, vector<4xf32>
+    %a = arith.addf %u, %x : vector<4xf32>
+    %t = vector.transfer_write %a, %s[%c0] {{in_bounds = [true]}} : vector<4xf32>, tensor<4xf32>
+    scf.yield %t : tensor<4xf32>
+  }}
+  return %r : tensor<4xf32>
+}}
+"""
+
+_BUFFERIZE = (
+    "builtin.module(eliminate-empty-tensors,one-shot-bufferize{"
+    "function-boundary-type-conversion=identity-layout-map bufferize-function-boundaries "
+    "allow-return-allocs-from-loops},drop-equivalent-buffer-results,"
+    "buffer-deallocation-pipeline)"
+)
+
+
+def _branch_dest(text: str) -> str:
+    """The destination of the branch's write (the first transfer_write)."""
+    return re.findall(r"vector.transfer_write %\w+, (%\w+)\[", text)[0]
+
+
+def test_branch_write_becomes_the_iter_arg() -> None:
+    """The branch's rescaled sum is written into the iter_arg the other branch keeps."""
+    before, after = _apply(_BRANCH.format(dest="%e", kept="%s"))
+    carried = re.search(r"iter_args\((%\w+) = ", after)[1]
+    assert _branch_dest(before) != carried
+    assert _branch_dest(after) == carried
+
+
+@pytest.mark.parametrize(
+    ("dest", "kept"),
+    [
+        # Not an empty: its values are read.
+        ("%init", "%s"),
+        # The other branch keeps another value, not the iter_arg.
+        ("%e", "%o"),
+    ],
+    ids=["not_an_empty", "other_branch_not_carried"],
+)
+def test_other_branches_are_unchanged(dest: str, kept: str) -> None:
+    before, after = _apply(_BRANCH.format(dest=dest, kept=kept))
+    assert before == after
+
+
+@pytest.mark.parametrize("rewrite", [False, True], ids=["unchanged", "rewritten"])
+def test_branch_loop_needs_no_buffer_per_iteration(rewrite: bool) -> None:
+    """Without the rewrite the branch writes into the hoisted empty, the sum's value may
+    be a buffer from outside the loop, and one-shot bufferization copies what the loop
+    yields into a new buffer every iteration."""
+    from mlir.passmanager import PassManager
+
+    with ir.Context(), ir.Location.unknown():
+        HelionTransformDialect.load()
+        module = ir.Module.parse(_BRANCH.format(dest="%e", kept="%s"))
+        if rewrite:
+            with schedule_boilerplate() as (schedule, named_seq):
+                carried_in_place(
+                    lh_transform.match_op(named_seq.bodyTarget, "func.func")
+                )
+                transform.yield_()
+            schedule.body.operations[0].apply(module.operation)
+        PassManager.parse(_BUFFERIZE).run(module.operation)
+        text = str(module)
+    loop = text[text.index("scf.for") :]
+    allocs = len(re.findall(r"memref\.alloc\(", loop))
+    assert (allocs == 0) == rewrite
+
+
+def test_branch_keeping_an_iter_arg_yielded_unchanged_stays() -> None:
+    """The else branch keeps ``%u``, which the loop also yields unchanged at its own
+    position: writing the other branch's value into ``%u`` would clobber it."""
+    source = """
+func.func @f(%i0: tensor<16xf32>, %i1: tensor<16xf32>, %x: vector<16xf32>, %p: i1, %n: index) -> (tensor<16xf32>, tensor<16xf32>) {
+  %c0 = arith.constant 0 : index
+  %c1 = arith.constant 1 : index
+  %cst = arith.constant 0.0 : f32
+  %e = tensor.empty() : tensor<16xf32>
+  %r:2 = scf.for %i = %c0 to %n step %c1 iter_args(%s = %i0, %u = %i1) -> (tensor<16xf32>, tensor<16xf32>) {
+    %b = scf.if %p -> (tensor<16xf32>) {
+      %v = vector.transfer_read %s[%c0], %cst {in_bounds = [true]} : tensor<16xf32>, vector<16xf32>
+      %m = arith.addf %v, %x : vector<16xf32>
+      %w = vector.transfer_write %m, %e[%c0] {in_bounds = [true]} : vector<16xf32>, tensor<16xf32>
+      scf.yield %w : tensor<16xf32>
+    } else {
+      scf.yield %u : tensor<16xf32>
+    }
+    scf.yield %b, %u : tensor<16xf32>, tensor<16xf32>
+  }
+  return %r#0, %r#1 : tensor<16xf32>, tensor<16xf32>
+}
+"""
+    before, after = _apply(source)
+    assert before == after

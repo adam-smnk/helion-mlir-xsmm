@@ -117,6 +117,16 @@ def hoist_loops() -> ir.Module:
     return schedule
 
 
+def read_before_write() -> ir.Module:
+    """Schedule: vector reads of a tensor moved in front of the first write into its
+    buffer (``read_before_write``). No cleanup."""
+    ht.HelionTransformDialect.load()
+    with schedule_boilerplate() as (schedule, named_seq):
+        ht.read_before_write(lh_transform.match_op(named_seq.bodyTarget, "func.func"))
+        transform.yield_()
+    return schedule
+
+
 def slice_regions() -> ir.Module:
     """Schedule: a store into a forall iteration's region takes its tile from the
     region, not from the shared argument (``slice_regions``)."""

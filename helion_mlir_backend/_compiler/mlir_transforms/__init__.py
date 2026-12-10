@@ -49,6 +49,7 @@ from .pin_amx_off_tile_sizes import AMX_OFF_ATTR_NAME
 from .pin_amx_off_tile_sizes import pin_amx_off_tile_sizes
 from .pin_transposes import pin_transposes
 from .prefetch_large_gemm import prefetch_large_gemm
+from .read_before_write import read_before_write
 from .reduce_periodic_arguments import reduce_periodic_arguments
 from .schedule_amx_loads import schedule_amx_loads
 from .serial_single_iterations import serial_single_iterations
@@ -117,6 +118,7 @@ __all__ = [
     "pin_amx_off_tile_sizes",
     "pin_transposes",
     "prefetch_large_gemm",
+    "read_before_write",
     "reduce_periodic_arguments",
     "schedule_amx_loads",
     "serial_single_iterations",

@@ -13,9 +13,12 @@ into the carried buffer: no allocation, no call.
 Matched exactly: an ``scf.for`` whose ``scf.yield`` operand is a ``tensor.extract_slice``
 with static zero offsets and unit strides of a statically shaped tensor larger than the
 slice, of the iter_arg's type, defined in the loop's body. Others are unchanged: a slice at
-an offset, of a tensor of the same size, of runtime shape, or a position whose iter_arg
-another yielded tensor is computed from (a rotation ``scf.yield %slice, %s``): writing the
-slice into that buffer would clobber the other value."""
+an offset, of a tensor of the same size, of runtime shape, or a position whose iter_arg's
+buffer another yielded tensor may be (a rotation ``scf.yield %slice, %s``, or a value
+written into the iter_arg): writing the slice into that buffer would clobber the other
+value, and bufferization would fail. A yielded tensor only computed from the iter_arg's
+values (read from it, as a branch rescaling an accumulator and yielding a maximum) is
+another buffer."""
 
 from mlir import ir
 from mlir.dialects import bufferization
@@ -26,6 +29,7 @@ from mlir.dialects.transform import DiagnosedSilenceableFailure
 
 from .dialect import HelionTransformDialect
 from .dialect import transform_op
+from .utils import destination_operand
 from .utils import payload_ops
 
 
@@ -53,34 +57,65 @@ def _leading_slice_of_larger(value: ir.Value, body: ir.Block) -> bool:
     )
 
 
-def _used_inside(value: ir.Value, op: ir.Operation) -> bool:
-    for use in value.uses:
-        parent = use.owner.operation
-        while parent is not None and parent != op:
-            parent = parent.parent and parent.parent.operation
-        if parent is not None:
-            return True
-    return False
+# Ops whose tensor result is (a view of) their first operand's buffer.
+_VIEWS = (
+    "tensor.collapse_shape",
+    "tensor.expand_shape",
+    "tensor.extract_slice",
+    "tensor.cast",
+)
 
 
-def _reads_tensor(value: ir.Value, carried: ir.Value, body: ir.Block) -> bool:
-    """Whether ``value`` is ``carried`` or computed in ``body`` from it through tensors
-    (a view of it, a tensor written into it, or a region that uses it)."""
-    seen = set()
+def _may_be_buffer(value: ir.Value, carried: ir.Value, loop: scf.ForOp) -> bool:
+    """Whether ``value`` may bufferize into ``carried``'s buffer: it is ``carried`` or
+    the loop's matching init, or a write into, a view of, an insert of (which may fold
+    to it), or an ``scf.if``/``scf.for`` result that may be such a value. Values only
+    read from ``carried`` (vectors, other destinations) are not. Any other op with
+    regions (``scf.index_switch``, ``scf.execute_region``, ``scf.while``) may yield a
+    captured tensor and counts as one, as does an op not known here that takes such a
+    tensor."""
+    index = list(loop.inner_iter_args).index(carried)
+    init = loop.initArgs[index]
+    seen: set = set()
     work = [value]
     while work:
         v = work.pop()
-        if v == carried:
+        if v in (carried, init):
             return True
-        if not isinstance(v, ir.OpResult) or v.owner.operation.block != body:
+        if not isinstance(v, ir.OpResult) or not isinstance(
+            v.type, ir.RankedTensorType
+        ):
             continue
         op = v.owner.operation
         if op in seen:
             continue
         seen.add(op)
-        if len(op.regions) and _used_inside(carried, op):
+        if op.name == "tensor.empty":
+            continue
+        if op.name == "tensor.insert_slice":
+            # The destination, and the source: a whole insert folds to it.
+            work.extend(op.operands[:2])
+        elif (dest := destination_operand(op)) is not None:
+            work.append(op.operands[dest])
+        elif op.name in _VIEWS:
+            work.append(op.operands[0])
+        elif op.name == "scf.if":
+            for region in op.regions:
+                for block in region.blocks:
+                    terminator = block.operations[len(block.operations) - 1]
+                    work.append(terminator.operation.operands[v.result_number])
+        elif op.name == "scf.for":
+            # Any init or yielded value: the loop may rotate its iter_args.
+            loop_op = op.opview
+            work.extend(loop_op.initArgs)
+            terminator = loop_op.body.operations[len(loop_op.body.operations) - 1]
+            work.extend(terminator.operation.operands)
+        elif len(op.regions):
             return True
-        work.extend(o for o in op.operands if isinstance(o.type, ir.RankedTensorType))
+        else:
+            work.extend(
+                o for o in op.operands if isinstance(o.type, ir.RankedTensorType)
+            )
     return False
 
 
@@ -94,7 +129,7 @@ def _rewrite(loop: scf.ForOp) -> bool:
         if value.type != carried.type or not _leading_slice_of_larger(value, body):
             continue
         others = (v for i, v in enumerate(terminator.operands) if i != position)
-        if any(_reads_tensor(v, carried, body) for v in others):
+        if any(_may_be_buffer(v, carried, loop) for v in others):
             continue
         with ir.InsertionPoint(terminator), value.owner.location:
             written = bufferization.MaterializeInDestinationOp(
