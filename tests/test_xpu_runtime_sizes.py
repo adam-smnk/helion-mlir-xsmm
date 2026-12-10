@@ -209,8 +209,8 @@ def test_partial_tile_of_a_runtime_extent_moves_to_its_surface(
 def _entry_args() -> tuple[EntryArg, ...]:
     """``out[?, 8]``, ``x[?, 4]`` of one runtime size (number 0), ``w[8, 4]``."""
     return (
-        EntryArg("out", "inout", None, (-1, 8), torch.float32, (0, -1)),
-        EntryArg("x", "in", 0, (-1, 4), torch.float32, (0, -1)),
+        EntryArg("out", "inout", None, (-1, 8), torch.float32, runtime_sizes=(0, -1)),
+        EntryArg("x", "in", 0, (-1, 4), torch.float32, runtime_sizes=(0, -1)),
         EntryArg("w", "in", 1, (8, 4), torch.float32),
     )
 
@@ -220,7 +220,7 @@ def test_in_place_call_plans_plain_runtime_sizes() -> None:
     assert static is not None and static.runtime
     assert _StaticCall.build(_entry_args(), runtime=False) is None
     computed = (
-        EntryArg("out", "inout", None, (-1, 8), torch.float32, (-2, -1)),
+        EntryArg("out", "inout", None, (-1, 8), torch.float32, runtime_sizes=(-2, -1)),
         *_entry_args()[1:],
     )
     assert _StaticCall.build(computed, runtime=True) is None
