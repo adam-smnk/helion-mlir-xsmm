@@ -348,6 +348,7 @@ def _native_run(
         or (symbolic_sizes is not None and not native_call.dynamic_sizes)
         or not getattr(host_function, "_helion_mlir_metadata_only", False)
         or any(name is None for name, _ in arg_sources)
+        or (ties := _host_ties(host_function, symbolic_sizes)) is None
         or (extension := native.module()) is None
     ):
         call_trace.set_no_native(
@@ -371,9 +372,32 @@ def _native_run(
             defaults,
             args,
             symbolic_sizes,
+            ties,
         )
 
     return extension.KernelRun(run, planner)
+
+
+def _host_ties(
+    host_function: Callable[..., object],
+    symbolic_sizes: object,
+) -> list[tuple[int, int, int, int]] | None:
+    """The host code's ``torch._check``\\ s, for a native run to check per call, as
+    ``(parameter, dim, other parameter, other dim)``: none with static sizes (a
+    plan's metadata is that of a call that passed them); with runtime sizes,
+    ``None`` unless each equates two parameter sizes."""
+    checks = getattr(host_function, "_helion_mlir_host_checks", ())
+    if symbolic_sizes is None or not checks:
+        return []
+    if any(check is None for check in checks):
+        return None
+    code = host_function.__code__  # type: ignore[attr-defined]
+    index = {
+        name: i for i, name in enumerate(code.co_varnames[: code.co_argcount])
+    }
+    if any(name not in index for check in checks for name, _ in check):
+        return None
+    return [(index[a], da, index[b], db) for (a, da), (b, db) in checks]
 
 
 def _no_native_reason(
@@ -393,6 +417,11 @@ def _no_native_reason(
     if not getattr(host_function, "_helion_mlir_metadata_only", False):
         refusal = getattr(host_function, "_helion_mlir_host_refusal", None)
         return f"host code does more than read metadata: {refusal}"
+    if _host_ties(host_function, symbolic_sizes) is None:
+        return (
+            "host code checks a runtime size with a torch._check that equates no "
+            "two parameter sizes"
+        )
     if getattr(entry, "_native", None) is None and symbolic_sizes is not None:
         why: list[str] = []
         _runtime_size_symbols(entry, symbolic_sizes, why)  # type: ignore[arg-type]
@@ -450,6 +479,7 @@ def _plan(
     defaults: tuple[object, ...],
     args: tuple[object, ...],
     sizes: dict[str, list[sympy.Expr]] | None = None,
+    ties: list[tuple[int, int, int, int]] | None = None,
 ) -> object:
     """The first call: as ``run``, recording which argument or fresh host
     tensor each entry argument is and what is returned. Installs that plan in
@@ -504,7 +534,7 @@ def _plan(
         _no_plan(native_run, run, why[0] if why else "the plan's sources", retry=False)
     else:
         hooks = (type(entry.target), *entry.target.native_hooks())
-        native_run.install(native_call, hooks, params, *plan)  # type: ignore[attr-defined]
+        native_run.install(native_call, hooks, params, *plan, ties or [])  # type: ignore[attr-defined]
         call_trace.set_plan_params(run, params)
     return result
 

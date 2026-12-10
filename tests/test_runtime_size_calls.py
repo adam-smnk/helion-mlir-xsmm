@@ -115,14 +115,78 @@ def test_native_result_matches_python_run_bit_for_bit() -> None:
 
 
 @needs_native
-def test_host_check_of_sizes_keeps_python_run() -> None:
-    """A ``torch._check`` in the host code is more than metadata: no native run,
-    and the reason names the host code."""
+def test_host_check_of_tied_sizes_runs_natively() -> None:
+    """A host ``torch._check`` that equates two parameter sizes: a native run
+    that checks it per call; a call that breaks it takes the Python run, whose
+    check raises."""
     x, y = torch.randn(6, 32), torch.randn(6, 32)
     assert torch.equal(add_same_rows(x, y), x + y)
-    assert "host code" in str(helion_mlir_backend.explain(add_same_rows, x, y))
+    run = _run(add_same_rows, (x, y))
+    assert type(run).__name__ == "KernelRun" and run.planned
+    for m in (3, 9):
+        x, y = torch.randn(m, 32), torch.randn(m, 32)
+        assert torch.equal(run(x, y), x + y)
+    assert run.native_calls == 2
+    with pytest.raises(RuntimeError):
+        run(torch.randn(6, 32), torch.randn(7, 32))
+    assert run.native_calls == 2 and run.last_refusal == (3, 1)
+    assert run.check(torch.randn(6, 32), torch.randn(7, 32)) == (3, 1)
     with pytest.raises(Exception):  # noqa: B017 - the check's own error
         add_same_rows(torch.randn(6, 32), torch.randn(7, 32))
+
+
+@helion.kernel(backend="mlir", static_shapes=False, config=_cfg(4, 16))
+def add_at_least_rows(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+    m, n = x.shape
+    n = hl.specialize(n)
+    torch._check(y.size(0) >= m)  # no equality: not checked natively
+    out = torch.empty([m, n], dtype=x.dtype, device=x.device)
+    for tm, tn in hl.tile([m, n]):
+        out[tm, tn] = x[tm, tn] + y[tm, tn]
+    return out
+
+
+@needs_native
+def test_host_check_beyond_an_equality_keeps_python_run() -> None:
+    x, y = torch.randn(6, 32), torch.randn(8, 32)
+    assert torch.equal(add_at_least_rows(x, y), x + y[:6])
+    assert type(_run(add_at_least_rows, (x, y))).__name__ != "KernelRun"
+    assert "torch._check" in str(helion_mlir_backend.explain(add_at_least_rows, x, y))
+
+
+@pytest.mark.parametrize(
+    ("source", "expr", "expected"),
+    [
+        ("m, n = x.shape", "m", ("x", 0)),
+        ("m, n = x.size()", "n", ("x", 1)),
+        ("m = x.size(1)", "m", ("x", 1)),
+        ("m = x.shape[0]", "m", ("x", 0)),
+        ("", "y.size(0)", ("y", 0)),
+        ("", "y.shape[1]", ("y", 1)),
+        ("m = x.size(0)\nx = y", "m", ("x", 0)),  # the argument's, read before
+        ("m = x.size(0)\nm = y.size(0)", "m", None),  # assigned twice
+        ("x = y\nm = x.size(0)", "m", None),  # a rebound parameter
+        ("x = y", "x.size(0)", None),
+        ("m = x.size(0) + 1", "m", None),
+        ("m = x.size(-1)", "m", None),
+        ("m = z.size(0)", "m", None),  # no parameter
+    ],
+)
+def test_host_check_sizes_resolve_to_parameters(source, expr, expected) -> None:
+    """What a host ``torch._check`` side is, for the native run's ties: a size
+    of an argument as passed, else ``None`` (the check keeps the Python run)."""
+    import ast
+
+    from helion_mlir_backend._compiler.mlir.host_code import _MetadataOnly
+
+    function = ast.parse("def f(x, y):\n    pass\n" + "".join(
+        f"    {line}\n" for line in source.splitlines()
+    )).body[0]
+    checker = _MetadataOnly(function.args, {"torch": torch})
+    for stmt in function.body:
+        if isinstance(stmt, ast.Assign):
+            checker._note_sizes(stmt.targets, stmt.value)
+    assert checker._param_size(ast.parse(expr, mode="eval").body) == expected
 
 
 @needs_native

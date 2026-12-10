@@ -618,11 +618,18 @@ struct Fresh {
   Ints syms;   // per dim: that symbol, else -1
 };
 
+// A tie: parameter ``a``'s size in dim ``da`` equals parameter ``b``'s in ``db``
+// (sizes its kernel's trace assumed, or its host code checks, equal).
+struct Tie {
+  int a, da, b, db;
+};
+
 struct Plan {
   std::vector<Param> params;
   std::vector<std::pair<int, int>> sources;  // (Source, index) per entry argument
   std::vector<Fresh> fresh;
   std::pair<int, int> result;  // index -1: None
+  std::vector<Tie> ties;       // the host code's torch._check of runtime sizes
 };
 
 enum State { kUnplanned = 0, kPlanning = 1, kPlanned = 2, kNoPlan = 3 };
@@ -891,10 +898,7 @@ PyObject* run_dynamic_plan(KernelRun* self, PyObject* const* args,
 }
 
 // A prepared call's tie: parameter ``a``'s size in dim ``da`` equals parameter
-// ``b``'s in ``db`` (sizes its kernel's trace assumed equal).
-struct Tie {
-  int a, da, b, db;
-};
+// ``b``'s in ``db`` (sizes its kernel's trace assumed equal): see Tie.
 
 // The size of parameter ``i`` in ``dim`` for a call of ``args`` that passed
 // check_arguments (so a plain tensor parameter): the kernel's view of a viewed
@@ -949,9 +953,11 @@ PyObject* run_plan(KernelRun* self, PyObject* const* args, Py_ssize_t nargs,
     return nullptr;
   }
   // After check_arguments: each tensor parameter is a plain tensor.
-  if (const int k = ties ? broken_tie(plan, args, views, *ties) : -1; k >= 0) {
-    note_refusal(self, kRefusedArgument, (*ties)[k].b);
-    return nullptr;
+  for (const std::vector<Tie>* t : {ties, &plan->ties}) {
+    if (const int k = t ? broken_tie(plan, args, views, *t) : -1; k >= 0) {
+      note_refusal(self, kRefusedArgument, (*t)[k].b);
+      return nullptr;
+    }
   }
   const auto& r = plan->result;
   const bool reshaped = result_sizes && r.first == kFresh;
@@ -1028,20 +1034,21 @@ PyObject* KernelRun_call(KernelRun* self, PyObject* args, PyObject* kwargs) {
   END_HANDLE_TH_ERRORS
 }
 
-// install(entry, hooks, params, sources, fresh, result), arguments checked by
+// install(entry, hooks, params, sources, fresh, result[, ties]), arguments checked by
 // the caller (driver._plan): params [(kind, dtype or value, sizes, strides)]
 // (kFunction: (kind, function, cell kinds, cell contents)),
 // sources [(kind, index)], fresh [(dtype, sizes[, symbols])], result (kind,
-// index), index -1 for None. With runtime sizes (an EntryCall with symbols),
+// index), index -1 for None, ties [(a, da, b, db)] of parameters. With runtime sizes (an EntryCall with symbols),
 // a tensor parameter's sizes may hold -1 (any size above 0, contiguous; the
 // entry's symbols bind it), and a fresh tensor's -1 sizes are the values of
 // its symbols.
 PyObject* KernelRun_install(KernelRun* self, PyObject* args) {
-  PyObject *entry, *hooks, *params, *sources, *fresh;
+  PyObject *entry, *hooks, *params, *sources, *fresh, *tie_list = nullptr;
   int result_kind, result_index;
-  if (!PyArg_ParseTuple(args, "O!O!O!O!O!(ii)", &EntryCallType, &entry, &PyTuple_Type,
+  if (!PyArg_ParseTuple(args, "O!O!O!O!O!(ii)|O!", &EntryCallType, &entry, &PyTuple_Type,
                         &hooks, &PyList_Type, &params, &PyList_Type, &sources,
-                        &PyList_Type, &fresh, &result_kind, &result_index))
+                        &PyList_Type, &fresh, &result_kind, &result_index, &PyList_Type,
+                        &tie_list))
     return nullptr;
   if (self->state != kPlanning || PyTuple_GET_SIZE(hooks) != 3 ||
       !reinterpret_cast<EntryCall*>(entry)->specs ||
@@ -1101,6 +1108,16 @@ PyObject* KernelRun_install(KernelRun* self, PyObject* args) {
     if (!ok && !PyErr_Occurred()) PyErr_SetString(PyExc_ValueError, "bad fresh tensor");
     plan->fresh.push_back(std::move(f));
   }
+  const int nparams = static_cast<int>(plan->params.size());
+  for (Py_ssize_t k = 0; ok && tie_list && k < PyList_GET_SIZE(tie_list); ++k) {
+    Tie tie;
+    ok = PyArg_ParseTuple(PyList_GET_ITEM(tie_list, k), "iiii", &tie.a, &tie.da, &tie.b,
+                          &tie.db) &&
+        tie.a >= 0 && tie.a < nparams && tie.b >= 0 && tie.b < nparams && tie.da >= 0 &&
+        tie.db >= 0;
+    if (!ok && !PyErr_Occurred()) PyErr_SetString(PyExc_ValueError, "bad tie");
+    plan->ties.push_back(tie);
+  }
   if (!ok) {
     free_plan(plan);
     return nullptr;
@@ -1156,7 +1173,11 @@ PyObject* KernelRun_check(KernelRun* self, PyObject* args) {
   const int refused = check_arguments(self, &PyTuple_GET_ITEM(args, 0),
                                       PyTuple_GET_SIZE(args), nullptr, index);
   if (refused == -2) return nullptr;
-  if (refused == -1) Py_RETURN_NONE;
+  if (refused == -1) {
+    const int k = broken_tie(self->plan, &PyTuple_GET_ITEM(args, 0), nullptr, self->plan->ties);
+    if (k < 0) Py_RETURN_NONE;
+    return Py_BuildValue("(ii)", static_cast<int>(kRefusedArgument), self->plan->ties[k].b);
+  }
   return Py_BuildValue("(ii)", refused, index);
   END_HANDLE_TH_ERRORS
 }

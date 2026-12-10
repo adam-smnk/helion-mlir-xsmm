@@ -97,6 +97,7 @@ def build_host_function(
     metadata_only = _MetadataOnly(hf.definition.args, hf.fn.__globals__)
     function._helion_mlir_metadata_only = metadata_only.check(body)  # type: ignore[attr-defined]
     function._helion_mlir_host_refusal = metadata_only.refusal  # type: ignore[attr-defined]
+    function._helion_mlir_host_checks = metadata_only.checks  # type: ignore[attr-defined]
     return function  # type: ignore[return-value]
 
 
@@ -265,8 +266,9 @@ class _MetadataOnly:
     subscripts, ``if``, the builtins ``len``/``min``/``max``/``int``/``abs``)
     and allocates tensors only with ``torch.empty(shape, dtype=, device=)`` or
     ``torch.empty_like(x)`` or the same of :mod:`~.output_pool` (uninitialized;
-    dtype and device given, not defaults), and may ``assert`` on all of that (a
-    plan has the metadata of a call that passed); it returns a name or ``None``. Anything else (any other call
+    dtype and device given, not defaults), and may ``assert`` or ``torch._check``
+    all of that (a plan has the metadata of a call that passed; each
+    ``torch._check`` is in ``checks``, for calls with runtime sizes); it returns a name or ``None``. Anything else (any other call
     or global, loops, ``del``, attribute or subscript assignment, ...) fails
     the check and keeps every call on the general path, which reads globals
     anew. ``torch``, ``output_pool`` and the builtins above are the only global
@@ -284,6 +286,12 @@ class _MetadataOnly:
         self.ok = not (args.vararg or args.kwarg)
         self.refusal: str | None = None
         """Why :meth:`check` failed: the first top-level statement it refused."""
+        self.checks: list[tuple[tuple[str, int], tuple[str, int]] | None] = []
+        """Per ``torch._check``: the two parameter sizes ``(name, dim)`` it equates,
+        or ``None`` if it is no such equality."""
+        self._params = set(self.names)  # not rebound so far
+        self._sizes: dict[str, tuple[str, int]] = {}  # a local that is a parameter size
+        self._assigned: set[str] = set()
 
     def check(self, body: list[ast.stmt]) -> bool:
         if not self.ok:
@@ -309,17 +317,21 @@ class _MetadataOnly:
                     and value.value.func.id == "locals"
                     and not value.value.args
                 )
-            return isinstance(value, ast.Constant)
+            return isinstance(value, ast.Constant) or self._torch_check(value)
         if isinstance(stmt, ast.Assign):
-            return self.expr(stmt.value) and all(
+            ok = self.expr(stmt.value) and all(
                 self.target(target) for target in stmt.targets
             )
+            self._note_sizes(stmt.targets, stmt.value)
+            return ok
         if isinstance(stmt, ast.AnnAssign):
-            return (
+            ok = (
                 stmt.value is not None
                 and self.expr(stmt.value)
                 and self.target(stmt.target)
             )
+            self._note_sizes([stmt.target], stmt.value)
+            return ok
         if isinstance(stmt, ast.If):
             if not self.truth(stmt.test):
                 return False
@@ -353,6 +365,94 @@ class _MetadataOnly:
             )
         return isinstance(stmt, ast.Pass)
 
+    def _torch_check(self, node: ast.expr) -> bool:
+        if not (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr == "_check"
+            and self._is_torch(node.func.value)
+            and len(node.args) == 1
+            and not node.keywords
+            and self.truth(node.args[0])
+        ):
+            return False
+        cond = node.args[0]
+        tie = None
+        if (
+            isinstance(cond, ast.Compare)
+            and len(cond.ops) == 1
+            and isinstance(cond.ops[0], ast.Eq)
+        ):
+            a, b = self._param_size(cond.left), self._param_size(cond.comparators[0])
+            tie = (a, b) if a is not None and b is not None else None
+        self.checks.append(tie)
+        return True
+
+    def _note_sizes(self, targets: list[ast.expr], value: ast.expr | None) -> None:
+        """Track the locals that are a parameter's size (``n = x.size(0)``,
+        ``m, n = x.shape``), assigned once; a rebound parameter is no longer one."""
+        names = [n.id for t in targets for n in ast.walk(t) if isinstance(n, ast.Name)]
+        for name in names:
+            self._sizes.pop(name, None)
+            self._params.discard(name)
+        again = self._assigned.intersection(names)
+        self._assigned.update(names)
+        if len(targets) != 1 or value is None or again:
+            return
+        target = targets[0]
+        if isinstance(target, ast.Name):
+            if (size := self._param_size(value, locals_too=False)) is not None:
+                self._sizes[target.id] = size
+            return
+        shape_of = self._shape_of(value)
+        if (
+            isinstance(target, (ast.Tuple, ast.List))
+            and shape_of is not None
+            and all(isinstance(elt, ast.Name) for elt in target.elts)
+        ):
+            for dim, elt in enumerate(target.elts):
+                self._sizes[elt.id] = (shape_of, dim)  # type: ignore[attr-defined]
+
+    def _shape_of(self, node: ast.expr) -> str | None:
+        """The parameter whose ``shape`` (or ``size()``) ``node`` is."""
+        if isinstance(node, ast.Call) and not node.args and not node.keywords:
+            node = node.func
+            if not (isinstance(node, ast.Attribute) and node.attr == "size"):
+                return None
+        elif not (isinstance(node, ast.Attribute) and node.attr == "shape"):
+            return None
+        value = node.value
+        return value.id if isinstance(value, ast.Name) and value.id in self._params else None
+
+    def _param_size(
+        self, node: ast.expr, locals_too: bool = True
+    ) -> tuple[str, int] | None:
+        """``(parameter, dim)`` if ``node`` is that size: ``x.size(d)``,
+        ``x.shape[d]`` or (``locals_too``) a local holding one."""
+        if isinstance(node, ast.Name):
+            return self._sizes.get(node.id) if locals_too else None
+        if isinstance(node, ast.Call) and len(node.args) == 1 and not node.keywords:
+            func, dim = node.func, node.args[0]
+            if not (isinstance(func, ast.Attribute) and func.attr == "size"):
+                return None
+            owner = func.value
+        elif isinstance(node, ast.Subscript):
+            dim = node.slice
+            if not (isinstance(node.value, ast.Attribute) and node.value.attr == "shape"):
+                return None
+            owner = node.value.value
+        else:
+            return None
+        if (
+            isinstance(owner, ast.Name)
+            and owner.id in self._params
+            and isinstance(dim, ast.Constant)
+            and type(dim.value) is int
+            and dim.value >= 0
+        ):
+            return owner.id, dim.value
+        return None
+
     def _untyped(self, stmt: ast.stmt, names: set[str]) -> bool:
         """An untyped statement: ``pass``, or ``name = `` a name, a constant, a
         tuple or list of them, a metadata attribute of a name, or a
@@ -367,6 +467,7 @@ class _MetadataOnly:
         ):
             return False
         names.update(t.id for t in stmt.targets)  # type: ignore[attr-defined]
+        self._note_sizes(stmt.targets, None)
         return True
 
     def _plain(self, node: ast.expr, names: set[str], allocation: bool = False) -> bool:
