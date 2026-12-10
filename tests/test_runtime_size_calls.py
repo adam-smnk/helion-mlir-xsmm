@@ -137,6 +137,36 @@ def test_host_check_of_tied_sizes_runs_natively() -> None:
 
 
 @helion.kernel(backend="mlir", static_shapes=False, config=_cfg(4, 16))
+def write_rows(rows: torch.Tensor, out: torch.Tensor, shift: hl.constexpr) -> None:
+    """The host code of AI-bench's vLLM KV write (``vllm_attn._kv_write_qkv``):
+    the token count of one tensor, ``hl.specialize`` locals, a ``hl.constexpr``
+    argument and the tie checked on another tensor's size."""
+    tokens = rows.size(0)
+    cols = hl.specialize(rows.size(1))
+    hl.specialize(out.size(1))
+    torch._check(out.size(0) == tokens)
+    for tm, tn in hl.tile([tokens, cols]):
+        out[tm, tn] = rows[tm, tn] + shift
+
+
+@needs_native
+def test_host_tie_through_a_local_with_a_constexpr_runs_natively() -> None:
+    for m in (5, 3, 9):
+        rows, out = torch.randn(m, 32), torch.empty(m, 32)
+        write_rows(rows, out, hl.constexpr(2.0))
+        assert torch.equal(out, rows + 2.0)
+    run = _run(write_rows, (rows, out, hl.constexpr(2.0)))
+    assert type(run).__name__ == "KernelRun" and run.planned
+    assert run.native_calls == 2
+    rows, out = torch.randn(4, 32), torch.empty(6, 32)
+    # The tie's second side: ``tokens``, from ``rows``.
+    assert run.check(rows, out, hl.constexpr(2.0)) == (3, 0)
+    with pytest.raises(RuntimeError):
+        run(rows, out, hl.constexpr(2.0))
+    assert run.native_calls == 2 and run.last_refusal == (3, 0)
+
+
+@helion.kernel(backend="mlir", static_shapes=False, config=_cfg(4, 16))
 def add_at_least_rows(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
     m, n = x.shape
     n = hl.specialize(n)

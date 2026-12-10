@@ -178,3 +178,68 @@ def test_native_call_off_switch(torch_queue) -> None:
         assert torch.equal(out.cpu(), (x.float() + y.float()).to(BF16).cpu())
     finally:
         helion_mlir_backend.set_native_call(True)
+
+
+def _kv_write_qkv(
+    qkv: torch.Tensor, kv: torch.Tensor, slot_mapping: torch.Tensor, hq: hl.constexpr
+) -> None:
+    """AI-bench's vLLM KV-cache write (``vllm_attn._kv_write_qkv`` at aib 6643612):
+    a runtime token count tied to the slot mapping's by a host ``torch._check``."""
+    tokens = qkv.size(0)
+    hl.specialize(qkv.size(1))
+    d = hl.specialize(qkv.size(2))
+    hl.specialize(kv.size(0))
+    block_size = hl.specialize(kv.size(1))
+    hkv = hl.specialize(kv.size(2))
+    hl.specialize(kv.size(3))
+    torch._check(slot_mapping.size(0) == tokens)
+    for t in hl.grid(tokens):
+        s = slot_mapping[t]
+        if s >= 0:
+            kv[s // block_size, s % block_size, :, :d] = qkv[t, hq : hq + hkv, :]
+            kv[s // block_size, s % block_size, :, d:] = qkv[t, hq + hkv :, :]
+
+
+def test_vllm_kv_write_runs_natively(torch_queue) -> None:
+    """The kernel as vLLM serving calls it (Llama-3.2-1B heads: 32 Q, 8 KV, 64
+    wide; 64-row blocks): native at every token count, bit for bit the Python
+    run's cache, and a slot mapping of another length raises."""
+    hq, hkv, d, blocks, block = 32, 8, 64, 4, 64
+    kernel = helion.kernel(
+        _kv_write_qkv, backend="mlir", static_shapes=False, config=helion.Config()
+    )
+
+    def args(t: int, seed: int) -> tuple[torch.Tensor, torch.Tensor]:
+        g = torch.Generator().manual_seed(seed)
+        qkv = torch.randn(t, hq + 2 * hkv, d, generator=g).to(BF16).to(DEVICE)
+        slots = torch.randperm(blocks * block, generator=g)[:t]
+        slots[::3] = -1  # padding tokens: no write
+        return qkv, slots.to(DEVICE)
+
+    kv = torch.zeros(blocks, block, hkv, 2 * d, dtype=BF16, device=DEVICE)
+    const = hl.constexpr(hq)
+    for t in (5, 2, 17):  # no 1: a bound kernel of its own
+        qkv, slots = args(t, 0)
+        kernel(qkv, kv, slots, const)
+    run = _run(kernel, (qkv, kv, slots, const))
+    assert type(run).__name__ == "KernelRun" and run.planned
+    assert run.native_calls == 2
+    for t in (3, 32):
+        qkv, slots = args(t, t)
+        native_kv, python_kv = kv.clone(), kv.clone()
+        run(qkv, native_kv, slots, hl.constexpr(hq))
+        run.general(qkv, python_kv, slots, hl.constexpr(hq))
+        torch.xpu.synchronize()
+        assert torch.equal(native_kv.view(torch.int16), python_kv.view(torch.int16))
+        want = kv.clone().cpu()
+        for i, s in enumerate(slots.tolist()):
+            if s >= 0:
+                rows = qkv[i, hq:].cpu().reshape(2, hkv, d)
+                want[s // block, s % block] = torch.cat((rows[0], rows[1]), dim=-1)
+        assert torch.equal(native_kv.cpu(), want)
+    assert run.native_calls == 4 and run.refusals == (0,) * 7
+    qkv, slots = args(4, 1)
+    assert run.check(qkv, kv, slots[:3], const) == (ARGUMENT, 0)
+    with pytest.raises(RuntimeError):
+        run(qkv, kv, slots[:3], const)
+    assert run.native_calls == 4 and run.last_refusal == (ARGUMENT, 0)
