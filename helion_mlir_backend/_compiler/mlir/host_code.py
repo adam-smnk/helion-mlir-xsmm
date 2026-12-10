@@ -422,7 +422,11 @@ class _MetadataOnly:
         elif not (isinstance(node, ast.Attribute) and node.attr == "shape"):
             return None
         value = node.value
-        return value.id if isinstance(value, ast.Name) and value.id in self._params else None
+        return (
+            value.id
+            if isinstance(value, ast.Name) and value.id in self._params
+            else None
+        )
 
     def _param_size(
         self, node: ast.expr, locals_too: bool = True
@@ -438,7 +442,9 @@ class _MetadataOnly:
             owner = func.value
         elif isinstance(node, ast.Subscript):
             dim = node.slice
-            if not (isinstance(node.value, ast.Attribute) and node.value.attr == "shape"):
+            if not (
+                isinstance(node.value, ast.Attribute) and node.value.attr == "shape"
+            ):
                 return None
             owner = node.value.value
         else:

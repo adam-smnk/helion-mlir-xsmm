@@ -392,9 +392,7 @@ def _host_ties(
     if any(check is None for check in checks):
         return None
     code = host_function.__code__  # type: ignore[attr-defined]
-    index = {
-        name: i for i, name in enumerate(code.co_varnames[: code.co_argcount])
-    }
+    index = {name: i for i, name in enumerate(code.co_varnames[: code.co_argcount])}
     if any(name not in index for check in checks for name, _ in check):
         return None
     return [(index[a], da, index[b], db) for (a, da), (b, db) in checks]

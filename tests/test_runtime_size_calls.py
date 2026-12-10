@@ -180,9 +180,10 @@ def test_host_check_sizes_resolve_to_parameters(source, expr, expected) -> None:
 
     from helion_mlir_backend._compiler.mlir.host_code import _MetadataOnly
 
-    function = ast.parse("def f(x, y):\n    pass\n" + "".join(
-        f"    {line}\n" for line in source.splitlines()
-    )).body[0]
+    function = ast.parse(
+        "def f(x, y):\n    pass\n"
+        + "".join(f"    {line}\n" for line in source.splitlines())
+    ).body[0]
     checker = _MetadataOnly(function.args, {"torch": torch})
     for stmt in function.body:
         if isinstance(stmt, ast.Assign):
