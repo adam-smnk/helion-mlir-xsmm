@@ -35,6 +35,7 @@ pytestmark = [
 def add_rows(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
     m, n = x.shape
     n = hl.specialize(n)
+    hl.specialize(y.size(1))  # no runtime size in a last dim on the XPU
     torch._check(y.size(0) == m)
     out = torch.empty([m, n], dtype=x.dtype, device=x.device)
     for tm, tn in hl.tile([m, n]):
