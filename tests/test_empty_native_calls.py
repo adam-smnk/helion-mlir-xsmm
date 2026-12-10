@@ -171,7 +171,7 @@ def test_runtime_zero_rows_run_natively() -> None:
         out = scale_rows(x, w)
         assert out.shape == (m, 32) and torch.equal(out, x * w)
     assert run.native_calls == before + 4
-    assert run.refusals == (0, 0, 0, 0, 0, 0)
+    assert run.refusals == (0, 0, 0, 0, 0, 0, 0)
 
 
 def test_static_empty_dim_in_place_without_native(monkeypatch) -> None:

@@ -39,6 +39,7 @@ _REFUSALS = (
     "an argument differs from the plan's",
     "an entry argument is unaligned or differs from the entry's",
     "an output shares memory with another argument",
+    "torch's current XPU stream is not the runtime's queue yet (the general path sets it)",
 )
 _NATIVE_RUN = "_helion_mlir_native_run"
 

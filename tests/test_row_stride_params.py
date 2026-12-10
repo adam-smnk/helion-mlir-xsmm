@@ -80,7 +80,7 @@ def test_strided_rows_read_natively() -> None:
         assert torch.equal(out, x * 2.0)
         assert torch.equal(out, run.general(x))
     assert run.native_calls == before + 4
-    assert run.refusals == (0, 0, 0, 0, 0, 0)
+    assert run.refusals == (0, 0, 0, 0, 0, 0, 0)
 
 
 @needs_native

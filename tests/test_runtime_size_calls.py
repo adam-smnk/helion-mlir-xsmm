@@ -100,7 +100,7 @@ def test_runtime_rows_run_natively() -> None:
     run = _run(scale_rows, (x, w))
     assert type(run).__name__ == "KernelRun" and run.planned
     assert run.native_calls >= 5
-    assert run.refusals == (0, 0, 0, 0, 0, 0)
+    assert run.refusals == (0, 0, 0, 0, 0, 0, 0)
 
 
 @needs_native

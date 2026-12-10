@@ -636,7 +636,8 @@ enum Refusal {
   kRefusedArgument = 3,  // index: the argument
   kRefusedEntryArg = 4,  // index: the entry argument (alignment, or its own metadata)
   kRefusedAliasing = 5,
-  kRefusalKinds = 6,
+  kRefusedQueue = 6,  // torch's current XPU stream isn't the runtime's queue (yet)
+  kRefusalKinds = 7,
 };
 
 struct KernelRun {
@@ -743,7 +744,7 @@ int check_arguments(KernelRun* self, PyObject* const* args, Py_ssize_t nargs,
   if (!default_hooks(self)) return kRefusedHooks;
   const int64_t device = reinterpret_cast<EntryCall*>(self->entry)->device;
   // The target's prepare_call, natively: torch's stream must be the runtime's queue.
-  if (device >= 0 && !xpu_queue_current(device)) return kRefusedHooks;
+  if (device >= 0 && !xpu_queue_current(device)) return kRefusedQueue;
   for (Py_ssize_t i = 0; i < nargs; ++i) {
     PyObject* arg = args[i];
     const Param& p = plan->params[i];

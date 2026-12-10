@@ -142,7 +142,7 @@ def test_a_refused_argument_is_named_by_explain_and_recorded_by_the_call() -> No
 
     assert bound(x, strided).equal(x + 1)
     assert run.last_refusal == (3, 1)
-    assert run.refusals == (0, 0, 0, 1, 0, 0)
+    assert run.refusals == (0, 0, 0, 1, 0, 0, 0)
     after = explain(bound, x, y)
     assert after.run == "native"
     assert "an argument differs from the plan's" in next(iter(after.refusals))
