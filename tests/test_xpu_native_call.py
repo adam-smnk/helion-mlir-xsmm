@@ -21,7 +21,7 @@ DEVICE = "xpu"
 BF16 = torch.bfloat16
 ROWS = helion.Config(block_sizes=[1, 256])
 # KernelRun refusal kinds (native/call.cpp Refusal).
-ARGUMENT, QUEUE = 3, 6
+ARGUMENT, HOOKS, QUEUE = 3, 2, 6
 
 pytestmark = [
     pytest.mark.xpu_runtime,
@@ -139,6 +139,28 @@ def test_without_torch_queue_calls_stay_on_python_run(
     torch.xpu.synchronize()
     assert type(_run(kernel, (x, y))).__name__ != "KernelRun"
     assert "no native call path" in str(call_trace.explain(kernel, x, y))
+
+
+def test_a_replaced_prepare_hook_takes_python_run(torch_queue) -> None:
+    """Regression: the hook native calls stand for is XpuTarget's own, not
+    whatever the class holds now (test_in_place_calls_wait_for_the_stream
+    with the torch queue)."""
+    from unittest import mock
+
+    from helion_mlir_backend._compiler.targets.xpu import XpuTarget
+
+    kernel = _kernel(static=True)
+    x, y = _args(8)
+    kernel(x, y)
+    run = _run(kernel, (x, y))
+    with mock.patch.object(
+        XpuTarget, "prepare_call", autospec=True, side_effect=XpuTarget.prepare_call
+    ) as prepare:
+        out = kernel(x, y)
+    torch.xpu.synchronize()
+    assert prepare.call_count == 1
+    assert run.last_refusal == (HOOKS, -1)
+    assert torch.equal(out.cpu(), (x.float() + y.float()).to(BF16).cpu())
 
 
 def test_native_call_off_switch(torch_queue) -> None:

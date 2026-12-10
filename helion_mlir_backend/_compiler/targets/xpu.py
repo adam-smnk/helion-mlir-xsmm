@@ -1113,7 +1113,7 @@ class XpuTarget(MLIRTarget):
         return torch.xpu.current_device()
 
     def native_hooks(self) -> tuple[object, object]:
-        return XpuTarget.prepare_call, MLIRTarget.finish_call
+        return XpuTarget._own_prepare_call, MLIRTarget.finish_call
 
     def prepare_call(self, buffers: Sequence[torch.Tensor]) -> None:
         """Wait for torch's work on the current stream (e.g. host-code
@@ -1147,6 +1147,9 @@ class XpuTarget(MLIRTarget):
             torch.xpu.synchronize(device)
         if index != self._device_index:
             self._set_runtime_device(index)
+
+    # What native calls stand for: kept when the class attribute is replaced.
+    _own_prepare_call = prepare_call
 
     def _set_runtime_device(self, index: int) -> None:
         library = _runtime_library()
