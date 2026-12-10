@@ -1093,6 +1093,28 @@ class XpuTarget(MLIRTarget):
     def passes_in_place(self, tensor: torch.Tensor) -> bool:
         return tensor.is_xpu
 
+    @property
+    def native_in_place(self) -> bool:  # type: ignore[override]
+        """On torch's queue only: the native paths do :meth:`prepare_call`'s
+        work there (a check that torch's current stream is the runtime's queue);
+        the default mode's wait for torch's stream stays in Python."""
+        return xpu_torch_queue.enabled()
+
+    native_device_type = "xpu"
+    in_place_runtime_sizes = True  # type: ignore[assignment]
+
+    def native_device(self) -> int:
+        """The current XPU (the runner loaded its modules in its queue's context);
+        gives the native extension the runtime's queue check."""
+        from .. import native
+
+        if (extension := native.module()) is not None:
+            extension.set_xpu_queue_check(xpu_torch_queue.queue_check_address())
+        return torch.xpu.current_device()
+
+    def native_hooks(self) -> tuple[object, object]:
+        return XpuTarget.prepare_call, MLIRTarget.finish_call
+
     def prepare_call(self, buffers: Sequence[torch.Tensor]) -> None:
         """Wait for torch's work on the current stream (e.g. host-code
         ``torch.zeros``): the kernels run on the Level Zero runtime's own queue.

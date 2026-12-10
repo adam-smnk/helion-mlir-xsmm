@@ -33,6 +33,8 @@ struct Queue {
   ze_context_handle_t context = nullptr;
   ze_device_handle_t device = nullptr;
   ze_command_list_handle_t list = nullptr;
+  // torch's device index and stream id of ``queue`` (hmdSetQueueKey), -1 unknown.
+  int64_t torchDevice = -1, torchStream = -1;
 };
 
 Queue &slot() {
@@ -86,7 +88,25 @@ extern "C" int hmdSetQueue(void *queuePtr) {
   q.list = std::get<ze_command_list_handle_t>(native);
   q.context = sycl::get_native<sycl::backend::ext_oneapi_level_zero>(queue->get_context());
   q.device = sycl::get_native<sycl::backend::ext_oneapi_level_zero>(queue->get_device());
+  q.torchDevice = q.torchStream = -1;
   return 0;
+}
+
+// hmdSetQueue, naming the queue as torch's stream ``stream`` of device ``device``.
+extern "C" int hmdSetQueueKey(void *queuePtr, int64_t device, int64_t stream) {
+  const int status = hmdSetQueue(queuePtr);
+  if (status == 0) {
+    slot().torchDevice = device;
+    slot().torchStream = stream;
+  }
+  return status;
+}
+
+// Whether kernels launch on torch's stream ``stream`` of device ``device`` (the
+// native call path asks before each call).
+extern "C" int hmdIsQueue(int64_t device, int64_t stream) {
+  const Queue &q = slot();
+  return q.list && q.torchDevice == device && q.torchStream == stream;
 }
 
 extern "C" void hmdSynchronize() { sync(); }

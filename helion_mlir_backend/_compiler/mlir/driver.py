@@ -315,6 +315,7 @@ def _dynamic_native_call(
         ],
         entry.target.buffer_alignment,
         table,
+        entry.target.native_device(),
     )
 
 
@@ -461,8 +462,9 @@ def _plan(
         _no_plan(native_run, run, f"{reason} (a later call plans)", retry=True)
         return run(*args)
     why: list[str] = []
+    device_type = entry.target.native_device_type
     try:
-        params = _plan_params(args, why)
+        params = _plan_params(args, why, device_type)
     except Exception as exc:
         params = None
         why.append(f"reading the arguments raised {type(exc).__name__}: {exc}")
@@ -493,15 +495,15 @@ def _plan(
     else:
         raise AssertionError("the host function yields once")
     scalars = {i for i, arg in enumerate(entry.args) if arg.role == "scalar"}
-    plan = _plan_sources(args, values, result, defaults, names, why, scalars)
+    plan = _plan_sources(
+        args, values, result, defaults, names, why, scalars, device_type
+    )
     if plan is not None and sizes is not None:
         plan = _runtime_size_plan(entry, native_call, params, plan, why)
     if plan is None:
         _no_plan(native_run, run, why[0] if why else "the plan's sources", retry=False)
     else:
-        from ..targets.base import MLIRTarget
-
-        hooks = (type(entry.target), MLIRTarget.prepare_call, MLIRTarget.finish_call)
+        hooks = (type(entry.target), *entry.target.native_hooks())
         native_run.install(native_call, hooks, params, *plan)  # type: ignore[attr-defined]
         call_trace.set_plan_params(run, params)
     return result
@@ -578,10 +580,12 @@ def _runtime_size_plan(
 
 
 def _plan_params(
-    args: tuple[object, ...], why: list[str] | None = None
+    args: tuple[object, ...],
+    why: list[str] | None = None,
+    device_type: str = "cpu",
 ) -> list[tuple[object, ...]] | None:
-    """Per argument ``(kind, dtype or value, sizes, strides)``: 0 a plain CPU
-    tensor, 1 an object compared by identity (a builtin function), 2 a scalar
+    """Per argument ``(kind, dtype or value, sizes, strides)``: 0 a plain
+    tensor of ``device_type``, 1 an object compared by identity (a builtin function), 2 a scalar
     (type and ``==``, floats by their bits), 3 an ``hl.constexpr`` of a scalar
     (its type, and its value as 2: a helper may make a new one per call), 4 a
     function ``(4, function, cell kinds, cell contents)``: its code and its
@@ -600,7 +604,7 @@ def _plan_params(
     for index, arg in enumerate(args):
         if type(arg) in (torch.Tensor, torch.nn.Parameter):
             tensor: torch.Tensor = arg  # type: ignore[assignment]
-            if tensor.device.type != "cpu" or tensor.layout != torch.strided:
+            if tensor.device.type != device_type or tensor.layout != torch.strided:
                 refuse(index, f"a {tensor.device.type} or {tensor.layout} tensor")
                 return None
             params.append((0, tensor.dtype, tuple(tensor.shape), tensor.stride()))
@@ -648,6 +652,7 @@ def _plan_sources(
     names: list[str] | None = None,
     why: list[str] | None = None,
     scalars: set[int] = frozenset(),
+    device_type: str = "cpu",
 ) -> (
     tuple[
         list[tuple[Source, int]],
@@ -682,7 +687,7 @@ def _plan_sources(
         if (
             type(value) is torch.Tensor
             and not any(value is default for default in defaults)
-            and value.device.type == "cpu"
+            and value.device.type == device_type
             and value.layout == torch.strided
             # The strides at::empty gives (torch's contiguity ignores the
             # strides of size-1 dims).

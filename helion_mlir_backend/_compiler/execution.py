@@ -162,7 +162,7 @@ class CompiledEntry:
         object.__setattr__(
             self,
             "_static",
-            _StaticCall.build(self.args, runtime=not self.target.native_in_place),
+            _StaticCall.build(self.args, runtime=self.target.in_place_runtime_sizes),
         )
         object.__setattr__(self, "_native", self._native_call())
         object.__setattr__(self, "arg_names", tuple(arg.name for arg in self.args))
@@ -209,6 +209,8 @@ class CompiledEntry:
                 for arg in self.args  # every arg a memref of static shape
             ],
             self.target.buffer_alignment,
+            None,
+            self.target.native_device(),
         )
 
     @property
@@ -247,8 +249,9 @@ class CompiledEntry:
         finish = hooks.finish_call is not MLIRTarget.finish_call
         if (prepare or finish) and not target.hooks_in_place:
             return None
-        if (native_call := self._native) is not None and not (prepare or finish):
-            # The checks below and the call, natively (it runs no hooks); a
+        native_hooks = (hooks.prepare_call, hooks.finish_call) == target.native_hooks()
+        if (native_call := self._native) is not None and native_hooks:
+            # The checks below, the call and the target's hooks natively; a
             # value it doesn't take (e.g. a non-plain tensor that
             # passes_in_place admits) gets the Python checks.
             if native_call.call(values):

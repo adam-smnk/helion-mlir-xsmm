@@ -184,10 +184,29 @@ class MLIRTarget(abc.ABC):
 
     native_in_place: bool = False
     """Whether the native call paths (``native/``) may be used. They take only
-    plain dense CPU tensors (strided; no conjugate or negative bit,
-    functionalization, functorch or Python wrapper), each of which must pass
-    :meth:`passes_in_place`; any other tensor takes the Python paths
+    plain dense tensors of :attr:`native_device_type` (strided; no conjugate or
+    negative bit, functionalization, functorch or Python wrapper), each of which
+    must pass :meth:`passes_in_place`; any other tensor takes the Python paths
     (default: no native paths)."""
+
+    native_device_type: str = "cpu"
+    """The device type of the tensors the native call paths take."""
+
+    def native_device(self) -> int:
+        """The device the native call paths take tensors of: -1 the CPU, else
+        that XPU's index (``native/call.cpp``)."""
+        return -1
+
+    def native_hooks(self) -> tuple[object, object]:
+        """The ``prepare_call`` and ``finish_call`` the native call paths do the
+        work of: a call with other hooks takes the Python paths."""
+        return MLIRTarget.prepare_call, MLIRTarget.finish_call
+
+    @property
+    def in_place_runtime_sizes(self) -> bool:
+        """Whether ``CompiledEntry.call_in_place`` takes runtime sizes in Python
+        (targets with native paths: those do)."""
+        return not self.native_in_place
 
     grid_programs: tuple[str, ...] = ()
     """The pipelines in which the top-level grid's iterations may share a tensor

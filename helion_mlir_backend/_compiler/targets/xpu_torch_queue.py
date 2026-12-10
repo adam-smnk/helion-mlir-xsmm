@@ -68,15 +68,21 @@ def library() -> str:
 @functools.cache
 def _handle() -> ctypes.CDLL:
     lib = ctypes.CDLL(library())
-    lib.hmdSetQueue.argtypes = [ctypes.c_void_p]
-    lib.hmdSetQueue.restype = ctypes.c_int
+    lib.hmdSetQueueKey.argtypes = [ctypes.c_void_p, ctypes.c_int64, ctypes.c_int64]
+    lib.hmdSetQueueKey.restype = ctypes.c_int
     return lib
+
+
+def queue_check_address() -> int:
+    """The address of ``int hmdIsQueue(int64 device, int64 stream id)``: whether
+    kernels launch on that torch stream (for the native call path)."""
+    return ctypes.cast(_handle().hmdIsQueue, ctypes.c_void_p).value or 0
 
 
 def set_queue(device_index: int) -> None:
     """Launch on torch's current queue of the device (cheap when it is unchanged)."""
-    queue = torch.xpu.current_stream(device_index).sycl_queue
-    if _handle().hmdSetQueue(queue) != 0:
+    stream = torch.xpu.current_stream(device_index)
+    if _handle().hmdSetQueueKey(stream.sycl_queue, device_index, stream.stream_id) != 0:
         raise RuntimeError(
             f"{ENV}: torch's queue has no Level Zero immediate command list"
         )

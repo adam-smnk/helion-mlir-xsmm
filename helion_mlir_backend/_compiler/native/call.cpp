@@ -29,6 +29,7 @@
 #include <ATen/ops/empty.h>
 #include <ATen/ops/zeros.h>
 #include <c10/core/DispatchKeySet.h>
+#include <c10/core/impl/DeviceGuardImplInterface.h>
 #include <c10/core/impl/LocalDispatchKeySet.h>
 #include <c10/core/impl/TorchDispatchModeTLS.h>
 #include <torch/csrc/DynamicTypes.h>
@@ -60,14 +61,47 @@ const c10::DispatchKeySet kPlainCpu({
     c10::DispatchKey::AutocastCPU,
 });
 
+// The same for a plain dense XPU tensor.
+const c10::DispatchKeySet kPlainXpu({
+    c10::DispatchKey::XPU,
+    c10::DispatchKey::AutogradXPU,
+    c10::DispatchKey::ADInplaceOrView,
+    c10::DispatchKey::AutocastXPU,
+});
+
+// An entry's device: -1 the CPU, else that XPU's index.
+c10::Device entry_device(int64_t index) {
+  return index < 0 ? c10::Device(c10::kCPU)
+                   : c10::Device(c10::kXPU, static_cast<c10::DeviceIndex>(index));
+}
+
+// set_xpu_queue_check: the torch-queue runtime's hmdIsQueue(device, stream id).
+using QueueCheck = int (*)(int64_t, int64_t);
+QueueCheck g_xpu_queue_check = nullptr;
+
+// Whether XPU kernels launch on torch's current stream of device ``index`` (else
+// the Python path's prepare_call sets it).
+bool xpu_queue_current(int64_t index) {
+  if (!g_xpu_queue_check) return false;
+  try {
+    const c10::Stream stream =
+        c10::impl::getDeviceGuardImpl(c10::DeviceType::XPU)->getStream(entry_device(index));
+    return g_xpu_queue_check(index, stream.id()) != 0;
+  } catch (const c10::Error&) {
+    return false;
+  }
+}
+
 // set_fresh_allocator: fresh tensors of min_bytes or more come from
 // allocator(sizes, dtype) when it returns a tensor; else from at::empty.
 PyObject* g_fresh_allocator = nullptr;
 size_t g_fresh_min_bytes = 0;
 
-at::Tensor fresh_tensor(const Ints& sizes, c10::ScalarType dtype) {
+at::Tensor fresh_tensor(const Ints& sizes, c10::ScalarType dtype, int64_t device = -1) {
   int64_t count = 1;
   for (int64_t size : sizes) count *= size;
+  if (device >= 0)
+    return at::empty(sizes, at::TensorOptions().dtype(dtype).device(entry_device(device)));
   if (g_fresh_allocator && static_cast<size_t>(count) * c10::elementSize(dtype) >= g_fresh_min_bytes) {
     PyObject* shape = PyTuple_New(static_cast<Py_ssize_t>(sizes.size()));
     for (size_t i = 0; shape && i < sizes.size(); ++i)
@@ -135,13 +169,16 @@ bool read_dtype(PyObject* obj, at::ScalarType& out) {
 // be contiguous, or with ``strides`` of one entry hold its rows that far apart
 // (-1: any distance that keeps them apart), each row contiguous, and
 // ``actual``, if given, gets its sizes.
-// A tensor whose metadata cannot be read (a c10 error) does not match.
+// A tensor whose metadata cannot be read (a c10 error) does not match. On an XPU
+// ``device``, a tensor of no elements doesn't either (the stand-in is host memory).
 bool tensor_matches(const at::Tensor& t, at::ScalarType dtype, const Ints& sizes,
                     const Ints& strides, int64_t alignment, int64_t& ptr,
-                    Ints* actual = nullptr) {
+                    Ints* actual = nullptr, int64_t device = -1) {
   try {
-    if (!t.defined() || (t.key_set() | kPlainCpu) != kPlainCpu ||
-        t.layout() != at::kStrided || !t.has_storage() || t.scalar_type() != dtype)
+    const c10::DispatchKeySet& plain = device < 0 ? kPlainCpu : kPlainXpu;
+    if (!t.defined() || (t.key_set() | plain) != plain ||
+        t.layout() != at::kStrided || !t.has_storage() || t.scalar_type() != dtype ||
+        (device >= 0 && t.device() != entry_device(device)))
       return false;
     const auto* impl = t.unsafeGetTensorImpl();
     if (impl->has_symbolic_sizes_strides()) return false;
@@ -172,7 +209,7 @@ bool tensor_matches(const at::Tensor& t, at::ScalarType dtype, const Ints& sizes
     if (t.is_neg() || t.is_conj()) return false;
     if (impl->numel() == 0) {
       ptr = 0;
-      return true;
+      return device < 0;
     }
     ptr = reinterpret_cast<int64_t>(t.data_ptr());
     return ptr != 0 && (alignment <= 1 || ptr % alignment == 0);
@@ -210,6 +247,7 @@ struct EntryCall {
   std::vector<size_t>* slots;  // start of each descriptor in words
   int nsyms;                   // symbols of runtime sizes; 0: a static entry
   at::Tensor* stand_in;        // zeroed bytes for tensors of no elements, grown
+  int64_t device;              // -1: the CPU; else the XPU of that index (torch's queue)
 };
 
 // The sizes of entry argument ``spec`` for the bound symbol values.
@@ -340,15 +378,17 @@ bool call_entry(EntryCall* self, const Ints& pointers,
   return true;
 }
 
-// EntryCall(address, [(sizes, dtype, inout), ...], alignment[, symbols]):
+// EntryCall(address, [(sizes, dtype, inout), ...], alignment[, symbols[, device]]):
 // symbols, per argument, per dim the symbol of a runtime size (-1 in sizes)
-// or -1 (static), the symbols numbered from 0.
+// or -1 (static), the symbols numbered from 0; device -1 (default) the CPU, else
+// the index of the XPU whose torch queue the entry launches on.
 int EntryCall_init(EntryCall* self, PyObject* args, PyObject*) {
   unsigned long long address;
   PyObject* spec_list;
   long long alignment;
   PyObject* sym_list = nullptr;
-  if (!PyArg_ParseTuple(args, "KOL|O", &address, &spec_list, &alignment, &sym_list))
+  long long device = -1;
+  if (!PyArg_ParseTuple(args, "KOL|OL", &address, &spec_list, &alignment, &sym_list, &device))
     return -1;
   if (self->specs) {
     PyErr_SetString(PyExc_RuntimeError, "EntryCall is already initialized");
@@ -435,6 +475,7 @@ int EntryCall_init(EntryCall* self, PyObject* args, PyObject*) {
   self->func = reinterpret_cast<EntryFunc>(address);
   self->alignment = alignment;
   self->nsyms = nsyms;
+  self->device = device < 0 ? -1 : device;
   self->specs = new std::vector<ArgSpec>(std::move(specs));
   self->words = new Ints(std::move(words));
   self->slots = new std::vector<size_t>(std::move(slots));
@@ -465,8 +506,9 @@ PyObject* EntryCall_call(EntryCall* self, PyObject* values) {
     PyObject* value = PySequence_Fast_GET_ITEM(fast, i);
     ok = THPVariable_CheckExact(value) &&
         tensor_matches(THPVariable_Unpack(value), specs[i].dtype, specs[i].sizes,
-                       specs[i].strides, self->alignment, pointers[i]);
+                       specs[i].strides, self->alignment, pointers[i], nullptr, self->device);
   }
+  ok = ok && (self->device < 0 || xpu_queue_current(self->device));
   // ``fast`` (the list or a new reference to it) keeps the tensors alive.
   ok = ok && call_entry(self, pointers);
   Py_DECREF(fast);
@@ -699,6 +741,9 @@ int check_arguments(KernelRun* self, PyObject* const* args, Py_ssize_t nargs,
   if (nargs != static_cast<Py_ssize_t>(plan->params.size())) return kRefusedArgCount;
   if (!plain_dispatch()) return kRefusedDispatch;
   if (!default_hooks(self)) return kRefusedHooks;
+  const int64_t device = reinterpret_cast<EntryCall*>(self->entry)->device;
+  // The target's prepare_call, natively: torch's stream must be the runtime's queue.
+  if (device >= 0 && !xpu_queue_current(device)) return kRefusedHooks;
   for (Py_ssize_t i = 0; i < nargs; ++i) {
     PyObject* arg = args[i];
     const Param& p = plan->params[i];
@@ -708,7 +753,8 @@ int check_arguments(KernelRun* self, PyObject* const* args, Py_ssize_t nargs,
       if (!THPVariable_CheckExact(arg) ||
           !tensor_matches(THPVariable_Unpack(arg), p.dtype,
                           viewed ? (*views)[i].sizes : p.sizes,
-                          viewed ? (*views)[i].strides : p.strides, 1, ptr)) {
+                          viewed ? (*views)[i].strides : p.strides, 1, ptr, nullptr,
+                          device)) {
         index = static_cast<int>(i);
         return kRefusedArgument;
       }
@@ -809,7 +855,7 @@ PyObject* run_dynamic_plan(KernelRun* self, PyObject* const* args,
       if (!infer_size(shape, numel(own))) return refuse(kRefusedEntryArg, n);
       own = std::move(shape);
     }
-    fresh.push_back(fresh_tensor(own, f.dtype));
+    fresh.push_back(fresh_tensor(own, f.dtype, entry->device));
   }
   Ints pointers(n), rows(n, 0);
   for (size_t i = 0; i < n; ++i) {
@@ -828,7 +874,7 @@ PyObject* run_dynamic_plan(KernelRun* self, PyObject* const* args,
     }
     if ((viewed && numel(own) != numel(sizes[i])) ||
         !tensor_matches(t, specs[i].dtype, own, spec_strides(specs[i], own, rows[i]),
-                        entry->alignment, pointers[i]))
+                        entry->alignment, pointers[i], nullptr, entry->device))
       return refuse(kRefusedEntryArg, i);
   }
   // ``args`` (owned by our caller) and ``fresh`` keep the tensors alive.
@@ -858,7 +904,8 @@ int64_t param_size(const Plan* plan, PyObject* const* args, const std::vector<Vi
   const at::Tensor& t = THPVariable_Unpack(args[i]);
   try {
     const auto* impl = t.unsafeGetTensorImpl();
-    if ((t.key_set() | kPlainCpu) != kPlainCpu || t.layout() != at::kStrided ||
+    if (((t.key_set() | kPlainCpu) != kPlainCpu && (t.key_set() | kPlainXpu) != kPlainXpu) ||
+        t.layout() != at::kStrided ||
         impl->has_symbolic_sizes_strides())
       return -1;
     if (!(views && (*views)[i].set))
@@ -914,7 +961,9 @@ PyObject* run_plan(KernelRun* self, PyObject* const* args, Py_ssize_t nargs,
   for (size_t k = 0; k < plan->fresh.size(); ++k) {
     const auto& f = plan->fresh[k];
     const bool resized = reshaped && r.second == static_cast<int>(k);
-    fresh.push_back(fresh_tensor(resized ? *result_sizes : f.sizes, f.dtype));
+    fresh.push_back(
+        fresh_tensor(resized ? *result_sizes : f.sizes, f.dtype,
+                     reinterpret_cast<EntryCall*>(self->entry)->device));
   }
   EntryCall* entry = reinterpret_cast<EntryCall*>(self->entry);
   const auto& specs = *entry->specs;
@@ -931,7 +980,7 @@ PyObject* run_plan(KernelRun* self, PyObject* const* args, Py_ssize_t nargs,
     const Ints own_strides = viewed ? contiguous_strides(own_sizes) : Ints();
     if (!tensor_matches(t, specs[i].dtype, viewed ? own_sizes : specs[i].sizes,
                         viewed ? own_strides : specs[i].strides, entry->alignment,
-                        pointers[i])) {
+                        pointers[i], nullptr, entry->device)) {
       note_refusal(self, kRefusedEntryArg, static_cast<int>(i));
       return nullptr;
     }
@@ -1332,8 +1381,19 @@ PyObject* set_fresh_allocator(PyObject*, PyObject* const* args, Py_ssize_t nargs
   Py_RETURN_NONE;
 }
 
+// set_xpu_queue_check(address): the torch-queue runtime's hmdIsQueue, 0 none
+// (XPU entries then never run natively).
+PyObject* set_xpu_queue_check(PyObject*, PyObject* address) {
+  const unsigned long long value = PyLong_AsUnsignedLongLong(address);
+  if (PyErr_Occurred()) return nullptr;
+  g_xpu_queue_check = reinterpret_cast<QueueCheck>(value);
+  Py_RETURN_NONE;
+}
+
 PyMethodDef module_methods[] = {
     {"set_enabled", set_enabled, METH_O, "turn the native paths on or off (every call)"},
+    {"set_xpu_queue_check", set_xpu_queue_check, METH_O,
+     "the torch-queue XPU runtime's hmdIsQueue (address, 0 for none)"},
     {"set_fresh_allocator", reinterpret_cast<PyCFunction>(reinterpret_cast<void*>(set_fresh_allocator)),
      METH_FASTCALL, "the allocator of fresh tensors of min_bytes or more"},
     {nullptr, nullptr, 0, nullptr}};
