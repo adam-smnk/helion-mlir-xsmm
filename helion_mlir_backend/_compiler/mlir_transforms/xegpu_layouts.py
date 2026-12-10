@@ -48,6 +48,7 @@ from .xegpu_elementwise import MAX_SUBGROUPS
 from .xegpu_elementwise import SUBGROUP_SIZE
 from .xegpu_elementwise import block_load_tile
 from .xegpu_elementwise import block_store_tile
+from .xegpu_elementwise import chunk_1d
 from .xegpu_elementwise import elementwise_layout
 from .xegpu_elementwise import find_tiles
 from .xegpu_elementwise import is_contiguous_1d
@@ -1029,6 +1030,9 @@ class Plan:
     """Hoist out of the DPAS loops afterwards (what prefetches leave in them)."""
     reductions_to_separate: list[ir.Operation] = field(default_factory=list)
     """Reductions :func:`annotate_layouts` gives :func:`_separate_reduction_source`."""
+    row_chunk: int = 1
+    """Elements per lane of a one-row tile's accesses: above one, the reductions
+    are split first (:func:`_split_row_reduction`)."""
 
 
 def plan_layouts(kernel: KernelIR, hints: Hints) -> Plan:
@@ -1407,14 +1411,17 @@ ROW_REDUCTION_KINDS = frozenset({"add", "maximumf", "minimumf"})
 ROW_REDUCTION_BITS = 32
 """A reduction's elements here: upstream's SLM reads and writes are checked on f32."""
 ROW_LANE_TILE = (SUBGROUP_SIZE,)
-"""The ``inst_data`` of every access: one element per lane.
+"""The ``inst_data`` of the accesses of a kernel that divides a tile: one element per
+lane. A division by the row result, a uniform value, is then a scalar ``fdiv``; with more
+elements per lane it is a vector ``fdiv``, which IGC emits as a bare ``math.inv``, and a
+subnormal divisor gives inf (``1e-40 * randn`` through an L1 norm).
 
-A tile that reaches a reduction has no choice: the cross-lane reduction forces
-``lane_data = [1]``, and a gather of more elements per lane under that consumer takes
-wrong elements silently (:func:`.xegpu_elementwise.chunk_1d`). The other tiles could take
-more, and don't: a division by the row result, a uniform value, then is a vector ``fdiv``,
-which IGC emits as a bare ``math.inv``, and a subnormal divisor gives inf
-(``1e-40 * randn`` through an L1 norm). The wider gathers would gain little."""
+The other kernels take :func:`.xegpu_elementwise.chunk_1d` elements per lane
+(:func:`_row_chunk`). Upstream gives a 1D reduction's source ``lane_data = [1]``, and a
+gather of more elements per lane under that consumer takes wrong elements silently, so
+each reduction is split first (:func:`_split_row_reduction`)."""
+ROW_NEUTRAL = {"add": 0.0, "maximumf": -math.inf, "minimumf": math.inf}
+"""The accumulator of a split reduction's lane stage, per kind."""
 _ROW_MEMORY_FORMS = frozenset(
     {
         "memref.subview",
@@ -1556,22 +1563,82 @@ def plan_row_reduction(kernel: KernelIR, hints: Hints) -> Plan | None:
     columns = _shape(primary)[0]
     subgroups = _row_subgroups(columns, hints)
     sg = ValueLayout((subgroups,), (columns // subgroups,))
-    _check_row_load_tile(hints)
+    chunk = _row_chunk(kernel.func, columns // subgroups, hints)
     plan = Plan(Grid(subgroups, 1), subgroups * SUBGROUP_SIZE)
     for op in _walk(kernel.func):
         if op.name in ("xegpu.load", "xegpu.store"):
-            plan.anchors.append((op, "layout", _layout_text(sg, ROW_LANE_TILE)))
+            plan.anchors.append(
+                (op, "layout", _layout_text(sg, (SUBGROUP_SIZE * chunk,)))
+            )
     plan.reductions_to_separate = list(kernel.reductions)
+    plan.row_chunk = chunk
     return plan
 
 
-def _check_row_load_tile(hints: Hints) -> None:
-    if hints.load_tiles is not None and hints.load_tiles[-1] != ROW_LANE_TILE[0]:
+def _row_chunk(func: ir.Operation, sg_columns: int, hints: Hints) -> int:
+    """Elements per lane of the accesses of a one-row tile of ``sg_columns`` per
+    subgroup: :func:`.xegpu_elementwise.chunk_1d`'s, or one if a tile is divided
+    (:data:`ROW_LANE_TILE`); a hint's ``[16 * c]`` sets ``c``, at most that."""
+    bits = []
+    divides = False
+    for op in _walk(func):
+        if op.name == "xegpu.load":
+            bits.append(value_bits(op.results[0]))
+        elif op.name == "xegpu.store":
+            bits.append(value_bits(op.operands[0]))
+        elif op.name == "arith.divf" and _shape(op.results[0]):
+            divides = True
+    chunk = 1 if divides else chunk_1d((sg_columns,), bits)
+    if hints.load_tiles is None:
+        return chunk
+    tiles = [(SUBGROUP_SIZE * c,) for c in (16, 8, 4, 2, 1) if c <= chunk]
+    if tuple(hints.load_tiles) not in tiles:
         raise HintError(
             "load_tiles",
-            f"load tile {list(hints.load_tiles)} of a one-row tile: only "
-            f"{list(ROW_LANE_TILE)}",
+            f"load tile {list(hints.load_tiles)} of a one-row tile: it takes "
+            f"{[list(t) for t in tiles]}",
         )
+    return hints.load_tiles[0] // SUBGROUP_SIZE
+
+
+def _split_row_reduction(reduction: ir.Operation, chunk: int) -> None:
+    """``reduction`` of a ``[n]`` tile to a scalar in upstream's multi-stage form
+    (``inferShapeCastSourceLayout``'s dim split): the tile as ``[n / chunk, chunk]``,
+    each lane reducing its ``chunk`` elements (``lane_data = [1, chunk]``, the
+    gathers' own), then ``reduction`` of the ``[n / chunk]`` partial results.
+
+    The partial results take the elements in another order, so the sum rounds
+    differently: a reduction to a scalar is the only one that may."""
+    source = reduction.operands[0]
+    source_type = ir.VectorType(source.type)
+    element = source_type.element_type
+    (columns,) = source_type.shape
+    split_type = ir.VectorType.get([columns // chunk, chunk], element)
+    partial_type = ir.VectorType.get([columns // chunk], element)
+    kind = str(reduction.attributes["kind"]).removeprefix("#vector.kind<").rstrip(">")
+    neutral = ir.DenseElementsAttr.get_splat(
+        partial_type, ir.FloatAttr.get(element, ROW_NEUTRAL[kind])
+    )
+    attributes = {
+        "kind": reduction.attributes["kind"],
+        "reduction_dims": ir.DenseI64ArrayAttr.get([1]),
+    }
+    if "fastmath" in reduction.attributes:
+        attributes["fastmath"] = reduction.attributes["fastmath"]
+    with ir.InsertionPoint(reduction), reduction.location:
+        split = ir.Operation.create(
+            "vector.shape_cast", results=[split_type], operands=[source]
+        )
+        acc = ir.Operation.create(
+            "arith.constant", results=[partial_type], attributes={"value": neutral}
+        )
+        partial = ir.Operation.create(
+            "vector.multi_reduction",
+            results=[partial_type],
+            operands=[split.results[0], acc.results[0]],
+            attributes=attributes,
+        )
+    reduction.operands[0] = partial.results[0]
 
 
 def _separate_reduction_source(reduction: ir.Operation) -> None:
@@ -1824,6 +1891,8 @@ def annotate_layouts(module: ir.Operation, func: ir.Operation) -> Plan:
     for op, name, text in plan.anchors:
         op.attributes[name] = ir.Attribute.parse(text)
     for reduction in plan.reductions_to_separate:
+        if plan.row_chunk > 1:
+            _split_row_reduction(reduction, plan.row_chunk)
         _separate_reduction_source(reduction)
     for number, (op, _) in enumerate(plan.prefetches):
         op.attributes[PREFETCH_ATTR] = ir.IntegerAttr.get(i64, number)
