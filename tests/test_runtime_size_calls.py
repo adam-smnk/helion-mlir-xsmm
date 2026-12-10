@@ -129,8 +129,9 @@ def test_host_check_of_tied_sizes_runs_natively() -> None:
     assert run.native_calls == 2
     with pytest.raises(RuntimeError):
         run(torch.randn(6, 32), torch.randn(7, 32))
-    assert run.native_calls == 2 and run.last_refusal == (3, 1)
-    assert run.check(torch.randn(6, 32), torch.randn(7, 32)) == (3, 1)
+    # The tie's second side: ``m``, from ``x``.
+    assert run.native_calls == 2 and run.last_refusal == (3, 0)
+    assert run.check(torch.randn(6, 32), torch.randn(7, 32)) == (3, 0)
     with pytest.raises(Exception):  # noqa: B017 - the check's own error
         add_same_rows(torch.randn(6, 32), torch.randn(7, 32))
 
