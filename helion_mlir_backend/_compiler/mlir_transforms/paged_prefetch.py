@@ -18,6 +18,10 @@ loads only, at indices defined before the loop or clamped in the body by
 that dimension (so a step past the end reads in bounds). The load's tile is split among
 the kernel's subgroups in 2D block prefetches. Any other load is left alone. A deeper
 prefetch (two steps ahead) was 1-4 % slower on the prefill kernel.
+
+Kernels of one subgroup per workgroup are left alone too: on vLLM's decode kernel the
+prefetch gains 1.6-2.4x at batch 1 but loses up to 1.9x at batch 64 on a B50, where the
+loop is bound by DRAM bandwidth; that trade needs a per-kernel choice.
 """
 
 from __future__ import annotations
@@ -143,7 +147,7 @@ def _layout_attr(
 
 def _layout(shape: list[int], subgroups: int) -> ir.Attribute | None:
     """One 2D block prefetch per subgroup if the tile splits so, else each
-    subgroup's part in several (e.g. a decode kernel's one subgroup)."""
+    subgroup's part in several (e.g. a D 128 K/V tile over 4 subgroups)."""
     if len(shape) != 2:
         return None
     for rows in _PREFETCH_ROWS:
@@ -206,7 +210,7 @@ def prefetch_paged_loads(module: ir.Module) -> int:
 
     def visit_func(func: ir.Operation) -> None:
         subgroups = _subgroups(func)
-        if subgroups is None:
+        if subgroups is None or subgroups < 2:
             return
 
         def visit(op: ir.Operation) -> ir.WalkResult:

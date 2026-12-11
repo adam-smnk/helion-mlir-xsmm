@@ -15,7 +15,7 @@ _KERNEL = """
 gpu.module @k [#xevm.target<O = 3>] {
   gpu.func @k(%table: memref<?x15xi32>, %blocks: index, %kv: memref<?x64x8x2x64xbf16>,
               %out: memref<64x64xbf16>, %n: index, %row: index)
-      kernel attributes {known_block_size = array<i32: 64, 1, 1>} {
+      kernel attributes {known_block_size = array<i32: THREADS, 1, 1>} {
     %c0 = arith.constant 0 : index
     %bound = arith.constant BOUND : index
     %c64 = arith.constant 64 : index
@@ -57,12 +57,13 @@ _CLAMPED = "arith.maxsi %upper, %c0 : index"
 
 
 def _rewrite(
-    index: str = _CLAMPED, store: str = "", bound: int = 14
+    index: str = _CLAMPED, store: str = "", bound: int = 14, subgroup_threads: int = 64
 ) -> tuple[int, str]:
     text = (
         _KERNEL.replace("INDEX", index)
         .replace("STORE", store)
         .replace("BOUND", str(bound))
+        .replace("THREADS", str(subgroup_threads))
     )
     with ir.Context(), ir.Location.unknown():
         module = ir.Module.parse(
@@ -80,6 +81,12 @@ def test_the_next_block_is_prefetched() -> None:
     assert text.count("xegpu.prefetch_nd") == 2
     assert text.count("memref.load") == 3
     assert "sg_layout = [2, 2], sg_data = [32, 32], inst_data = [32, 32]" in text
+
+
+def test_one_subgroup_kernels_are_left_alone() -> None:
+    count, text = _rewrite(subgroup_threads=16)
+    assert count == 0
+    assert "xegpu.prefetch_nd" not in text
 
 
 @pytest.mark.parametrize(
