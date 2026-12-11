@@ -13,7 +13,9 @@ to the corresponding iter bbArg").
 
 This makes the iter arg the destination of such a generic. The init is not
 read, so the result is the same; the update is in place when nothing else uses
-the iter arg after it (else bufferization copies).
+the iter arg after it (else bufferization copies). A ``linalg.transpose`` (a
+tile stored transposed under a loop, e.g. one with a data-dependent trip count)
+never reads its init either and is carried the same way.
 """
 
 from mlir import ir
@@ -61,9 +63,14 @@ def _carry(loop: ir.Operation) -> None:
         if not isinstance(yielded, ir.OpResult):
             continue
         generic = yielded.owner
-        if generic.name != "linalg.generic" or generic.parent != loop:
+        if generic.parent != loop:
             continue
-        init = _unread_init(generic)
+        if generic.name == "linalg.generic":
+            init = _unread_init(generic)
+        elif generic.name == "linalg.transpose" and len(generic.results) == 1:
+            init = len(generic.operands) - 1
+        else:
+            continue
         if init is None or generic.operands[init].type != iter_arg.type:
             continue
         if generic.operands[init] == iter_arg:
@@ -74,10 +81,10 @@ def _carry(loop: ir.Operation) -> None:
 @transform_op(modifies_payload=True)
 class CarryLoopInitsOp(HelionTransformDialect.Operation, name="carry_loop_inits"):
     """In each ``scf.for`` nested in the target ops, make each iter arg the
-    destination (init) of the ``linalg.generic`` in the loop body whose single
-    result the loop yields for it, when the generic does not read its init
-    (e.g. an elementwise update whose init is a ``tensor.empty``) and the
-    types match. Other loops and ops are left unchanged.
+    destination (init) of the ``linalg.generic`` or ``linalg.transpose`` in the
+    loop body whose single result the loop yields for it, when the op does not
+    read its init (e.g. an elementwise update whose init is a ``tensor.empty``)
+    and the types match. Other loops and ops are left unchanged.
     """
 
     target: ext.Operand[transform.AnyOpType]
