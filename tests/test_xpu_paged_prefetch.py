@@ -69,7 +69,9 @@ def _rewrite(
         module = ir.Module.parse(
             "module attributes {gpu.container_module} {" + text + "}"
         )
-        count = prefetch_paged_loads(module)
+        gpu_module = module.body.operations[0].operation
+        func = gpu_module.regions[0].blocks[0].operations[0].operation
+        count = prefetch_paged_loads(func)
         assert module.operation.verify()
         return count, str(module)
 
@@ -83,10 +85,10 @@ def test_the_next_block_is_prefetched() -> None:
     assert "sg_layout = [2, 2], sg_data = [32, 32], inst_data = [32, 32]" in text
 
 
-def test_one_subgroup_kernels_are_left_alone() -> None:
+def test_one_subgroup_prefetches_the_tile_in_parts() -> None:
     count, text = _rewrite(subgroup_threads=16)
-    assert count == 0
-    assert "xegpu.prefetch_nd" not in text
+    assert count == 1
+    assert "sg_layout = [1, 1], sg_data = [64, 64], inst_data = [32, 32]" in text
 
 
 @pytest.mark.parametrize(

@@ -19,9 +19,11 @@ that dimension (so a step past the end reads in bounds). The load's tile is spli
 the kernel's subgroups in 2D block prefetches. Any other load is left alone. A deeper
 prefetch (two steps ahead) was 1-4 % slower on the prefill kernel.
 
-Kernels of one subgroup per workgroup are left alone too: on vLLM's decode kernel the
-prefetch gains 1.6-2.4x at batch 1 but loses up to 1.9x at batch 64 on a B50, where the
-loop is bound by DRAM bandwidth; that trade needs a per-kernel choice.
+Opt-in per kernel (``xpu_params.PAGED_PREFETCH``), as the gain depends on the grid and
+the card. On a B50, vLLM's decode kernel gains 1.6-2.4x at batch 1 but loses up to
+1.9x at batch 64, where the loop is bound by DRAM bandwidth; the prefill kernel gains
+7-14 % on one prompt but loses up to 5 % on 8 prompts of 960 tokens (lower clocks
+under the power cap).
 """
 
 from __future__ import annotations
@@ -147,7 +149,7 @@ def _layout_attr(
 
 def _layout(shape: list[int], subgroups: int) -> ir.Attribute | None:
     """One 2D block prefetch per subgroup if the tile splits so, else each
-    subgroup's part in several (e.g. a D 128 K/V tile over 4 subgroups)."""
+    subgroup's part in several (e.g. a decode kernel's one subgroup)."""
     if len(shape) != 2:
         return None
     for rows in _PREFETCH_ROWS:
@@ -202,48 +204,38 @@ def _emit(
     )
 
 
-def prefetch_paged_loads(module: ir.Module) -> int:
-    """Rewrites ``module`` in place; returns how many loads got a prefetch."""
+def prefetch_paged_loads(func: ir.Operation) -> int:
+    """Rewrites the ``gpu.func`` ``func`` in place; returns how many loads got a
+    prefetch."""
     found: list[
         tuple[ir.Operation, ir.Operation, list[ir.Operation], ir.Attribute]
     ] = []
+    subgroups = _subgroups(func)
+    if subgroups is None:
+        return 0
 
-    def visit_func(func: ir.Operation) -> None:
-        subgroups = _subgroups(func)
-        if subgroups is None or subgroups < 2:
-            return
-
-        def visit(op: ir.Operation) -> ir.WalkResult:
-            op = _op(op)
-            if op.name != "xegpu.load_nd":
-                return ir.WalkResult.ADVANCE
-            loop = _op(op.parent)
-            if loop is None or loop.name != "scf.for":
-                return ir.WalkResult.ADVANCE
-            desc = _owner(op.operands[0])
-            if isinstance(desc, ir.Block) or desc.name != "xegpu.create_nd_tdesc":
-                return ir.WalkResult.ADVANCE
-            if desc.block != op.block:
-                return ir.WalkResult.ADVANCE
-            ops = _slice(desc, loop)
-            if ops is None:
-                return ir.WalkResult.ADVANCE
-            layout = _layout(list(ir.VectorType(op.results[0].type).shape), subgroups)
-            if layout is None:
-                return ir.WalkResult.ADVANCE
-            found.append((op, loop, ops, layout))
-            return ir.WalkResult.ADVANCE
-
-        func.walk(visit)
-
-    def visit_funcs(op: ir.Operation) -> ir.WalkResult:
+    def visit(op: ir.Operation) -> ir.WalkResult:
         op = _op(op)
-        if op.name == "gpu.func":
-            visit_func(op)
-            return ir.WalkResult.SKIP
+        if op.name != "xegpu.load_nd":
+            return ir.WalkResult.ADVANCE
+        loop = _op(op.parent)
+        if loop is None or loop.name != "scf.for":
+            return ir.WalkResult.ADVANCE
+        desc = _owner(op.operands[0])
+        if isinstance(desc, ir.Block) or desc.name != "xegpu.create_nd_tdesc":
+            return ir.WalkResult.ADVANCE
+        if desc.block != op.block:
+            return ir.WalkResult.ADVANCE
+        ops = _slice(desc, loop)
+        if ops is None:
+            return ir.WalkResult.ADVANCE
+        layout = _layout(list(ir.VectorType(op.results[0].type).shape), subgroups)
+        if layout is None:
+            return ir.WalkResult.ADVANCE
+        found.append((op, loop, ops, layout))
         return ir.WalkResult.ADVANCE
 
-    module.operation.walk(visit_funcs)
+    func.walk(visit)
     for load, loop, ops, layout in found:
         body = loop.regions[0].blocks[0]
         iv = body.arguments[0]

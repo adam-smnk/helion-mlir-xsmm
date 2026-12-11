@@ -24,6 +24,8 @@ shorter list -- leaves the parameter to lighthouse's inference:
   GEMM kernel prefetches A and B.
 - ``xegpu_sfc_walk``: ``True`` for workgroups along a space-filling curve:
   :data:`SFC_WALK`.
+- ``xegpu_paged_prefetch``: ``True`` for one-step-ahead prefetches of the blocks a
+  loop picks by an id it reads: :data:`PAGED_PREFETCH`.
 - ``xegpu_store_write_back``: ``True`` for L1 write-back stores:
   :data:`STORE_WRITE_BACK`.
 - ``xegpu_nan_ignoring_maxima``: ``True`` for an attention kernel whose row
@@ -106,6 +108,13 @@ results, by a bijection of a parallel grid. A grid of one line has only the one 
 a 3D grid or one over ``MAX_WORKGROUPS`` is refused. Whether it helps is measured per
 kernel, not predicted: numbers in AI-bench's ``helion_mlir_xpu_utils.matmul``. Not chosen
 automatically and not searched."""
+PAGED_PREFETCH = "xegpu_paged_prefetch"
+"""Per GPU kernel, ``True``: a load whose block a loop picks by an id it reads (paged
+K/V) is prefetched one step ahead (:mod:`~..mlir_transforms.paged_prefetch`). The same
+results: only cache hints are added. It gains when the loop waits on latency and loses
+when it is bound by DRAM bandwidth or the power cap, so the caller picks it by the grid
+size: numbers in AI-bench's ``helion_mlir_xpu_utils.vllm_attn``. Not chosen
+automatically and not searched."""
 STORE_WRITE_BACK = "xegpu_store_write_back"
 """Per GPU kernel, ``True``: its stores carry L1 and L3 write-back hints, where without
 hints they behave as L1 uncached (measured by time, the same as explicit ``uncached``).
@@ -154,7 +163,15 @@ kernels, ``[n]`` of 1D elementwise kernels."""
 _SPLIT_K_ARITY = {SG_TILES: 3}
 """``[sg_m, sg_n, sg_k]``: a GEMM kernel's subgroup tile with its K split."""
 XPU_CONFIG_KEYS = frozenset(
-    {*_ARITY, NAN_IGNORING_MAXIMA, SFC_WALK, STORE_WRITE_BACK, VECTORIZER, LAYOUTS}
+    {
+        *_ARITY,
+        NAN_IGNORING_MAXIMA,
+        SFC_WALK,
+        PAGED_PREFETCH,
+        STORE_WRITE_BACK,
+        VECTORIZER,
+        LAYOUTS,
+    }
 )
 """The per-kernel config keys of the XPU target: its ``xegpu_*`` parameters, and
 ``igc_vectorizer``, which is IGC's, not XeGPU's."""
@@ -165,6 +182,7 @@ _FIELDS = {
     PREFETCH_DEPTHS: "prefetch_depths",
     NAN_IGNORING_MAXIMA: "nan_ignoring_maxima",
     SFC_WALK: "sfc_walk",
+    PAGED_PREFETCH: "paged_prefetch",
     STORE_WRITE_BACK: "store_write_back",
     VECTORIZER: "vectorizer_off",
     LAYOUTS: "layouts",
@@ -185,6 +203,8 @@ class KernelParams:
     nan_ignoring_maxima: tuple[int, ...] | None = None
     """``(1,)`` if set, as module attributes hold arrays."""
     sfc_walk: tuple[int, ...] | None = None
+    """``(1,)`` if set."""
+    paged_prefetch: tuple[int, ...] | None = None
     """``(1,)`` if set."""
     store_write_back: tuple[int, ...] | None = None
     """``(1,)`` if set."""
@@ -216,6 +236,7 @@ class KernelParams:
             not in (
                 NAN_IGNORING_MAXIMA,
                 SFC_WALK,
+                PAGED_PREFETCH,
                 STORE_WRITE_BACK,
                 VECTORIZER,
                 LAYOUTS,
@@ -256,6 +277,7 @@ def xegpu_params(config: Mapping[str, object]) -> tuple[KernelParams, ...]:
             entry = {
                 NAN_IGNORING_MAXIMA: "True",
                 SFC_WALK: "True",
+                PAGED_PREFETCH: "True",
                 STORE_WRITE_BACK: "True",
                 VECTORIZER: '"cmp" or "off"',
                 LAYOUTS: '"ir" or "lighthouse"',
@@ -294,7 +316,7 @@ def _entry(key: str, index: int, item: object) -> tuple[int, ...] | None:
                 "per GPU kernel)"
             )
         return (1,) if item == "off" else None
-    if key in (NAN_IGNORING_MAXIMA, SFC_WALK, STORE_WRITE_BACK):
+    if key in (NAN_IGNORING_MAXIMA, SFC_WALK, PAGED_PREFETCH, STORE_WRITE_BACK):
         if item is not True:
             raise XeGPUConfigError(
                 f"{key}[{index}]={item!r}: expected True or None (one entry per "
