@@ -1,5 +1,5 @@
 """``prefetch_paged_loads``: a one-step-ahead ``xegpu.prefetch_nd`` for loads whose
-descriptor a loop rebuilds every step from an id it reads (paged K/V, wip prototype).
+descriptor a loop rebuilds every step from an id it reads (paged K/V).
 
 Upstream's ``insert_prefetch`` (lighthouse's attention and GEMM prefetches) needs a
 descriptor defined before the loop and an offset computation of pure ops, so a K/V
@@ -13,18 +13,20 @@ Matched exactly: an ``xegpu.load_nd`` directly in an ``scf.for`` of a ``gpu.func
 whose ``xegpu.create_nd_tdesc`` is in the same body and whose backward slice in that
 body holds only ``arith`` ops, ``memref.subview`` / ``collapse_shape`` /
 ``expand_shape`` and at least one ``memref.load``, of a function argument used by
-loads only, at indices clamped by ``arith.maxsi(arith.minsi(...))`` or defined before
-the loop (so a step past the end reads in bounds). The load's tile is split among the
-kernel's subgroups in 2D block prefetches. Any other load is left alone.
+loads only, at indices defined before the loop or clamped in the body by
+``arith.maxsi(arith.minsi(x, c), 0)`` with ``c`` a constant below the static size of
+that dimension (so a step past the end reads in bounds). The load's tile is split among
+the kernel's subgroups in 2D block prefetches. Any other load is left alone. A deeper
+prefetch (two steps ahead) was 1-4 % slower on the prefill kernel.
 """
 
 from __future__ import annotations
 
-import os
-
 from mlir import ir
 
-_SHAPE_OPS = frozenset({"memref.subview", "memref.collapse_shape", "memref.expand_shape"})
+_SHAPE_OPS = frozenset(
+    {"memref.subview", "memref.collapse_shape", "memref.expand_shape"}
+)
 _PREFETCH_ROWS = (32, 16, 8)
 _PREFETCH_COLS = (32, 16)
 
@@ -42,16 +44,29 @@ def _read_only(value: ir.Value) -> bool:
     return all(_op(use.owner).name == "memref.load" for use in value.uses)
 
 
-def _clamped(value: ir.Value, body: ir.Block) -> bool:
+def _constant_int(value: ir.Value) -> int | None:
+    owner = _owner(value)
+    if isinstance(owner, ir.Block) or owner.name != "arith.constant":
+        return None
+    attr = owner.attributes["value"]
+    return ir.IntegerAttr(attr).value if isinstance(attr, ir.IntegerAttr) else None
+
+
+def _in_bounds(value: ir.Value, body: ir.Block, size: int | None) -> bool:
+    """Whether index ``value`` into a dimension of ``size`` (``None``: dynamic) stays
+    in bounds with the induction variable a step further."""
     owner = _owner(value)
     if isinstance(owner, ir.Block):
         return owner != body
     if owner.block != body:
         return True
-    if owner.name != "arith.maxsi":
+    if owner.name != "arith.maxsi" or _constant_int(owner.operands[1]) != 0:
         return False
     inner = _owner(owner.operands[0])
-    return not isinstance(inner, ir.Block) and inner.name == "arith.minsi"
+    if isinstance(inner, ir.Block) or inner.name != "arith.minsi":
+        return False
+    upper = _constant_int(inner.operands[1])
+    return size is not None and upper is not None and 0 <= upper < size
 
 
 def _slice(desc: ir.Operation, loop: ir.Operation) -> list[ir.Operation] | None:
@@ -70,12 +85,19 @@ def _slice(desc: ir.Operation, loop: ir.Operation) -> list[ir.Operation] | None:
             source = op.operands[0]
             if not isinstance(_owner(source), ir.Block) or not _read_only(source):
                 return None
-            if not all(_clamped(i, body) for i in list(op.operands)[1:]):
+            memref = ir.MemRefType(source.type)
+            sizes = [
+                None if memref.is_dynamic_dim(dim) else memref.shape[dim]
+                for dim in range(memref.rank)
+            ]
+            indices = list(op.operands)[1:]
+            if not all(
+                _in_bounds(i, body, size)
+                for i, size in zip(indices, sizes, strict=True)
+            ):
                 return None
             loads += 1
-        elif op != desc and not (
-            op.name.startswith("arith.") or op.name in _SHAPE_OPS
-        ):
+        elif op != desc and not (op.name.startswith("arith.") or op.name in _SHAPE_OPS):
             return None
         for operand in op.operands:
             owner = _owner(operand)
@@ -161,8 +183,7 @@ def _emit(
         for index, operand in enumerate(op.operands):
             if operand in mapping:
                 clone.operands[index] = mapping[operand]
-        for old, new in zip(op.results, clone.results, strict=True):
-            mapping[old] = new
+        mapping.update(zip(op.results, clone.results, strict=True))
     assert clone is not None
     cached = ir.Attribute.parse("#xegpu.cache_hint<cached>")
     attributes = {"l1_hint": cached, "l2_hint": cached, "l3_hint": cached}
@@ -179,7 +200,9 @@ def _emit(
 
 def prefetch_paged_loads(module: ir.Module) -> int:
     """Rewrites ``module`` in place; returns how many loads got a prefetch."""
-    found: list[tuple[ir.Operation, ir.Operation, list[ir.Operation], ir.Attribute]] = []
+    found: list[
+        tuple[ir.Operation, ir.Operation, list[ir.Operation], ir.Attribute]
+    ] = []
 
     def visit_func(func: ir.Operation) -> None:
         subgroups = _subgroups(func)
@@ -217,25 +240,15 @@ def prefetch_paged_loads(module: ir.Module) -> int:
         return ir.WalkResult.ADVANCE
 
     module.operation.walk(visit_funcs)
-    # Prototype knob for A/B runs (use a separate runtime dir per value).
-    depth = int(os.environ.get("HELION_MLIR_XPU_PAGED_PREFETCH_DEPTH", "1"))
     for load, loop, ops, layout in found:
         body = loop.regions[0].blocks[0]
         iv = body.arguments[0]
         lower, _, step = list(loop.operands)[:3]
         with ir.InsertionPoint(loop), loop.location:
-            ahead = lower
-            for index in range(depth):
-                if index:
-                    ahead = _add(ahead, step)
-                _emit(ops, iv, ahead, load, layout)
+            _emit(ops, iv, lower, load, layout)
         with ir.InsertionPoint.at_block_begin(body), loop.location:
-            ahead = iv
-            for _ in range(depth):
-                ahead = _add(ahead, step)
+            ahead = ir.Operation.create(
+                "arith.addi", results=[iv.type], operands=[iv, step]
+            ).results[0]
             _emit(ops, iv, ahead, load, layout)
     return len(found)
-
-
-def _add(a: ir.Value, b: ir.Value) -> ir.Value:
-    return ir.Operation.create("arith.addi", results=[a.type], operands=[a, b]).results[0]
