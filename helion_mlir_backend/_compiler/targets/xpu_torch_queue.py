@@ -70,6 +70,7 @@ def _handle() -> ctypes.CDLL:
     lib = ctypes.CDLL(library())
     lib.hmdSetQueueKey.argtypes = [ctypes.c_void_p, ctypes.c_int64, ctypes.c_int64]
     lib.hmdSetQueueKey.restype = ctypes.c_int
+    lib.hmdSynchronize.restype = None
     return lib
 
 
@@ -77,6 +78,12 @@ def queue_check_address() -> int:
     """The address of ``int hmdIsQueue(int64 device, int64 stream id)``: whether
     kernels launch on that torch stream (for the native call path)."""
     return ctypes.cast(_handle().hmdIsQueue, ctypes.c_void_p).value or 0
+
+
+def synchronize() -> None:
+    """Wait on the host for the queue's command list (``zeCommandListHostSynchronize``),
+    which also writes the printf output of the kernels it ran."""
+    _handle().hmdSynchronize()
 
 
 def set_queue(device_index: int) -> None:

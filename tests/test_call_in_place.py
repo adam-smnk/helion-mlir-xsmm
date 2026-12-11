@@ -10,6 +10,7 @@ results and errors unchanged.
 
 from __future__ import annotations
 
+import dataclasses
 import threading
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
@@ -292,6 +293,33 @@ def test_hooks_in_place_run_on_a_target_with_native_paths(
     assert written is b
     assert calls == ["prepare", "finish"]
     torch.testing.assert_close(b, a + 1.0)
+
+
+def test_after_call_follows_each_call_and_keeps_the_entry_off_native_paths() -> None:
+    # A target's work after each call (XPU: a printing kernel on torch's queue
+    # synchronizes it) runs on the in-place and the general path; the native paths
+    # don't run it, so the entry has none, and the call trace says why.
+    a, b = torch.randn(16), torch.zeros(16)
+    run_direct(copy_plus_one, [a, b])
+    native = _entry(copy_plus_one, [a, b])
+    if native._native is None:
+        pytest.skip("no native call path")
+    calls: list[str] = []
+    entry = dataclasses.replace(native, after_call=lambda: calls.append("after"))
+    assert entry._native is None
+    values = [{"a": a, "b": b}[arg.name] for arg in entry.args]
+    b.zero_()
+    (written,) = entry.call_in_place(values)
+    assert written is b
+    assert calls == ["after"]
+    torch.testing.assert_close(b, a + 1.0)
+    b.zero_()
+    entry(values)
+    assert calls == ["after", "after"]
+    torch.testing.assert_close(b, a + 1.0)
+    reason = driver._no_native_reason(entry, copy_plus_one, [], None)
+    assert "does work after each call" in reason
+    assert driver._dynamic_native_call(entry, {"a": [], "b": []}) is None
 
 
 def test_hooks_not_in_place_refuse_the_call() -> None:

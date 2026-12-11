@@ -795,6 +795,34 @@ def test_xpu_print_reaches_the_opencl_builtin() -> None:
     assert "_Z12get_local_idj" in text
 
 
+def test_xpu_print_syncs_torch_s_queue_after_each_call(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """On torch's queue, ``torch.xpu.synchronize()`` leaves a kernel's printf output
+    unwritten (the driver writes it when the queue's command list is synchronized), so
+    the entry of a kernel that prints synchronizes it after each call; on the runtime's
+    own queue, or without a print, nothing runs after the call."""
+    attribute = "helion.xpu.device_prints"
+    tensors = [xpu_tensor(128, 128)]
+    printing = lower_mlir(
+        _kernel(scale_label, XPU_BLOCKS_2D), tensors, target="xpu", stop_at="xevm"
+    )
+    plain = lower_mlir(
+        _kernel(scale, XPU_BLOCKS_2D), tensors, target="xpu", stop_at="xevm"
+    )
+    assert attribute in printing.operation.attributes
+    assert attribute not in plain.operation.attributes
+    target = xpu_target.XpuTarget()
+    queue = xpu_target.xpu_torch_queue
+    for enabled, work in ((True, queue.synchronize), (False, None)):
+        monkeypatch.setattr(queue, "enabled", lambda enabled=enabled: enabled)
+        with printing.context:
+            marked = ir.Module.parse(f"module attributes {{{attribute}}} {{}}")
+        assert target.after_call(marked) is work
+        assert attribute not in marked.operation.attributes
+        assert target.after_call(plain) is None
+
+
 EXPERIMENTAL = "(hl.device_print) is experimental"
 
 

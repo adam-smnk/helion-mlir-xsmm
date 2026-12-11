@@ -299,7 +299,9 @@ def _dynamic_native_call(
 ) -> object | None:
     """The native ``EntryCall`` of an entry with runtime sizes, for its
     ``KernelRun``, or ``None`` (see :func:`_runtime_size_symbols`)."""
-    if not entry.target.native_in_place or (extension := native.module()) is None:
+    if not entry.target.native_in_place or entry.after_call is not None:
+        return None
+    if (extension := native.module()) is None:
         return None
     table = _runtime_size_symbols(entry, sizes)
     if table is None:
@@ -412,6 +414,11 @@ def _no_native_reason(
         return "native calls are off (set_native_call, HELION_MLIR_NATIVE_CALL)"
     if (error := native.load_error()) is not None:
         return f"the native extension is unavailable: {error}"
+    if getattr(entry, "after_call", None) is not None:
+        return (
+            f"target {type(entry.target).__name__} does work after each call of "
+            "this entry (after_call)"
+        )
     if not getattr(host_function, "_helion_mlir_metadata_only", False):
         refusal = getattr(host_function, "_helion_mlir_host_refusal", None)
         return f"host code does more than read metadata: {refusal}"

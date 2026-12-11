@@ -107,6 +107,7 @@ from .xpu_params import xegpu_params
 from .xpu_search import search_space
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
     from collections.abc import Mapping
     from collections.abc import Sequence
 
@@ -114,6 +115,8 @@ if TYPE_CHECKING:
     from helion.autotuner.config_spec import ConfigSpec
 
 _RUNTIME_LIB = "libmlir_levelzero_runtime.so"
+_DEVICE_PRINTS_ATTR = "helion.xpu.device_prints"
+"""On a lowered module whose kernels print (:meth:`XpuTarget.after_call`)."""
 _DEVICE_FDS = "/dev/dri/"
 _PIPELINES = ("xegpu",)
 _CPU = "target='cpu' (CPU tensors)"
@@ -1032,6 +1035,7 @@ class XpuTarget(MLIRTarget):
         # One line per workgroup: before outlining, which needs the guard's region.
         if guard_prints(module):
             warn_print_is_experimental(kernel_name(entry))
+            module.operation.attributes[_DEVICE_PRINTS_ATTR] = ir.UnitAttr.get()
         # Loads lighthouse's dialects, which building the schedules needs.
         BackendDriver(module, entry, result_to_args=False, benchmark=False)
         if partial_tiles.to_transfers(module):
@@ -1078,6 +1082,18 @@ class XpuTarget(MLIRTarget):
         return Runner(
             module, mem_manager_cls=TorchMemoryManager, shared_libs=[_RUNTIME_LIB]
         )
+
+    def after_call(self, module: ir.Module) -> Callable[[], None] | None:
+        """On torch's queue, a kernel that prints synchronizes the queue's command list
+        after each call: the driver writes a kernel's printf output when that list is
+        synchronized on the host, which ``torch.xpu.synchronize()`` doesn't do (a
+        stream's ``synchronize()`` does). Its lines then come by the call's end, as on
+        the runtime's own queue."""
+        attributes = module.operation.attributes
+        if _DEVICE_PRINTS_ATTR not in attributes:
+            return None
+        del attributes[_DEVICE_PRINTS_ATTR]
+        return xpu_torch_queue.synchronize if xpu_torch_queue.enabled() else None
 
     def check_tensor(self, name: str, tensor: torch.Tensor) -> None:
         if tensor.device.type != "xpu":

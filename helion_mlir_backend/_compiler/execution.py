@@ -153,6 +153,8 @@ class CompiledEntry:
     """Its accesses at runtime positions, which each call checks."""
     scalar_exprs: tuple[tuple[object, str], ...] = ()
     """Each runtime scalar's ``expr`` and argument name, for those positions."""
+    after_call: Callable[[], None] | None = None
+    """The target's work after each call (:meth:`MLIRTarget.after_call`)."""
 
     def __post_init__(self) -> None:
         # The ctypes callable of the packed C interface, looked up once.
@@ -197,7 +199,7 @@ class CompiledEntry:
         static = self._static
         if static is None or static.runtime or static.scalars:
             return None
-        if not self.target.native_in_place:
+        if not self.target.native_in_place or self.after_call is not None:
             return None
         if (extension := native.module()) is None:
             return None
@@ -310,6 +312,8 @@ class CompiledEntry:
             raise
         finally:
             static.lock.release()
+        if self.after_call is not None:
+            self.after_call()
         if finish:
             target.finish_call(tensors)  # type: ignore[arg-type]
         return [values[i] for i in static.inouts]  # type: ignore[misc]
@@ -340,6 +344,8 @@ class CompiledEntry:
         except Exception as exc:
             exc.add_note(f"Helion MLIR backend: failed while running '{self.name}'")
             raise
+        if self.after_call is not None:
+            self.after_call()
 
 
 _WORD = ctypes.sizeof(ctypes.c_int64)
@@ -740,9 +746,12 @@ def _compile_entry(
         raise LoweringStoppedError(target.name, stop_at)
     # Under the compile lock: the bindings release the GIL while an engine is
     # created from the shared context (see inline_module).
+    after_call = target.after_call(lowered)
     with _stage("JIT compilation"), compile_lock():
         runner = target.runner(lowered)
-    return CompiledEntry(entry, args, runner, target, read_order, *indices)
+    return CompiledEntry(
+        entry, args, runner, target, read_order, *indices, after_call=after_call
+    )
 
 
 def _inline_and_lower(

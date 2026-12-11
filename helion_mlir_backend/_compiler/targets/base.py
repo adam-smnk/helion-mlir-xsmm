@@ -17,6 +17,7 @@ from typing import Protocol
 import mlir.ir as ir
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
     from collections.abc import Mapping
     from collections.abc import Sequence
 
@@ -239,6 +240,13 @@ class MLIRTarget(abc.ABC):
         """After an entry call: make the kernel's writes visible to the host
         (default: nothing to do)."""
         return
+
+    def after_call(self, module: ir.Module) -> Callable[[], None] | None:
+        """What every call of the entry lowered to ``module`` does once the
+        entry function returns, or ``None`` (default). Called once, before the
+        runner is made; takes the target's marks off ``module``. An entry with
+        such work takes no native call path."""
+        return None
 
     @abc.abstractmethod
     def hardware_name(self) -> str:
