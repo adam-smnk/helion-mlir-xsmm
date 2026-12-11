@@ -68,6 +68,7 @@ from ..mlir_transforms.keep_row_dims import keep_row_dims
 from ..mlir_transforms.legalize_host_ops import HOST_OPS_ERROR
 from ..mlir_transforms.legalize_host_ops import KERNEL_ARGUMENT
 from ..mlir_transforms.nsz_reductions import nsz_reductions
+from ..mlir_transforms.paged_prefetch import prefetch_paged_loads
 from ..mlir_transforms.prints import guard_prints
 from ..mlir_transforms.prints import refuse_prints_needing_allocation
 from ..mlir_transforms.prints import settle_prints_of_stored_buffers
@@ -255,6 +256,7 @@ def _stages(
         schedules.extend(
             [
                 ("nsz-reductions", _NszReductions()),
+                ("paged-prefetch", _PagedPrefetch()),
                 ("sfc-walk", _SfcWalk(entry, kernels)),
                 ("store-hints", _StoreWriteBack(entry, kernels)),
                 ("xevm-math", xpu_transforms.extend_math()),
@@ -861,6 +863,14 @@ class _NszReductions(Stage):
 
     def apply(self, module: ir.Module) -> ir.Module:
         nsz_reductions(module)
+        return module
+
+
+class _PagedPrefetch(Stage):
+    """Prefetches of blocks a loop picks by an id it reads (:mod:`paged_prefetch`)."""
+
+    def apply(self, module: ir.Module) -> ir.Module:
+        prefetch_paged_loads(module)
         return module
 
 
