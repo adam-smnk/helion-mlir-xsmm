@@ -114,7 +114,9 @@ def test_the_walk_is_not_a_layout_hint() -> None:
     assert plain == walked
 
 
-@pytest.mark.parametrize("key", ["xegpu_sfc_walk", "xegpu_store_write_back"])
+@pytest.mark.parametrize(
+    "key", ["xegpu_sfc_walk", "xegpu_store_write_back", "xegpu_paged_prefetch"]
+)
 @pytest.mark.parametrize("value", [1, "gilbert", False])
 def test_an_invalid_entry_is_refused(key: str, value: object) -> None:
     with pytest.raises(MLIRBackendError, match=key):

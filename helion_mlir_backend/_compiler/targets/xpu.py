@@ -96,6 +96,7 @@ from .base import exit_before_teardown
 from .base import kernel_name
 from .xpu_checks import check_partial_gemms
 from .xpu_checks import check_xegpu_capabilities
+from .xpu_params import PAGED_PREFETCH
 from .xpu_params import SFC_WALK
 from .xpu_params import XPU_CONFIG_KEYS
 from .xpu_params import KernelParams
@@ -256,7 +257,7 @@ def _stages(
         schedules.extend(
             [
                 ("nsz-reductions", _NszReductions()),
-                ("paged-prefetch", _PagedPrefetch()),
+                ("paged-prefetch", _PagedPrefetch(entry, kernels)),
                 ("sfc-walk", _SfcWalk(entry, kernels)),
                 ("store-hints", _StoreWriteBack(entry, kernels)),
                 ("xevm-math", xpu_transforms.extend_math()),
@@ -867,10 +868,24 @@ class _NszReductions(Stage):
 
 
 class _PagedPrefetch(Stage):
-    """Prefetches of blocks a loop picks by an id it reads (:mod:`paged_prefetch`)."""
+    """Prefetches of blocks a loop picks by an id it reads, for the kernels that ask
+    (:mod:`paged_prefetch`)."""
+
+    def __init__(self, entry: str, kernels: Sequence[KernelParams]) -> None:
+        self.asked = {
+            xpu_transforms.kernel_module_name(entry, index): index
+            for index, kernel in enumerate(kernels)
+            if kernel.paged_prefetch is not None
+        }
 
     def apply(self, module: ir.Module) -> ir.Module:
-        prefetch_paged_loads(module)
+        for name, index in self.asked.items():
+            if not prefetch_paged_loads(_kernel_func(module, name)):
+                _LOG.info(
+                    "%s[%d]: no load whose block a loop picks by an id it reads",
+                    PAGED_PREFETCH,
+                    index,
+                )
         return module
 
 

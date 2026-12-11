@@ -15,14 +15,14 @@ _KERNEL = """
 gpu.module @k [#xevm.target<O = 3>] {
   gpu.func @k(%table: memref<?x15xi32>, %blocks: index, %kv: memref<?x64x8x2x64xbf16>,
               %out: memref<64x64xbf16>, %n: index, %row: index)
-      kernel attributes {known_block_size = array<i32: 64, 1, 1>} {
+      kernel attributes {known_block_size = array<i32: THREADS, 1, 1>} {
     %c0 = arith.constant 0 : index
-    %c14 = arith.constant 14 : index
+    %bound = arith.constant BOUND : index
     %c64 = arith.constant 64 : index
     %zero = arith.constant dense<0.0> : vector<64x64xbf16>
     %sum = scf.for %j = %c0 to %n step %c64 iter_args(%acc = %zero) -> (vector<64x64xbf16>) {
       %step = arith.floordivsi %j, %c64 : index
-      %upper = arith.minsi %step, %c14 : index
+      %upper = arith.minsi %step, %bound : index
       %index = INDEX
       %id = memref.load %table[%row, %index] : memref<?x15xi32>
       STORE
@@ -56,13 +56,22 @@ gpu.module @k [#xevm.target<O = 3>] {
 _CLAMPED = "arith.maxsi %upper, %c0 : index"
 
 
-def _rewrite(index: str = _CLAMPED, store: str = "") -> tuple[int, str]:
-    text = _KERNEL.replace("INDEX", index).replace("STORE", store)
+def _rewrite(
+    index: str = _CLAMPED, store: str = "", bound: int = 14, subgroup_threads: int = 64
+) -> tuple[int, str]:
+    text = (
+        _KERNEL.replace("INDEX", index)
+        .replace("STORE", store)
+        .replace("BOUND", str(bound))
+        .replace("THREADS", str(subgroup_threads))
+    )
     with ir.Context(), ir.Location.unknown():
         module = ir.Module.parse(
             "module attributes {gpu.container_module} {" + text + "}"
         )
-        count = prefetch_paged_loads(module)
+        gpu_module = module.body.operations[0].operation
+        func = gpu_module.regions[0].blocks[0].operations[0].operation
+        count = prefetch_paged_loads(func)
         assert module.operation.verify()
         return count, str(module)
 
@@ -76,17 +85,25 @@ def test_the_next_block_is_prefetched() -> None:
     assert "sg_layout = [2, 2], sg_data = [32, 32], inst_data = [32, 32]" in text
 
 
+def test_one_subgroup_prefetches_the_tile_in_parts() -> None:
+    count, text = _rewrite(subgroup_threads=16)
+    assert count == 1
+    assert "sg_layout = [1, 1], sg_data = [64, 64], inst_data = [32, 32]" in text
+
+
 @pytest.mark.parametrize(
-    ("index", "store"),
+    ("index", "store", "bound"),
     [
         # An index the step past the end could take out of bounds.
-        ("arith.addi %upper, %c0 : index", ""),
+        ("arith.addi %upper, %c0 : index", "", 14),
+        # Clamped, but to a bound past the table's 15 columns.
+        (_CLAMPED, "", 15),
         # A table the kernel writes: its next id isn't known a step early.
-        (_CLAMPED, "memref.store %id, %table[%row, %index] : memref<?x15xi32>"),
+        (_CLAMPED, "memref.store %id, %table[%row, %index] : memref<?x15xi32>", 14),
     ],
-    ids=["unclamped", "written"],
+    ids=["unclamped", "bound-past-end", "written"],
 )
-def test_other_forms_are_left_alone(index: str, store: str) -> None:
-    count, text = _rewrite(index, store)
+def test_other_forms_are_left_alone(index: str, store: str, bound: int) -> None:
+    count, text = _rewrite(index, store, bound)
     assert count == 0
     assert "xegpu.prefetch_nd" not in text
