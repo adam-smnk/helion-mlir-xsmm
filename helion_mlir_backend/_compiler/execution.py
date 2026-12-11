@@ -744,9 +744,9 @@ def _compile_entry(
     lowered = _inline_and_lower(module, entry, target, pipeline, stop_at, debug)
     if not full:
         raise LoweringStoppedError(target.name, stop_at)
+    after_call = target.after_call(lowered)
     # Under the compile lock: the bindings release the GIL while an engine is
     # created from the shared context (see inline_module).
-    after_call = target.after_call(lowered)
     with _stage("JIT compilation"), compile_lock():
         runner = target.runner(lowered)
     return CompiledEntry(
