@@ -128,6 +128,18 @@ def direct_sum_of_a_load(x: Tensor) -> Tensor:
     return out
 
 
+def rms_norm(x: Tensor) -> Tensor:
+    """vLLM's RMSNorm form: bf16 tiles, the sum of squares in f32, the whole row in
+    one tile, no tile divided."""
+    m, n = x.shape
+    out = torch.empty_like(x)
+    for tile_m in hl.tile(m):
+        v = x[tile_m, :].to(torch.float32)
+        inverse = torch.rsqrt(torch.sum(v * v, dim=-1, keepdim=True) / n + 1e-6)
+        out[tile_m, :] = (v * inverse).to(x.dtype)
+    return out
+
+
 def bf16_with_f32_sums(x: Tensor) -> Tensor:
     """Tiles of bf16, the reduction in f32, the output in bf16."""
     m, n = x.shape

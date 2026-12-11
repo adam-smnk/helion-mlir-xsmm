@@ -83,13 +83,47 @@ def test_the_rule_splits_the_columns(
         assert f"sg_layout = [{subgroups}], sg_data = [{sg_cols}]" in layout
 
 
-def test_every_access_takes_one_element_per_lane() -> None:
-    """A wider gather under the reduction's ``lane_data = [1]`` takes wrong elements; one
-    in the output pass makes a division by the row result a vector ``fdiv``, which
-    loses subnormal divisors (``test_a_subnormal_row_mean`` on the device)."""
-    layouts = _layouts(_lower(rows.l1_two_passes, 64, 4096, 2048))
+def test_a_kernel_that_divides_takes_one_element_per_lane() -> None:
+    """A wider gather in the output pass makes a division by the row result a vector
+    ``fdiv``, which loses subnormal divisors (``test_a_subnormal_row_mean`` on the
+    device)."""
+    text = _lower(rows.l1_two_passes, 64, 4096, 2048)
+    layouts = _layouts(text)
     assert [name for name, _ in layouts] == ["xegpu.load", "xegpu.load", "xegpu.store"]
     assert all("inst_data = [16]" in layout for _, layout in layouts)
+    assert "vector.shape_cast" not in text
+
+
+@pytest.mark.parametrize(
+    ("fn", "dtype", "chunk"),
+    [
+        (rows.l2_two_passes, torch.float32, 4),
+        (rows.minus_row_maximum, torch.float32, 4),
+        (rows.rms_norm, torch.bfloat16, 8),
+    ],
+)
+def test_the_others_take_16_bytes_per_lane(
+    fn: Callable[..., object], dtype: torch.dtype, chunk: int
+) -> None:
+    """16 bytes per lane, and each reduction split so that a lane first reduces its own
+    elements (``lane_data = [1, chunk]``)."""
+    text = _lower(fn, 64, 4096, None if fn is rows.rms_norm else 2048, dtype=dtype)
+    layouts = _layouts(text)
+    assert layouts
+    assert all(f"inst_data = [{16 * chunk}]" in layout for _, layout in layouts)
+    assert re.search(
+        rf"vector\.shape_cast %\S+ : vector<(\d+)xf32> to vector<\d+x{chunk}xf32>", text
+    )
+    assert len(re.findall(r"vector\.multi_reduction <\w+>, %\S+, %\S+ \[1\]", text)) == 1
+
+
+def test_the_split_lowers_to_16_byte_accesses() -> None:
+    text = _lower(rows.rms_norm, 64, 4096, None, stage="xevm", dtype=torch.bfloat16)
+    assert _slm_sizes(text) == [128]
+    accesses = re.findall(r"llvm\.(load|store) .*(vector<\d+xbf16>)", text)
+    assert accesses
+    assert {vector for _, vector in accesses} == {"vector<8xbf16>"}
+    assert "multi_reduction" not in text
 
 
 def test_the_lowering_reduces_through_slm() -> None:
@@ -168,6 +202,17 @@ def test_a_load_tile_hint_can_not_widen_the_gathers(hint: list[int]) -> None:
         _lower(rows.l1_two_passes, 64, 4096, 2048, xegpu_load_tiles=[hint])
     )
     assert all("inst_data = [16]" in layout for _, layout in layouts)
+
+
+@pytest.mark.parametrize(
+    ("hint", "inst"), [([16], 16), ([32], 32), ([128], 64), ([2, 16], 64)]
+)
+def test_a_load_tile_hint_narrows_the_gathers(hint: list[int], inst: int) -> None:
+    """Up to the 16 bytes per lane of f32 (``[64]``); a wider or 2D hint is dropped."""
+    layouts = _layouts(
+        _lower(rows.l2_two_passes, 64, 4096, 2048, xegpu_load_tiles=[hint])
+    )
+    assert all(f"inst_data = [{inst}]" in layout for _, layout in layouts)
 
 
 @pytest.mark.parametrize(

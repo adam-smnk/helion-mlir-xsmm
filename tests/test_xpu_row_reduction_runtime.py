@@ -151,6 +151,21 @@ def test_bf16_tiles_with_f32_sums() -> None:
     assert errors.max() <= 2**-7
 
 
+@pytest.mark.parametrize("n", [4096, 3072, 256])
+def test_rms_norm_bf16_rows(n: int) -> None:
+    """8, 2 and 1 bf16 per lane (128, 96 and 16 columns per subgroup), each lane's
+    elements reduced first, the output written in pieces of up to 16 bytes."""
+    x = torch.randn(64, n, generator=torch.Generator().manual_seed(4)).bfloat16()
+    x[5, :] = 0.0
+    x[9, n // 2] = 300.0
+    _poison(x.shape)
+    out = _kernel(rows.rms_norm, None)(x.to("xpu")).cpu().double()
+    xd = x.double()
+    expected = xd * torch.rsqrt(xd.square().mean(1, keepdim=True) + 1e-6)
+    errors = (out - expected).abs().amax(1) / expected.abs().amax(1).clamp_min(1e-30)
+    assert errors.max() <= 2**-8, (errors.argmax().item(), errors.max().item())
+
+
 def test_a_subnormal_row_mean() -> None:
     """``1e-40 * randn``: the row sums are normal, their means subnormal, and the output
     divides by them. Exact regression: gathers of 2 elements per lane in the output pass
