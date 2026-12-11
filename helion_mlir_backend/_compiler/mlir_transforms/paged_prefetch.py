@@ -20,6 +20,8 @@ kernel's subgroups in 2D block prefetches. Any other load is left alone.
 
 from __future__ import annotations
 
+import os
+
 from mlir import ir
 
 _SHAPE_OPS = frozenset({"memref.subview", "memref.collapse_shape", "memref.expand_shape"})
@@ -108,7 +110,18 @@ def _subgroups(func: ir.Operation) -> int | None:
     return threads // 16 if threads % 16 == 0 else None
 
 
+def _layout_attr(
+    layout: tuple[int, int], data: tuple[int, int], inst: tuple[int, int]
+) -> ir.Attribute:
+    return ir.Attribute.parse(
+        f"#xegpu.layout<sg_layout = [{layout[0]}, {layout[1]}], "
+        f"sg_data = [{data[0]}, {data[1]}], inst_data = [{inst[0]}, {inst[1]}]>"
+    )
+
+
 def _layout(shape: list[int], subgroups: int) -> ir.Attribute | None:
+    """One 2D block prefetch per subgroup if the tile splits so, else each
+    subgroup's part in several (e.g. a decode kernel's one subgroup)."""
     if len(shape) != 2:
         return None
     for rows in _PREFETCH_ROWS:
@@ -117,10 +130,18 @@ def _layout(shape: list[int], subgroups: int) -> ir.Attribute | None:
                 continue
             if (shape[0] // rows) * (shape[1] // cols) != subgroups:
                 continue
-            return ir.Attribute.parse(
-                f"#xegpu.layout<sg_layout = [{shape[0] // rows}, {shape[1] // cols}], "
-                f"sg_data = [{rows}, {cols}], inst_data = [{rows}, {cols}]>"
+            return _layout_attr(
+                (shape[0] // rows, shape[1] // cols), (rows, cols), (rows, cols)
             )
+    for split in range(subgroups, 0, -1):
+        across = subgroups // split
+        if subgroups % split or shape[0] % split or shape[1] % across:
+            continue
+        data = (shape[0] // split, shape[1] // across)
+        for rows in _PREFETCH_ROWS:
+            for cols in _PREFETCH_COLS:
+                if data[0] % rows == 0 and data[1] % cols == 0:
+                    return _layout_attr((split, across), data, (rows, cols))
     return None
 
 
@@ -196,15 +217,25 @@ def prefetch_paged_loads(module: ir.Module) -> int:
         return ir.WalkResult.ADVANCE
 
     module.operation.walk(visit_funcs)
+    # Prototype knob for A/B runs (use a separate runtime dir per value).
+    depth = int(os.environ.get("HELION_MLIR_XPU_PAGED_PREFETCH_DEPTH", "1"))
     for load, loop, ops, layout in found:
         body = loop.regions[0].blocks[0]
         iv = body.arguments[0]
         lower, _, step = list(loop.operands)[:3]
         with ir.InsertionPoint(loop), loop.location:
-            _emit(ops, iv, lower, load, layout)
+            ahead = lower
+            for index in range(depth):
+                if index:
+                    ahead = _add(ahead, step)
+                _emit(ops, iv, ahead, load, layout)
         with ir.InsertionPoint.at_block_begin(body), loop.location:
-            following = ir.Operation.create(
-                "arith.addi", results=[iv.type], operands=[iv, step]
-            ).results[0]
-            _emit(ops, iv, following, load, layout)
+            ahead = iv
+            for _ in range(depth):
+                ahead = _add(ahead, step)
+            _emit(ops, iv, ahead, load, layout)
     return len(found)
+
+
+def _add(a: ir.Value, b: ir.Value) -> ir.Value:
+    return ir.Operation.create("arith.addi", results=[a.type], operands=[a, b]).results[0]
